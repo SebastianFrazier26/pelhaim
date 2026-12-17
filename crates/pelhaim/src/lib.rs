@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod checks;
 pub mod cli;
 pub mod config;
 pub mod doctor;
