@@ -236,6 +236,9 @@ impl EngineTask {
                     let env = self.keep_awake_env();
                     self.step(env);
                 }
+                // The orchestrator that runs jobs is Task 14; with `launch: None`
+                // the engine emits none. Never log the job: it can carry prompt text.
+                Effect::Job(_) => tracing::warn!("orchestrator job dropped: no orchestrator"),
             }
         }
     }

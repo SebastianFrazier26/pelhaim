@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::engine::{Effect, Engine, EngineConfig, Input, ProjectCfg, RestoredState};
+use crate::engine::{
+    Effect, Engine, EngineConfig, Input, LaunchEngineCfg, ProjectCfg, ProjectLaunch, RestoredState,
+};
 use crate::event::{Event, QOption, Question, Tool, Ts};
 use crate::ids::SessionKey;
 use crate::milestone::parse_milestones;
+use crate::plan::{Check, PlanStep};
 use crate::snapshot::Snapshot;
 use crate::tag::parse_tag;
 
@@ -33,6 +36,69 @@ pub fn cfg(slugs: &[&str]) -> EngineConfig {
             .collect(),
         ..EngineConfig::default()
     }
+}
+
+/// Launch on, every project configured at `/repos/<slug>` on `main`, checked by `cargo test`.
+pub fn launch_cfg(slugs: &[&str]) -> EngineConfig {
+    let mut c = cfg(slugs);
+    for p in &mut c.projects {
+        p.path = Some(PathBuf::from(format!("/repos/{}", p.slug)));
+    }
+    c.launch = Some(LaunchEngineCfg {
+        max_concurrent: 4,
+        max_check_attempts: 3,
+        branch_prefix: "pelhaim/".into(),
+        projects: slugs
+            .iter()
+            .map(|s| {
+                (
+                    s.to_string(),
+                    ProjectLaunch {
+                        base_branch: "main".into(),
+                        default_check: Some(vec!["cargo".into(), "test".into()]),
+                        park_when_blocked: false,
+                        policy_loosened: Vec::new(),
+                    },
+                )
+            })
+            .collect(),
+    });
+    c
+}
+
+/// A plain Claude step with no flags; `estimate_hours` as given.
+pub fn step(id: &str, title: &str, deps: &[&str], hours: f64) -> PlanStep {
+    PlanStep {
+        id: id.into(),
+        title: title.into(),
+        detail: format!("Do {title}."),
+        depends_on: deps.iter().map(|d| d.to_string()).collect(),
+        tool: Tool::Claude,
+        model: None,
+        estimate_hours: Some(hours),
+        design: false,
+        security: false,
+        signoff: Vec::new(),
+        acceptance: Vec::new(),
+        keyword_override: false,
+        skip: false,
+    }
+}
+
+/// a → (b, c) → d: a 1h, b 2h, c 1h with `security = true`, d 30m with a Manual check.
+pub fn plan4() -> Vec<PlanStep> {
+    let mut c = step("c", "Harden the input checks", &["a"], 1.0);
+    c.security = true;
+    let mut d = step("d", "Wire the pieces together", &["b", "c"], 0.5);
+    d.acceptance = vec![Check::Manual {
+        text: "Try it by hand".into(),
+    }];
+    vec![
+        step("a", "Lay the groundwork", &[], 1.0),
+        step("b", "Build the parser", &["a"], 2.0),
+        c,
+        d,
+    ]
 }
 
 pub fn engine(slugs: &[&str]) -> Engine {

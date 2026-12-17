@@ -59,9 +59,17 @@ pub fn rows(snap: &Snapshot, view: &ViewState) -> Vec<TrayRow> {
                 AlertState::Open | AlertState::Tray => (
                     a.created,
                     match a.kind {
-                        AlertKind::Question { .. } => '?',
-                        AlertKind::Result { .. } => '✓',
-                        AlertKind::Stalled | AlertKind::Failure { .. } => '!',
+                        AlertKind::Question { .. }
+                        | AlertKind::PlanReview { .. }
+                        | AlertKind::Permission { .. }
+                        | AlertKind::Signoff { .. }
+                        | AlertKind::GitApproval { .. }
+                        | AlertKind::ParkedDefault { .. } => '?',
+                        AlertKind::Result { .. } | AlertKind::Stopped { .. } => '✓',
+                        AlertKind::Stalled
+                        | AlertKind::Failure { .. }
+                        | AlertKind::MergeConflict { .. }
+                        | AlertKind::RefsMoved { .. } => '!',
                         AlertKind::AssignProject { .. } => '+',
                     },
                 ),

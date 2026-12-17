@@ -162,7 +162,8 @@ fn state_precedence_waiting_failed_working_stalled_idle_done() {
         TrainState::Waiting(pelhaim_core::AlertId("a".into())),
     ];
     let ranks: Vec<u8> = states.iter().map(state_rank).collect();
-    assert_eq!(ranks, [5, 4, 3, 2, 1, 0]);
+    // Done is 6: Detached (M2) ranks between idle and done.
+    assert_eq!(ranks, [6, 4, 3, 2, 1, 0]);
     assert_eq!(state_rank(&TrainState::ProbablyWaiting), 0);
     // Add states one by one, highest last: each new one must win.
     for n in 1..=states.len() {

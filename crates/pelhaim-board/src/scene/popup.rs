@@ -153,8 +153,21 @@ fn content(
     match (&a.kind, answered) {
         (_, Some(_)) => rows.push(status("STATUS: ANSWERED", p.work)),
         (_, None) if a.state == AlertState::Expired => rows.push(status("STATUS: EXPIRED", p.done)),
-        (AlertKind::Question { .. } | AlertKind::AssignProject { .. }, None) => {
+        (
+            AlertKind::Question { .. }
+            | AlertKind::AssignProject { .. }
+            | AlertKind::PlanReview { .. }
+            | AlertKind::Permission { .. }
+            | AlertKind::Signoff { .. }
+            | AlertKind::GitApproval { .. }
+            | AlertKind::Stopped { .. }
+            | AlertKind::ParkedDefault { .. },
+            None,
+        ) => {
             rows.push(status("STATUS: WAITING ON YOU", p.wait));
+        }
+        (AlertKind::MergeConflict { .. } | AlertKind::RefsMoved { .. }, None) => {
+            rows.push(status("STATUS: FAILED", p.fail));
         }
         (AlertKind::Stalled, None) => {
             rows.push(status("STATUS: UNKNOWN", p.wait));
@@ -257,6 +270,15 @@ fn content(
             }
         }
         AlertKind::Stalled => {}
+        // Task 16 draws these popups' bodies.
+        AlertKind::PlanReview { .. }
+        | AlertKind::Permission { .. }
+        | AlertKind::Signoff { .. }
+        | AlertKind::GitApproval { .. }
+        | AlertKind::MergeConflict { .. }
+        | AlertKind::Stopped { .. }
+        | AlertKind::ParkedDefault { .. }
+        | AlertKind::RefsMoved { .. } => {}
     }
 
     // F36: Result alerts get no [Log decision] in M1.

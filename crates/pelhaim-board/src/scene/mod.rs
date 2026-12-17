@@ -214,16 +214,19 @@ impl Paint {
     }
 }
 
-/// Stalled reads as waiting (yellow): the owner is the one who has to look.
+/// Stalled reads as waiting (yellow): the owner is the one who has to look. M2 states take
+/// the nearest M1 colour until Task 15 draws them.
 pub fn block_state(s: &TrainState) -> BlockState {
     match s {
-        TrainState::Working => BlockState::Work,
-        TrainState::Waiting(_) | TrainState::ProbablyWaiting | TrainState::Stalled => {
-            BlockState::Wait
-        }
+        TrainState::Working | TrainState::Checking => BlockState::Work,
+        TrainState::Waiting(_)
+        | TrainState::ProbablyWaiting
+        | TrainState::Stalled
+        | TrainState::DoneAwaitingSignoff(_) => BlockState::Wait,
         TrainState::Failed(_) => BlockState::Fail,
         TrainState::Done => BlockState::Done,
         TrainState::Idle => BlockState::Idle,
+        TrainState::Detached => BlockState::Fork,
     }
 }
 
@@ -447,6 +450,9 @@ pub fn state_text(s: &TrainState, snap: &Snapshot) -> String {
         TrainState::Failed(r) => format!("failed: {r}"),
         TrainState::Done => "done".into(),
         TrainState::Stalled => "stalled".into(),
+        TrainState::Checking => "checking".into(),
+        TrainState::DoneAwaitingSignoff(_) => "done, waiting for your sign-off".into(),
+        TrainState::Detached => "taken over in a terminal".into(),
     }
 }
 

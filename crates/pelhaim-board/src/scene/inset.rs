@@ -24,7 +24,9 @@ const GUTTER: f32 = 8.0;
 pub fn session_id(t: &Train) -> &str {
     match &t.runtime {
         RuntimeRef::ObservedClaude { session_id, .. }
-        | RuntimeRef::ObservedCodex { session_id, .. } => session_id,
+        | RuntimeRef::ObservedCodex { session_id, .. }
+        | RuntimeRef::LaunchedClaude { session_id } => session_id,
+        RuntimeRef::LaunchedCodex { thread_id } => thread_id.as_deref().unwrap_or(""),
     }
 }
 
@@ -95,7 +97,11 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
         let (mark, c) = match st.status {
             StationStatus::Done => ('☑', p.done),
             StationStatus::Active if st.overdue(snap.now) => ('▸', p.wait),
-            StationStatus::Active => ('▸', p.work),
+            StationStatus::Active | StationStatus::Checking => ('▸', p.work),
+            StationStatus::Pending | StationStatus::Ready => ('☐', p.idle),
+            StationStatus::AwaitingSignoff => ('?', p.wait),
+            StationStatus::Failed => ('✕', p.fail),
+            StationStatus::Skipped => ('–', p.done),
         };
         let arr = (lt.is_none() || next == Some(i))
             .then(|| super::lines::arrival_text(snap, st))

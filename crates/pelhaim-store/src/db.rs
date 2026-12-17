@@ -160,6 +160,7 @@ impl Store {
             tray,
             decisions,
             timings,
+            plans: Vec::new(),
         })
     }
 

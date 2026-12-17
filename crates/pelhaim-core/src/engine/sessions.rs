@@ -27,6 +27,23 @@ pub(super) struct SessionMeta {
     milestones: BTreeSet<String>,
 }
 
+impl SessionMeta {
+    /// F8/F11: pinned to its project by tag, with its step's marker already
+    /// seen so the launch prompt's own marker line opens no station.
+    pub(super) fn launched(tool: Tool, slug: &str, marker: &str) -> Self {
+        SessionMeta {
+            tool,
+            subagent: false,
+            title: None,
+            description: None,
+            self_tag: Some(TagParse::Tagged(slug.to_string())),
+            spawn_tag: None,
+            repo: None,
+            milestones: BTreeSet::from([marker.to_string()]),
+        }
+    }
+}
+
 pub(super) struct PendingSpawn {
     parent: SessionKey,
     at: Position,
@@ -48,12 +65,16 @@ struct Discovered {
 const EARLY_FINISH_CAP: usize = 256;
 
 /// `claude:<sid>` for `claude:<sid>/<agent_id>`; `None` for a main session.
-fn parent_of(key: &SessionKey) -> Option<&str> {
+pub(super) fn parent_of(key: &SessionKey) -> Option<&str> {
     key.0.split_once('/').map(|(p, _)| p)
 }
 
 impl Engine {
     pub(super) fn on_event(&mut self, e: Event) -> bool {
+        if e.session().is_some_and(|k| self.is_claimed(k)) {
+            self.dropped += 1;
+            return false;
+        }
         // The engine models no CLI version; FormatUntested carries what the board needs.
         if let Event::SessionDiscovered {
             key,
@@ -393,6 +414,8 @@ impl Engine {
                 cwd: d.cwd,
                 version_untested: false,
                 tail: Vec::new(),
+                worktree: None,
+                projected_arrival: None,
             },
         );
         self.by_key.insert(d.key.clone(), id);
@@ -481,6 +504,7 @@ impl Engine {
                 started: at,
                 estimate_secs,
                 eta,
+                plan: None,
             },
         );
         self.tracks
@@ -809,7 +833,7 @@ impl Engine {
         self.resolve(key);
     }
 
-    fn remove(&mut self, id: TrainId, key: &SessionKey) {
+    pub(super) fn remove(&mut self, id: TrainId, key: &SessionKey) {
         let train = self.trains.remove(&id).expect("train");
         self.clear_forks_of(train.track);
         if let Some(track) = self.tracks.remove(&train.track) {

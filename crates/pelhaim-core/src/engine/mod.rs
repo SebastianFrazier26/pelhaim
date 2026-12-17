@@ -2,6 +2,7 @@ mod alerts;
 pub mod eta;
 mod keep_awake;
 mod owner;
+mod plans;
 mod sessions;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -9,16 +10,19 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Event, Ts};
-use crate::ids::{AlertId, DecisionId, ForkId, SessionKey, StationId, TrackId, TrainId};
+use crate::event::{Event, Tool, Ts};
+use crate::ids::{AlertId, DecisionId, ForkId, PlanId, SessionKey, StationId, TrackId, TrainId};
 use crate::model::{
     Alert, AlertState, AnsweredBy, AssignTarget, Decision, Fork, LineKey, Origin, Station,
-    StationTiming, Track, Train, TrainState,
+    StationStatus, StationTiming, Track, Train, TrainState,
 };
+use crate::orch::{Job, OrchEvent};
+use crate::plan::Plan;
 use crate::snapshot::{LineView, Snapshot};
 
 use alerts::child_active;
 use keep_awake::KeepAwake;
+use plans::{PlanState, PlannerReq};
 use sessions::{PendingSpawn, SessionMeta};
 
 const RECENT_DECISIONS: usize = 10;
@@ -53,6 +57,25 @@ pub struct EngineConfig {
     /// §7.7 (2026-11-24): untagged sessions go to their cwd's repository, and
     /// lines are created for repositories and tags not in config.
     pub auto_projects: bool,
+    /// `None` when launch mode is off: plans and launches are refused.
+    pub launch: Option<LaunchEngineCfg>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct LaunchEngineCfg {
+    pub max_concurrent: u32,
+    pub max_check_attempts: u32,
+    pub branch_prefix: String,
+    /// Only configured projects with a `path` (owner D).
+    pub projects: BTreeMap<String, ProjectLaunch>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct ProjectLaunch {
+    pub base_branch: String,
+    pub default_check: Option<Vec<String>>,
+    pub park_when_blocked: bool,
+    pub policy_loosened: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -71,6 +94,7 @@ impl Default for EngineConfig {
             local_offset: chrono::FixedOffset::east_opt(0).expect("zero offset"),
             max_stations: 5,
             auto_projects: true,
+            launch: None,
         }
     }
 }
@@ -98,6 +122,49 @@ pub enum Command {
     ExportPending,
     PauseKeepAwake {
         until: Ts,
+    },
+    PlanGoal {
+        project: String,
+        goal: String,
+        at: Ts,
+    },
+    RevisePlan {
+        plan: PlanId,
+        feedback: String,
+        at: Ts,
+    },
+    EditPlan {
+        plan: PlanId,
+        at: Ts,
+    },
+    /// F28: no estimate means no clock and no timing.
+    LaunchOne {
+        project: String,
+        tool: Tool,
+        prompt: String,
+        estimate_secs: Option<u32>,
+        at: Ts,
+    },
+    SendToTrain {
+        train: TrainId,
+        text: String,
+        at: Ts,
+    },
+    TakeOver {
+        train: TrainId,
+        force: bool,
+        at: Ts,
+    },
+    StopTrain {
+        train: TrainId,
+        at: Ts,
+    },
+    RetryStation {
+        station: StationId,
+        at: Ts,
+    },
+    OpenWorktree {
+        train: TrainId,
     },
 }
 
@@ -150,6 +217,7 @@ pub enum Effect {
     ExportDecision(Decision),
     Alert(AlertEvent),
     KeepAwake(KeepAwakeAction),
+    Job(Job),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -198,6 +266,27 @@ pub struct RestoredState {
     pub decisions: Vec<Decision>,
     /// Oldest first.
     pub timings: Vec<StationTiming>,
+    #[serde(default)]
+    pub plans: Vec<RestoredPlan>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct RestoredPlan {
+    pub plan: Plan,
+    pub approved_at: Option<Ts>,
+    pub stations: Vec<RestoredStation>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct RestoredStation {
+    pub step: String,
+    pub status: StationStatus,
+    pub branch: Option<String>,
+    pub base: Option<String>,
+    pub session: Option<SessionKey>,
+    pub worktree: Option<std::path::PathBuf>,
+    pub attempts: u32,
+    pub train_number: Option<u16>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -205,6 +294,7 @@ pub enum Input {
     Event(Event),
     Command(Command),
     Tick(Ts),
+    Orch(OrchEvent),
 }
 
 #[derive(Default)]
@@ -264,6 +354,14 @@ pub struct Engine {
     timed: HashSet<String>,
     /// Names of lines for slugs not in config, slug to display name; kept for the run.
     auto_lines: BTreeMap<String, String>,
+    /// F7: plan step state lives here; planned stations are views of it.
+    plans: BTreeMap<PlanId, PlanState>,
+    /// Planner requests in flight, by request id (F3).
+    planners: BTreeMap<u32, PlannerReq>,
+    /// Planner sessions (F23): observe events for these and their subagents are dropped.
+    claimed: BTreeSet<SessionKey>,
+    next_req: u32,
+    last_plan: u32,
 }
 
 const TIMINGS_KEPT: usize = 1000;
@@ -272,6 +370,8 @@ impl Engine {
     pub fn new(cfg: EngineConfig, restored: RestoredState) -> Engine {
         let timed = restored.timings.iter().map(|t| t.key.clone()).collect();
         let mut timings = restored.timings;
+        // Restoring plans themselves is Task 8; ids must not be reused meanwhile.
+        let last_plan = restored.plans.iter().map(|p| p.plan.id.0).max();
         timings.drain(..timings.len().saturating_sub(TIMINGS_KEPT));
         Engine {
             cfg,
@@ -303,6 +403,11 @@ impl Engine {
             timings,
             timed,
             auto_lines: BTreeMap::new(),
+            plans: BTreeMap::new(),
+            planners: BTreeMap::new(),
+            claimed: BTreeSet::new(),
+            next_req: 0,
+            last_plan: last_plan.unwrap_or(0),
         }
     }
 
@@ -319,7 +424,9 @@ impl Engine {
                 let moved = self.observe_heuristics(now);
                 (new_second || moved, now, true)
             }
+            Input::Orch(o) => (self.on_orch(o), self.now, false),
         };
+        let changed = self.plans_step() || changed;
         let awake = self.keep_awake_step(clock, tick);
         if changed || awake {
             self.version += 1;
@@ -331,6 +438,7 @@ impl Engine {
     pub fn answer(&mut self, a: Answer, now: Ts) -> (AnswerOutcome, Vec<Effect>) {
         let outcome = self.answer_alert(a, now);
         if outcome == AnswerOutcome::Accepted {
+            self.plans_step();
             self.version += 1;
         }
         (outcome, std::mem::take(&mut self.effects))
@@ -393,6 +501,7 @@ impl Engine {
             keep_awake: self.keep_awake_status(),
             utc_offset_secs: self.cfg.local_offset.local_minus_utc(),
             max_stations: self.cfg.max_stations.max(1) as u32,
+            plans: self.plan_views(),
         }
     }
 
@@ -461,12 +570,20 @@ impl Engine {
         });
         // §5.3: the orchestrator draws no train; DISPATCH is a one-row count strip.
         let orchestrators = tracks.len();
-        let running = if key == LineKey::Dispatch {
-            tracks.clear();
-            self.dispatch_running()
+        let planners = if key == LineKey::Dispatch {
+            self.planners.len()
         } else {
             0
         };
+        let running = if key == LineKey::Dispatch {
+            tracks.clear();
+            self.dispatch_running() + planners as u32
+        } else {
+            0
+        };
+        // Owner A: a plan's stations sit on a track of their own, with no train.
+        let mut ids: Vec<TrackId> = tracks.iter().map(|(tr, _)| tr.id).collect();
+        ids.extend(self.plan_tracks_on(&key));
         let open_decisions = match &key {
             LineKey::Project(slug) => self.open_counts.get(slug).copied().unwrap_or(0),
             _ => 0,
@@ -477,9 +594,9 @@ impl Engine {
                 .iter()
                 .any(|a| a.is_open() && self.alert_line(a) == &key),
             format_untested: tracks.iter().any(|(_, t)| t.version_untested),
-            active: !tracks.is_empty() || orchestrators > 0,
+            active: !ids.is_empty() || orchestrators > 0 || planners > 0,
             running,
-            tracks: tracks.iter().map(|(tr, _)| tr.id).collect(),
+            tracks: ids,
             open_decisions,
             key,
             name,

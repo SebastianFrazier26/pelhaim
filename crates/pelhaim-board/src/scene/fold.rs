@@ -43,14 +43,19 @@ impl LineTrain {
 }
 
 /// Owner order, 2026-11-24: waiting on you > failed > working > stalled > idle > done.
+/// M2: a sign-off waits on you, Checking is working, and a taken-over agent ranks just
+/// above done, since pelhaim no longer drives it.
 pub fn state_rank(s: &TrainState) -> u8 {
     match s {
-        TrainState::Waiting(_) | TrainState::ProbablyWaiting => 0,
+        TrainState::Waiting(_)
+        | TrainState::ProbablyWaiting
+        | TrainState::DoneAwaitingSignoff(_) => 0,
         TrainState::Failed(_) => 1,
-        TrainState::Working => 2,
+        TrainState::Working | TrainState::Checking => 2,
         TrainState::Stalled => 3,
         TrainState::Idle => 4,
-        TrainState::Done => 5,
+        TrainState::Detached => 5,
+        TrainState::Done => 6,
     }
 }
 

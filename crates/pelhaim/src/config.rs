@@ -726,6 +726,7 @@ impl Config {
             local_offset,
             max_stations: self.board.max_stations,
             auto_projects: self.board.auto_projects,
+            launch: None,
         }
     }
 

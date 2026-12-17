@@ -152,7 +152,17 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
                     name.push_str(&format!(": {reason}"));
                     vec![]
                 }
-                AlertKind::Result { .. } | AlertKind::Stalled => vec![],
+                // Task 16 names these popups' rows.
+                AlertKind::Result { .. }
+                | AlertKind::Stalled
+                | AlertKind::PlanReview { .. }
+                | AlertKind::Permission { .. }
+                | AlertKind::Signoff { .. }
+                | AlertKind::GitApproval { .. }
+                | AlertKind::MergeConflict { .. }
+                | AlertKind::Stopped { .. }
+                | AlertKind::ParkedDefault { .. }
+                | AlertKind::RefsMoved { .. } => vec![],
             }
         };
         let mut kids = Vec::new();

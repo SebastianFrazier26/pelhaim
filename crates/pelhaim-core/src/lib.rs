@@ -4,6 +4,7 @@ pub mod ids;
 pub mod milestone;
 pub mod model;
 pub mod number;
+pub mod orch;
 pub mod plan;
 pub mod snapshot;
 pub mod tag;
@@ -13,7 +14,8 @@ pub mod text;
 
 pub use engine::{
     AlertEvent, Answer, AnswerOutcome, Choice, Command, Effect, Engine, EngineConfig, Input,
-    KeepAwakeAction, LogError, OwnerEvent, ProjectCfg, RestoredState,
+    KeepAwakeAction, LaunchEngineCfg, LogError, OwnerEvent, ProjectCfg, ProjectLaunch,
+    RestoredPlan, RestoredState, RestoredStation,
 };
 pub use event::{Event, QOption, Question, RepoRef, Tool, Ts};
 pub use ids::{AlertId, DecisionId, ForkId, PlanId, SessionKey, StationId, TrackId, TrainId};
@@ -24,11 +26,14 @@ pub use milestone::{
 pub use model::{
     Alert, AlertKind, AlertState, AnsweredBy, AssignOption, AssignTarget, Counters, Decision, Fork,
     KeepAwakeStatus, LEG_BLOCKS, LineKey, Origin, Position, RuntimeRef, Station, StationStatus,
-    StationTiming, TagResolution, Track, Train, TrainState, Who,
+    StationTiming, TagResolution, Track, Train, TrainState, Who, Worktree,
 };
 pub use number::{format_train_number, train_number};
+pub use orch::{
+    CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, PrSpec, RefSnapshot, Signal, WorktreeReq,
+};
 pub use plan::{Check, FlagReason, Plan, PlanError, PlanLayout, PlanStatus, PlanStep, SignoffFlag};
-pub use snapshot::{LineView, Snapshot};
+pub use snapshot::{LineView, PlanView, Snapshot};
 pub use tag::{
     DISPATCH_SLUG, TagParse, closest_slug, is_valid_slug, levenshtein, parse_tag, slugify,
 };
