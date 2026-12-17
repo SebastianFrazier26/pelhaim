@@ -311,7 +311,33 @@ fn decisions_prints_rows_and_open_list() {
 }
 
 #[test]
-fn launch_mode_in_config_rejected_with_milestone_message() {
+fn direct_mode_in_config_rejected_with_milestone_message() {
+    let rig = Rig::new();
+    for (name, body) in [
+        ("mode.toml", "mode = [\"observe\", \"direct\"]\n"),
+        ("section.toml", "[direct]\nmodel = \"x\"\n"),
+    ] {
+        let path = rig.p(name);
+        fs::write(&path, body).unwrap();
+        let out = rig.run(&["--config", path.to_str().unwrap()]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("M3"), "{}", stderr(&out));
+
+        let out = rig.run(&["--config", path.to_str().unwrap(), "doctor"]);
+        assert!(!out.status.success());
+        let text = stdout(&out);
+        assert!(text.contains("config: ") && text.contains("M3"), "{text}");
+        assert!(
+            text.contains("claude: 2.1.331"),
+            "doctor still reports the rest: {text}"
+        );
+    }
+}
+
+// Only `doctor` runs here: a bare run with an accepted config opens the board
+// window and never exits.
+#[test]
+fn launch_mode_in_config_is_accepted() {
     let rig = Rig::new();
     for (name, body) in [
         ("mode.toml", "mode = [\"observe\", \"launch\"]\n"),
@@ -319,18 +345,10 @@ fn launch_mode_in_config_rejected_with_milestone_message() {
     ] {
         let path = rig.p(name);
         fs::write(&path, body).unwrap();
-        let out = rig.run(&["--config", path.to_str().unwrap()]);
-        assert!(!out.status.success());
-        assert!(stderr(&out).contains("M2"), "{}", stderr(&out));
-
         let out = rig.run(&["--config", path.to_str().unwrap(), "doctor"]);
-        assert!(!out.status.success());
         let text = stdout(&out);
-        assert!(text.contains("config: ") && text.contains("M2"), "{text}");
-        assert!(
-            text.contains("claude: 2.1.331"),
-            "doctor still reports the rest: {text}"
-        );
+        let config_line = text.lines().find(|l| l.starts_with("config: ")).unwrap();
+        assert!(config_line.ends_with(" ok"), "{text}");
     }
 }
 

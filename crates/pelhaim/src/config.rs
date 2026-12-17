@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use crate::env::{Env, expand_tilde};
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Observe,
+    Launch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,12 +53,16 @@ pub struct Config {
     pub remote: RemoteCfg,
     pub decision_log: DecisionLogCfg,
     pub board: BoardCfg,
+    pub launch: LaunchCfg,
+    pub approval: ApprovalCfg,
+    pub project_overrides: BTreeMap<String, ProjectOverride>,
+    pub git: GitCfg,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: vec![Mode::Observe],
+            mode: vec![Mode::Observe, Mode::Launch],
             observe: ObserveCfg::default(),
             project: Vec::new(),
             dispatch: DispatchCfg::default(),
@@ -64,6 +70,10 @@ impl Default for Config {
             remote: RemoteCfg::default(),
             decision_log: DecisionLogCfg::default(),
             board: BoardCfg::default(),
+            launch: LaunchCfg::default(),
+            approval: ApprovalCfg::default(),
+            project_overrides: BTreeMap::new(),
+            git: GitCfg::default(),
         }
     }
 }
@@ -81,6 +91,169 @@ pub struct ProjectEntry {
     pub order: i32,
     #[serde(default)]
     pub log_section: Option<String>,
+    #[serde(default = "default_base_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub check: Option<Vec<String>>,
+    #[serde(default)]
+    pub check_env: Vec<String>,
+    #[serde(default)]
+    pub park_when_blocked: bool,
+}
+
+fn default_base_branch() -> String {
+    "main".to_string()
+}
+
+#[derive(Clone, PartialEq, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct LaunchCfg {
+    pub claude_bin: String,
+    pub codex_bin: String,
+    pub max_concurrent: u32,
+    pub max_check_attempts: u32,
+    pub check_timeout: DurationStr,
+    pub max_budget_usd: Option<f64>,
+    pub takeover_terminal: Vec<String>,
+}
+
+impl Default for LaunchCfg {
+    fn default() -> Self {
+        Self {
+            claude_bin: "claude".to_string(),
+            codex_bin: "codex".to_string(),
+            max_concurrent: 4,
+            max_check_attempts: 3,
+            check_timeout: DurationStr(Duration::from_secs(20 * 60)),
+            max_budget_usd: None,
+            takeover_terminal: ["open", "-a", "Terminal"].map(String::from).to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct GitCfg {
+    pub branch_prefix: String,
+    pub worktree_root: Option<String>,
+    pub remove_worktrees: bool,
+}
+
+impl Default for GitCfg {
+    fn default() -> Self {
+        Self {
+            branch_prefix: "pelhaim/".to_string(),
+            worktree_root: None,
+            remove_worktrees: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl Rule {
+    pub const ALL: [Rule; 3] = [Rule::Allow, Rule::Ask, Rule::Deny];
+
+    pub fn looser_than(self, other: Rule) -> bool {
+        self.strictness() < other.strictness()
+    }
+
+    fn strictness(self) -> u8 {
+        match self {
+            Rule::Allow => 0,
+            Rule::Ask => 1,
+            Rule::Deny => 2,
+        }
+    }
+}
+
+/// §10.1 risk classes. Auto mode is the default: in-worktree work is allowed,
+/// everything that reaches past the worktree asks.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApprovalCfg {
+    pub read_only: Rule,
+    pub worktree_write: Rule,
+    pub worktree_exec: Rule,
+    pub git_train_branch: Rule,
+    pub outside_worktree: Rule,
+    pub network: Rule,
+    pub secrets: Rule,
+    pub destructive: Rule,
+}
+
+impl Default for ApprovalCfg {
+    fn default() -> Self {
+        Self {
+            read_only: Rule::Allow,
+            worktree_write: Rule::Allow,
+            worktree_exec: Rule::Allow,
+            git_train_branch: Rule::Allow,
+            outside_worktree: Rule::Ask,
+            network: Rule::Ask,
+            secrets: Rule::Ask,
+            destructive: Rule::Ask,
+        }
+    }
+}
+
+impl ApprovalCfg {
+    pub fn classes(&self) -> [(&'static str, Rule); 8] {
+        [
+            ("read_only", self.read_only),
+            ("worktree_write", self.worktree_write),
+            ("worktree_exec", self.worktree_exec),
+            ("git_train_branch", self.git_train_branch),
+            ("outside_worktree", self.outside_worktree),
+            ("network", self.network),
+            ("secrets", self.secrets),
+            ("destructive", self.destructive),
+        ]
+    }
+
+    pub fn with_override(mut self, o: &ApprovalOverride) -> Self {
+        let pairs = [
+            (&mut self.read_only, o.read_only),
+            (&mut self.worktree_write, o.worktree_write),
+            (&mut self.worktree_exec, o.worktree_exec),
+            (&mut self.git_train_branch, o.git_train_branch),
+            (&mut self.outside_worktree, o.outside_worktree),
+            (&mut self.network, o.network),
+            (&mut self.secrets, o.secrets),
+            (&mut self.destructive, o.destructive),
+        ];
+        for (slot, value) in pairs {
+            if let Some(v) = value {
+                *slot = v;
+            }
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ApprovalOverride {
+    pub read_only: Option<Rule>,
+    pub worktree_write: Option<Rule>,
+    pub worktree_exec: Option<Rule>,
+    pub git_train_branch: Option<Rule>,
+    pub outside_worktree: Option<Rule>,
+    pub network: Option<Rule>,
+    pub secrets: Option<Rule>,
+    pub destructive: Option<Rule>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ProjectOverride {
+    pub approval: ApprovalOverride,
 }
 
 #[derive(Clone, PartialEq, Deserialize, Debug)]
@@ -280,7 +453,7 @@ pub fn parse_duration(s: &str) -> Result<Option<Duration>, ConfigError> {
 
 const MAX_STATIONS_LIMIT: usize = 20;
 
-const LATER_SECTIONS: [&str; 5] = ["launch", "direct", "approval", "project_overrides", "git"];
+const LATER_SECTIONS: [&str; 1] = ["direct"];
 
 pub fn load(explicit: Option<&Path>, env: &dyn Env) -> Result<Loaded, ConfigError> {
     let (path, must_exist) = match (explicit, env.var("PELHAIM_CONFIG")) {
@@ -314,21 +487,15 @@ fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
         if raw.contains_key(section) {
             return Err(invalid(
                 section,
-                format!("section [{section}] is not supported until M2"),
+                format!("section [{section}] is not supported until M3"),
             ));
         }
     }
     if let Some(modes) = raw.get("mode").and_then(toml::Value::as_array) {
         for m in modes {
-            let later = match m.as_str() {
-                Some("launch") => "M2",
-                Some("direct") => "M3",
-                _ => continue,
-            };
-            return Err(invalid(
-                "mode",
-                format!("{m} is not available until {later}"),
-            ));
+            if m.as_str() == Some("direct") {
+                return Err(invalid("mode", format!("{m} is not available until M3")));
+            }
         }
     }
     let write = raw
@@ -392,6 +559,46 @@ impl Config {
                 }
             }
         }
+        for (i, p) in self.project.iter().enumerate() {
+            self.validate_launch_fields(i, p)?;
+        }
+        for slug in self.project_overrides.keys() {
+            if !self.project.iter().any(|p| &p.slug == slug) {
+                return Err(invalid(
+                    &format!("project_overrides.{slug}"),
+                    "names no configured [[project]]",
+                ));
+            }
+        }
+        let l = &self.launch;
+        for (key, v) in [
+            ("launch.max_concurrent", l.max_concurrent),
+            ("launch.max_check_attempts", l.max_check_attempts),
+        ] {
+            if v < 1 {
+                return Err(invalid(key, "must be at least 1"));
+            }
+        }
+        if l.takeover_terminal.is_empty() || l.takeover_terminal[0].is_empty() {
+            return Err(invalid(
+                "launch.takeover_terminal",
+                "must be a non-empty argv",
+            ));
+        }
+        if let Some(b) = l.max_budget_usd
+            && !(b.is_finite() && b > 0.0)
+        {
+            return Err(invalid(
+                "launch.max_budget_usd",
+                "must be a positive number",
+            ));
+        }
+        if !is_branch_prefix(&self.git.branch_prefix) {
+            return Err(invalid(
+                "git.branch_prefix",
+                format!("{:?} must match ^[a-z0-9-]+/$", self.git.branch_prefix),
+            ));
+        }
         if !(1..=MAX_STATIONS_LIMIT).contains(&self.board.max_stations) {
             return Err(invalid(
                 "board.max_stations",
@@ -402,6 +609,7 @@ impl Config {
         let checks = [
             ("decision_log.path", self.decision_log_path(env)),
             ("PELHAIM_DATA_DIR", Self::data_dir(env)),
+            ("git.worktree_root", self.worktree_root(env)),
         ];
         for (key, path) in checks {
             for home in &homes {
@@ -418,6 +626,64 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    fn validate_launch_fields(&self, i: usize, p: &ProjectEntry) -> Result<(), ConfigError> {
+        let b = &p.base_branch;
+        if b.is_empty() || b.chars().any(char::is_whitespace) || b.contains("..") {
+            return Err(invalid(
+                &format!("project[{i}].base_branch"),
+                format!("{b:?} must be non-empty, with no whitespace and no \"..\""),
+            ));
+        }
+        if let Some(argv) = &p.check
+            && argv.first().is_none_or(String::is_empty)
+        {
+            return Err(invalid(
+                &format!("project[{i}].check"),
+                "must be a non-empty argv",
+            ));
+        }
+        for name in &p.check_env {
+            if !is_env_name(name) {
+                return Err(invalid(
+                    &format!("project[{i}].check_env"),
+                    format!("{name:?} must match ^[A-Za-z_][A-Za-z0-9_]*$"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn launch_enabled(&self) -> bool {
+        self.mode.contains(&Mode::Launch)
+    }
+
+    pub fn launch_project(&self, slug: &str) -> Result<&ProjectEntry, ConfigError> {
+        let key = "launch";
+        let Some(p) = self.project.iter().find(|p| p.slug == slug) else {
+            return Err(invalid(
+                key,
+                format!(
+                    "project {slug} has no [[project]] entry: auto-created lines can't launch; \
+                     add one with path"
+                ),
+            ));
+        };
+        if p.path.is_none() {
+            return Err(invalid(
+                key,
+                format!("project {slug} has no path: launch needs the repository; add its path"),
+            ));
+        }
+        Ok(p)
+    }
+
+    pub fn worktree_root(&self, env: &dyn Env) -> PathBuf {
+        match &self.git.worktree_root {
+            Some(r) => expand_tilde(r, env),
+            None => Self::data_dir(env).join("worktrees"),
+        }
     }
 
     pub fn engine_config(&self, local_offset: FixedOffset, env: &dyn Env) -> EngineConfig {
@@ -477,6 +743,22 @@ fn home_dir(configured: &Option<String>, var: &str, default: &str, env: &dyn Env
         Some(p) => expand_tilde(&p, env),
         None => env.home().join(default),
     }
+}
+
+fn is_branch_prefix(s: &str) -> bool {
+    s.strip_suffix('/').is_some_and(|stem| {
+        !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn is_env_name(s: &str) -> bool {
+    let mut b = s.bytes();
+    b.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// Canonical where it exists, so it compares equal to the canonical repository
@@ -566,7 +848,7 @@ mod tests {
         let l = load(None, &env).unwrap();
         assert!(l.source.is_none());
         assert!(l.config.project.is_empty());
-        assert_eq!(l.config.mode, vec![Mode::Observe]);
+        assert_eq!(l.config.mode, vec![Mode::Observe, Mode::Launch]);
         assert_eq!(
             l.config.observe.active_window.0,
             Duration::from_secs(48 * 3600)
@@ -670,33 +952,209 @@ mod tests {
     }
 
     #[test]
-    fn launch_section_rejected_with_milestone() {
-        for section in ["launch", "direct", "approval", "project_overrides", "git"] {
-            let msg = err_text(&format!("[{section}]\nx = 1\n"));
-            assert!(
-                msg.contains(&format!("section [{section}] is not supported until M2")),
-                "{msg}"
-            );
-        }
-        let msg = err_text("[project_overrides.safeascent.approval]\nnetwork = \"deny\"\n");
-        assert!(msg.contains("section [project_overrides]"), "{msg}");
-    }
-
-    #[test]
-    fn launch_and_direct_modes_rejected_with_milestone() {
-        let msg = err_text("mode = [\"observe\", \"launch\"]\n");
-        assert!(msg.contains("mode"), "{msg}");
+    fn direct_still_rejected_until_m3() {
+        let msg = err_text("[direct]\nx = 1\n");
         assert!(
-            msg.contains("\"launch\" is not available until M2"),
+            msg.contains("section [direct] is not supported until M3"),
             "{msg}"
         );
-        let msg = err_text("mode = [\"direct\"]\n");
+        let msg = err_text("mode = [\"observe\", \"direct\"]\n");
+        assert!(msg.contains("mode"), "{msg}");
         assert!(
             msg.contains("\"direct\" is not available until M3"),
             "{msg}"
         );
         let msg = err_text("mode = [\"teleport\"]\n");
         assert!(msg.contains("teleport"), "{msg}");
+        for ok in [
+            "mode = [\"observe\", \"launch\"]\n",
+            "mode = [\"launch\"]\n",
+            "[launch]\n[approval]\n[git]\n",
+        ] {
+            assert!(load_str(ok, MapEnv::new("/tmp/h")).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn default_mode_is_observe_and_launch() {
+        let c = Config::default();
+        assert_eq!(c.mode, vec![Mode::Observe, Mode::Launch]);
+        assert!(c.launch_enabled());
+        let l = load_str("mode = [\"observe\"]\n", MapEnv::new("/tmp/h")).unwrap();
+        assert!(!l.config.launch_enabled());
+        assert_eq!(c.launch, LaunchCfg::default());
+        assert_eq!(c.launch.max_concurrent, 4);
+        assert_eq!(c.launch.max_check_attempts, 3);
+        assert_eq!(c.launch.check_timeout.0, Duration::from_secs(20 * 60));
+        assert_eq!(c.launch.takeover_terminal, ["open", "-a", "Terminal"]);
+        assert_eq!(c.git.branch_prefix, "pelhaim/");
+        let a = c.approval;
+        for r in [
+            a.read_only,
+            a.worktree_write,
+            a.worktree_exec,
+            a.git_train_branch,
+        ] {
+            assert_eq!(r, Rule::Allow);
+        }
+        for r in [a.outside_worktree, a.network, a.secrets, a.destructive] {
+            assert_eq!(r, Rule::Ask);
+        }
+        let l = load_str(
+            "[[project]]\nslug = \"e\"\nname = \"E\"\n",
+            MapEnv::new("/tmp/h"),
+        )
+        .unwrap();
+        let p = &l.config.project[0];
+        assert_eq!(p.base_branch, "main");
+        assert_eq!(p.check, None);
+        assert!(p.check_env.is_empty());
+        assert!(!p.park_when_blocked);
+    }
+
+    #[test]
+    fn m2_full_config_parses() {
+        let l = load(Some(&fixture("m2_full.toml")), &MapEnv::new("/tmp/h")).unwrap();
+        let c = &l.config;
+        assert!(c.launch_enabled());
+        let sa = &c.project[0];
+        assert_eq!(sa.base_branch, "master");
+        assert_eq!(
+            sa.check.as_deref(),
+            Some(&["cargo", "test", "--workspace"].map(String::from)[..])
+        );
+        assert_eq!(sa.check_env, ["DATABASE_URL", "RUST_LOG"]);
+        assert!(sa.park_when_blocked);
+        assert_eq!(c.project[1].base_branch, "main");
+        assert_eq!(
+            c.launch,
+            LaunchCfg {
+                claude_bin: "/opt/bin/claude".into(),
+                codex_bin: "/opt/bin/codex".into(),
+                max_concurrent: 2,
+                max_check_attempts: 5,
+                check_timeout: DurationStr(Duration::from_secs(45 * 60)),
+                max_budget_usd: Some(2.5),
+                takeover_terminal: ["open", "-a", "iTerm", "--args"].map(String::from).to_vec(),
+            }
+        );
+        assert_eq!(c.approval.worktree_exec, Rule::Ask);
+        assert_eq!(c.approval.outside_worktree, Rule::Deny);
+        assert_eq!(c.approval.network, Rule::Allow);
+        let o = c.project_overrides["safeascent"].approval;
+        assert_eq!(o.network, Some(Rule::Deny));
+        assert_eq!(o.destructive, Some(Rule::Allow));
+        assert_eq!(o.secrets, None);
+        assert_eq!(
+            c.git,
+            GitCfg {
+                branch_prefix: "trains/".into(),
+                worktree_root: Some("~/wt".into()),
+                remove_worktrees: true,
+            }
+        );
+        assert_eq!(
+            c.worktree_root(&MapEnv::new("/tmp/h")),
+            PathBuf::from("/tmp/h/wt")
+        );
+    }
+
+    #[test]
+    fn override_for_unknown_project_rejected() {
+        let msg = err_text("[project_overrides.ghost.approval]\nnetwork = \"deny\"\n");
+        assert!(msg.contains("project_overrides.ghost"), "{msg}");
+        let msg = err_text(
+            "[[project]]\nslug = \"e\"\nname = \"E\"\n\
+             [project_overrides.e.approval]\nnetwork = \"sometimes\"\n",
+        );
+        assert!(msg.contains("sometimes"), "{msg}");
+        let msg = err_text(
+            "[[project]]\nslug = \"e\"\nname = \"E\"\n\
+             [project_overrides.e.approval]\nnetwrk = \"deny\"\n",
+        );
+        assert!(msg.contains("netwrk"), "{msg}");
+    }
+
+    #[test]
+    fn bad_branch_prefix_rejected() {
+        for bad in ["pelhaim", "Pelhaim/", "/", "a/b/", "pel haim/", ""] {
+            let msg = err_text(&format!("[git]\nbranch_prefix = {bad:?}\n"));
+            assert!(msg.contains("git.branch_prefix"), "{bad:?}: {msg}");
+        }
+        let l = load_str("[git]\nbranch_prefix = \"m2-x/\"\n", MapEnv::new("/tmp/h")).unwrap();
+        assert_eq!(l.config.git.branch_prefix, "m2-x/");
+    }
+
+    #[test]
+    fn launch_bounds_and_project_fields_rejected() {
+        let cases = [
+            ("[launch]\nmax_concurrent = 0\n", "launch.max_concurrent"),
+            (
+                "[launch]\nmax_check_attempts = 0\n",
+                "launch.max_check_attempts",
+            ),
+            (
+                "[launch]\ntakeover_terminal = []\n",
+                "launch.takeover_terminal",
+            ),
+            ("[launch]\nmax_budget_usd = -1.0\n", "launch.max_budget_usd"),
+            ("[launch]\ncheck_timeout = \"off\"\n", "off"),
+        ];
+        for (toml, key) in cases {
+            let msg = err_text(toml);
+            assert!(msg.contains(key), "{toml}: {msg}");
+        }
+        let project = "[[project]]\nslug = \"e\"\nname = \"E\"\n";
+        let cases = [
+            ("base_branch = \"\"", "project[0].base_branch"),
+            ("base_branch = \"my branch\"", "project[0].base_branch"),
+            ("base_branch = \"a..b\"", "project[0].base_branch"),
+            ("check = []", "project[0].check"),
+            ("check_env = [\"BAD-NAME\"]", "project[0].check_env"),
+        ];
+        for (field, key) in cases {
+            let msg = err_text(&format!("{project}{field}\n"));
+            assert!(msg.contains(key), "{field}: {msg}");
+        }
+    }
+
+    #[test]
+    fn launch_project_errors_name_the_fix() {
+        let l = load_str(
+            "[[project]]\nslug = \"e\"\nname = \"E\"\n\
+             [[project]]\nslug = \"p\"\nname = \"P\"\npath = \"/r/p\"\n",
+            MapEnv::new("/tmp/h"),
+        )
+        .unwrap();
+        let c = &l.config;
+        let msg = c.launch_project("ghost").unwrap_err().to_string();
+        assert!(
+            msg.contains(
+                "project ghost has no [[project]] entry: auto-created lines can't launch; \
+                 add one with path"
+            ),
+            "{msg}"
+        );
+        let msg = c.launch_project("e").unwrap_err().to_string();
+        assert!(msg.contains("project e"), "{msg}");
+        assert!(msg.contains("add its path"), "{msg}");
+        assert!(!msg.contains("auto-created"), "{msg}");
+        assert_eq!(c.launch_project("p").unwrap().slug, "p");
+    }
+
+    #[test]
+    fn worktree_root_follows_data_dir() {
+        let c = Config::default();
+        assert_eq!(
+            c.worktree_root(&MapEnv::new("/tmp/h").with("PELHAIM_DATA_DIR", "/x")),
+            PathBuf::from("/x/worktrees")
+        );
+        assert_eq!(
+            c.worktree_root(&MapEnv::new("/tmp/h")),
+            PathBuf::from("/tmp/h/.local/share/pelhaim/worktrees")
+        );
+        let msg = err_text("[git]\nworktree_root = \"~/.claude/wt\"\n");
+        assert!(msg.contains("git.worktree_root"), "{msg}");
     }
 
     #[test]

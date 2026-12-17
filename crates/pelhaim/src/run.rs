@@ -420,6 +420,10 @@ mod tests {
             repo: None,
             order: 1,
             log_section: None,
+            base_branch: "main".into(),
+            check: None,
+            check_env: Vec::new(),
+            park_when_blocked: false,
         });
         let phone = Origin::Remote {
             device_id: "phone".into(),
