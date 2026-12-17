@@ -133,6 +133,7 @@ mod tests {
             repo: None,
             order: 0,
             log_section: None,
+            color: None,
             base_branch: "main".into(),
             check: None,
             check_env: Vec::new(),
