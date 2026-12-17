@@ -817,7 +817,14 @@ fn retry_table() {
             key: Some(key.clone()),
         },
     );
-    settle(&mut e, "a", StationStatus::Failed, t("10:00:00"));
+    orch(
+        &mut e,
+        OrchEvent::Exited {
+            train,
+            code: Some(1),
+        },
+    );
+    assert_eq!(status(&e, "a"), StationStatus::Failed);
     let fx = retry(&mut e, "a");
     let l = launches(&fx);
     assert_eq!(l.len(), 1, "{fx:?}");
@@ -832,7 +839,9 @@ fn retry_table() {
     let mut e = eng();
     approved(&mut e, plan4());
     ready(&mut e, "a");
-    settle(&mut e, "a", StationStatus::Failed, t("10:00:00"));
+    let train = agent_for(&e.snapshot(), "/a-").id;
+    orch(&mut e, OrchEvent::Exited { train, code: None });
+    assert_eq!(status(&e, "a"), StationStatus::Failed);
     let fx = retry(&mut e, "a");
     let l = launches(&fx);
     assert_eq!(l.len(), 1);

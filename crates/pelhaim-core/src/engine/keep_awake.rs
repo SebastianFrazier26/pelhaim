@@ -1,6 +1,6 @@
 use super::{Effect, Engine, KeepAwakeAction};
 use crate::event::Ts;
-use crate::model::{KeepAwakeStatus, TrainState};
+use crate::model::{KeepAwakeStatus, RuntimeRef, StationStatus, Train, TrainState};
 
 /// §8.6: the delay avoids flapping between steps.
 const RELEASE_AFTER_SECS: i64 = 60;
@@ -22,13 +22,26 @@ impl KeepAwake {
 }
 
 impl Engine {
+    /// §8.6: launched trains hold while Working or Checking; observed ones only
+    /// with `include_observed`.
     fn awake_count(&self) -> u32 {
-        let holds = |s: &TrainState| match s {
-            TrainState::Working => self.cfg.include_observed,
+        let launched = |t: &Train| {
+            matches!(
+                t.runtime,
+                RuntimeRef::LaunchedClaude { .. } | RuntimeRef::LaunchedCodex { .. }
+            )
+        };
+        let holds = |t: &Train| match &t.state {
+            TrainState::Working => self.cfg.include_observed || launched(t),
+            TrainState::Checking => true,
             TrainState::Waiting(_) | TrainState::ProbablyWaiting => self.cfg.remote_enabled,
+            // A taken-over train keeps Detached while pelhaim checks its step.
+            TrainState::Detached => self.step_of_train(t.id).is_some_and(|(plan, step)| {
+                self.step_status(plan, &step) == Some(StationStatus::Checking)
+            }),
             _ => false,
         };
-        self.trains.values().filter(|t| holds(&t.state)).count() as u32
+        self.trains.values().filter(|t| holds(t)).count() as u32
     }
 
     /// Runs after every input. Holds as soon as the count rises; releases and

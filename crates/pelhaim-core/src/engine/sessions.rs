@@ -71,10 +71,20 @@ pub(super) fn parent_of(key: &SessionKey) -> Option<&str> {
 
 impl Engine {
     pub(super) fn on_event(&mut self, e: Event) -> bool {
-        if e.session().is_some_and(|k| self.is_claimed(k)) {
-            self.dropped += 1;
-            return false;
+        if let Some(k) = e.session() {
+            if self.is_claimed(k) {
+                self.dropped += 1;
+                return false;
+            }
+            if let Some(&train) = self.launched.get(k) {
+                return self.launched_observe(train, e);
+            }
         }
+        self.fold_event(e)
+    }
+
+    /// An event for a session the engine follows, observed or streamed.
+    pub(super) fn fold_event(&mut self, e: Event) -> bool {
         // The engine models no CLI version; FormatUntested carries what the board needs.
         if let Event::SessionDiscovered {
             key,
@@ -143,6 +153,13 @@ impl Engine {
             self.dropped += 1;
             return false;
         };
+        // F8/F11: a plan agent's train outlives its transcript and its station is plan state.
+        let pin = self.pinned_state(id);
+        let plan_agent = self.step_of_train(id).is_some();
+        if plan_agent && matches!(e, Event::SessionReset { .. } | Event::SessionGone { .. }) {
+            return false;
+        }
+        let turn_end = matches!(e, Event::TurnEnded { .. });
         let linked = matches!(e, Event::SubagentLinked { .. }).then(|| key.clone());
         // A second finish (a parent's task notification after meta `finished`)
         // must not count as a write or re-berth the child.
@@ -212,6 +229,9 @@ impl Engine {
                 }
             }
             Event::PromptStarted { .. } => self.prompt_started(id, &key),
+            Event::Milestone { name, .. } if plan_agent => {
+                self.meta_mut(&key).milestones.insert(name);
+            }
             Event::Milestone {
                 name,
                 estimate_secs,
@@ -289,6 +309,14 @@ impl Engine {
             Event::SessionReset { .. } => self.reset(id, &key),
             Event::SessionGone { .. } => self.remove(id, &key),
             _ => {}
+        }
+        if let Some(state) = pin
+            && let Some(t) = self.trains.get_mut(&id)
+        {
+            t.state = state;
+        }
+        if turn_end && plan_agent {
+            self.detached_turn_end(id);
         }
         let parent_after = self.trains.get(&id).and_then(|t| t.parent);
         if let Some(p) = parent_after.or(parent_before) {
@@ -443,7 +471,7 @@ impl Engine {
         true
     }
 
-    fn touch(&mut self, id: TrainId, at: Ts) {
+    pub(super) fn touch(&mut self, id: TrainId, at: Ts) {
         let t = self.train_mut(id);
         t.counters.last_seen = t.counters.last_seen.max(at);
         let (track, parent) = (t.track, t.parent);
@@ -668,6 +696,10 @@ impl Engine {
     }
 
     pub(super) fn resolve(&mut self, key: &SessionKey) {
+        // F11: a plan agent runs on its plan's line whatever its session says.
+        if self.step_of_train(self.by_key[key]).is_some() {
+            return;
+        }
         let (tag, line) = self.resolution(key);
         if let LineKey::Project(slug) = &line
             && !self.configured(slug)
@@ -851,7 +883,35 @@ impl Engine {
         self.links.retain(|_, c| c != key);
         self.early_finishes
             .retain(|child, _| child != key && parent_of(child) != Some(key.0.as_str()));
+        self.launched.retain(|_, t| *t != id);
+        self.agents.remove(&id);
         self.expire_alerts_of(id);
+    }
+
+    /// Moves everything keyed by the session from `old` to `new`.
+    pub(super) fn rekey(&mut self, id: TrainId, old: &SessionKey, new: &SessionKey) {
+        self.by_key.remove(old);
+        self.by_key.insert(new.clone(), id);
+        if let Some(m) = self.meta.remove(old) {
+            self.meta.insert(new.clone(), m);
+        }
+        if let Some(c) = self.open_calls.remove(old) {
+            self.open_calls.insert(new.clone(), c);
+        }
+        for p in self
+            .spawn_requests
+            .values_mut()
+            .filter(|p| &p.parent == old)
+        {
+            p.parent = new.clone();
+        }
+        for c in self.links.values_mut().filter(|c| *c == old) {
+            *c = new.clone();
+        }
+        let t = self.train_mut(id);
+        t.session = new.clone();
+        let track = t.track;
+        self.tracks.get_mut(&track).expect("track").session = new.clone();
     }
 
     pub(super) fn train_mut(&mut self, id: TrainId) -> &mut Train {

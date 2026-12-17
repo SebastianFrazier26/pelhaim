@@ -1,6 +1,7 @@
 mod alerts;
 pub mod eta;
 mod keep_awake;
+mod launched;
 mod owner;
 mod plans;
 mod sessions;
@@ -22,6 +23,7 @@ use crate::snapshot::{LineView, Snapshot};
 
 use alerts::child_active;
 use keep_awake::KeepAwake;
+use launched::Agent;
 use plans::{PlanState, PlannerReq};
 use sessions::{PendingSpawn, SessionMeta};
 
@@ -360,6 +362,10 @@ pub struct Engine {
     planners: BTreeMap<u32, PlannerReq>,
     /// Planner sessions (F23): observe events for these and their subagents are dropped.
     claimed: BTreeSet<SessionKey>,
+    /// Sessions pelhaim launched (§8.4): observe input for them is deduped.
+    launched: BTreeMap<SessionKey, TrainId>,
+    agents: BTreeMap<TrainId, Agent>,
+    deduped: u64,
     next_req: u32,
     last_plan: u32,
 }
@@ -406,6 +412,9 @@ impl Engine {
             plans: BTreeMap::new(),
             planners: BTreeMap::new(),
             claimed: BTreeSet::new(),
+            launched: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            deduped: 0,
             next_req: 0,
             last_plan: last_plan.unwrap_or(0),
         }

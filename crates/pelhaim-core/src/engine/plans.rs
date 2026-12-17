@@ -30,7 +30,7 @@ pub(super) struct PlannerReq {
 }
 
 pub(super) struct PlanState {
-    plan: Plan,
+    pub(super) plan: Plan,
     approved_at: Option<Ts>,
     derived: BTreeMap<String, Vec<(SignoffFlag, FlagReason)>>,
     errors: Vec<String>,
@@ -41,7 +41,7 @@ pub(super) struct PlanState {
     etas: BTreeMap<String, Ts>,
 }
 
-struct StepState {
+pub(super) struct StepState {
     status: StationStatus,
     /// `None` for a skipped step, and once the station has folded off the track.
     station: Option<StationId>,
@@ -57,6 +57,16 @@ struct StepState {
     /// F31: actual time is the sum of these; Checking and sign-off time are not in it.
     active: Vec<(Ts, Option<Ts>)>,
     finished: Option<Ts>,
+    /// The declaration Checking began from; Task 7 reads it for sign-off and timing.
+    pub(super) completion: Option<Completion>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(super) struct Completion {
+    pub(super) summary: String,
+    pub(super) notes: Option<String>,
+    /// F31: an owner-marked completion records no timing.
+    pub(super) by_owner: bool,
 }
 
 impl StepState {
@@ -73,10 +83,11 @@ impl StepState {
             session: None,
             active: Vec::new(),
             finished: None,
+            completion: None,
         }
     }
 
-    fn close_active(&mut self, at: Ts) {
+    pub(super) fn close_active(&mut self, at: Ts) {
         if let Some((_, end @ None)) = self.active.last_mut() {
             *end = Some(at);
         }
@@ -134,10 +145,7 @@ impl Engine {
                 true
             }
             Command::SendToTrain { train, text, .. } => {
-                if self.drives(train) {
-                    self.effects.push(Effect::Job(Job::Send { train, text }));
-                }
-                false
+                self.drives(train) && self.send(train, text)
             }
             Command::TakeOver { train, force, .. } => {
                 if self.drives(train) {
@@ -170,7 +178,7 @@ impl Engine {
     }
 
     /// A launched train pelhaim still drives: not observed, not taken over.
-    fn drives(&self, train: TrainId) -> bool {
+    pub(super) fn drives(&self, train: TrainId) -> bool {
         self.trains.get(&train).is_some_and(|t| {
             matches!(
                 t.runtime,
@@ -180,7 +188,7 @@ impl Engine {
     }
 
     /// Owner D: only a configured project with a `path` can plan or launch.
-    fn launch_for(&self, slug: &str) -> Result<&ProjectLaunch, String> {
+    pub(super) fn launch_for(&self, slug: &str) -> Result<&ProjectLaunch, String> {
         let Some(launch) = &self.cfg.launch else {
             return Err("launch mode is off: add launch to mode in the config".into());
         };
@@ -341,23 +349,31 @@ impl Engine {
                 files,
             } => self.merge_conflict(station, path, other, files),
             OrchEvent::Launched { train, key } => match key {
-                Some(key) => self.record_session(train, key),
+                Some(key) => self.claim_launched(train, key),
                 None => false,
             },
-            OrchEvent::ThreadKnown { train, key } => self.record_session(train, key),
-            // Tasks 6 and 7.
-            OrchEvent::Train { .. }
-            | OrchEvent::Signal { .. }
-            | OrchEvent::PermissionRequested { .. }
-            | OrchEvent::TurnEnded { .. }
-            | OrchEvent::Exited { .. }
-            | OrchEvent::ChecksFinished { .. }
+            OrchEvent::ThreadKnown { train, key } => self.claim_launched(train, key),
+            OrchEvent::Train { train, event } => self.train_event(train, event),
+            OrchEvent::Signal { train, signal } => self.on_signal(train, signal),
+            OrchEvent::PermissionRequested {
+                train,
+                request_id,
+                tool,
+                input_summary,
+            } => self.permission_requested(train, request_id, tool, input_summary),
+            OrchEvent::TurnEnded { train, final_text } => self.turn_ended(train, final_text),
+            OrchEvent::Exited { train, code } => self.exited(train, code),
+            OrchEvent::TakenOver { train } => self.taken_over(train),
+            OrchEvent::Stopped {
+                train,
+                session_alive,
+            } => self.owner_stopped(train, session_alive),
+            // Task 7; JobFailed is the orchestrator's (Task 14).
+            OrchEvent::ChecksFinished { .. }
             | OrchEvent::RefsChecked { .. }
             | OrchEvent::PrsFilled { .. }
             | OrchEvent::PrsOpened { .. }
             | OrchEvent::PushFailed { .. }
-            | OrchEvent::TakenOver { .. }
-            | OrchEvent::Stopped { .. }
             | OrchEvent::JobFailed { .. } => false,
         }
     }
@@ -654,7 +670,7 @@ impl Engine {
         })
     }
 
-    fn step_of_train(&self, train: TrainId) -> Option<(PlanId, String)> {
+    pub(super) fn step_of_train(&self, train: TrainId) -> Option<(PlanId, String)> {
         self.plans.iter().find_map(|(id, ps)| {
             ps.steps
                 .iter()
@@ -663,7 +679,11 @@ impl Engine {
         })
     }
 
-    fn step_mut(&mut self, plan: PlanId, step: &str) -> &mut StepState {
+    pub(super) fn step_status(&self, plan: PlanId, step: &str) -> Option<StationStatus> {
+        Some(self.plans.get(&plan)?.steps.get(step)?.status)
+    }
+
+    pub(super) fn step_mut(&mut self, plan: PlanId, step: &str) -> &mut StepState {
         self.plans
             .get_mut(&plan)
             .and_then(|p| p.steps.get_mut(step))
@@ -680,7 +700,7 @@ impl Engine {
     }
 
     /// The step's status and its station's view of it.
-    fn set_status(&mut self, plan: PlanId, step: &str, status: StationStatus) {
+    pub(super) fn set_status(&mut self, plan: PlanId, step: &str, status: StationStatus) {
         let st = self.step_mut(plan, step);
         st.status = status;
         if let Some(sid) = st.station
@@ -690,7 +710,7 @@ impl Engine {
         }
     }
 
-    fn set_train_state(&mut self, train: Option<TrainId>, state: TrainState) {
+    pub(super) fn set_train_state(&mut self, train: Option<TrainId>, state: TrainState) {
         if let Some(t) = train.and_then(|id| self.trains.get_mut(&id)) {
             t.state = state;
         }
@@ -707,7 +727,7 @@ impl Engine {
         self.set_train_state(train, TrainState::Working);
     }
 
-    fn fail_step(&mut self, plan: PlanId, step: &str, reason: String, at: Ts) {
+    pub(super) fn fail_step(&mut self, plan: PlanId, step: &str, reason: String, at: Ts) {
         self.set_status(plan, step, StationStatus::Failed);
         let st = self.step_mut(plan, step);
         st.close_active(at);
@@ -772,6 +792,7 @@ impl Engine {
             feedback: None,
         };
         self.effects.push(Effect::Job(Job::Launch(spec)));
+        self.agent_relaunched(train);
     }
 
     fn merge_conflict(
@@ -812,12 +833,10 @@ impl Engine {
         true
     }
 
-    fn record_session(&mut self, train: TrainId, key: SessionKey) -> bool {
-        let Some((plan, step)) = self.step_of_train(train) else {
-            return false;
-        };
-        self.step_mut(plan, &step).session = Some(key);
-        true
+    pub(super) fn record_session(&mut self, train: TrainId, key: SessionKey) {
+        if let Some((plan, step)) = self.step_of_train(train) {
+            self.step_mut(plan, &step).session = Some(key);
+        }
     }
 
     /// F32: the single retry table. Only a Failed station is retried.

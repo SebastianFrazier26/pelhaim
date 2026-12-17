@@ -1,0 +1,555 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use super::owner::{DECISION_TITLE_CHARS, DecisionRow, QUESTION_TITLE_CHARS};
+use super::plans::Completion;
+use super::{AlertEvent, Effect, Engine};
+use crate::event::{Event, QOption, Question};
+use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, TrainId};
+use crate::model::{AlertKind, Origin, RuntimeRef, StationStatus, TrainState, Who};
+use crate::number::format_train_number;
+use crate::orch::{Job, Signal};
+use crate::text::truncate_chars;
+
+const PAUSED_LABEL: &str = "stopped by owner";
+
+/// What pelhaim keeps per launched agent beyond its `Train`.
+#[derive(Default)]
+pub(super) struct Agent {
+    /// F11: the transcript observe found, for the take-over runtime switch.
+    path: Option<PathBuf>,
+    /// A signal was accepted in the current turn (F43).
+    signalled: bool,
+    /// A turn is running: launched or sent to, and not yet ended.
+    in_turn: bool,
+    /// The step title, while the label reads "stopped by owner".
+    paused: Option<String>,
+    /// Tools the owner allowed for the rest of this train's life.
+    always: BTreeSet<String>,
+    asks: u32,
+}
+
+/// The owner's answer to a parked default.
+pub(super) enum ParkAnswer {
+    Confirm,
+    Override(String),
+}
+
+fn observed_path(r: &RuntimeRef) -> Option<PathBuf> {
+    match r {
+        RuntimeRef::ObservedClaude { path, .. } | RuntimeRef::ObservedCodex { path, .. } => {
+            Some(path.clone())
+        }
+        RuntimeRef::LaunchedClaude { .. } | RuntimeRef::LaunchedCodex { .. } => None,
+    }
+}
+
+/// Points a stream event at the train's current key. Subagent and lifecycle
+/// events are refused: observe is the only source of subagents (F14), and a
+/// launched process ends through `Exited`.
+fn set_session(e: &mut Event, to: SessionKey) -> bool {
+    use Event::*;
+    let slot = match e {
+        FormatUntested { key, .. }
+        | TitleChanged { key, .. }
+        | SessionTag { key, .. }
+        | PromptStarted { key, .. }
+        | Milestone { key, .. }
+        | ToolOpened { key, .. }
+        | ToolClosed { key, .. }
+        | QuestionAsked { key, .. }
+        | QuestionAnswered { key, .. }
+        | TurnEnded { key, .. }
+        | WorkStarted { key, .. }
+        | Failed { key, .. }
+        | Activity { key, .. }
+        | TranscriptTail { key, .. } => key,
+        SpawnRequested { parent, .. } => parent,
+        _ => return false,
+    };
+    *slot = to;
+    true
+}
+
+impl Engine {
+    /// Observe events dropped because launch owns their session (§8.4).
+    pub fn deduped_events(&self) -> u64 {
+        self.deduped
+    }
+
+    fn agent(&mut self, train: TrainId) -> &mut Agent {
+        self.agents.entry(train).or_default()
+    }
+
+    /// The train's plan step, while its station is Active.
+    pub(super) fn active_step(&self, train: TrainId) -> Option<(PlanId, String)> {
+        let (plan, step) = self.step_of_train(train)?;
+        (self.step_status(plan, &step)? == StationStatus::Active).then_some((plan, step))
+    }
+
+    /// The state an observed or streamed event must not change: a taken-over
+    /// train stays Detached, and while its station is not Active the station
+    /// machine (§7.9) owns the train's state.
+    pub(super) fn pinned_state(&self, id: TrainId) -> Option<TrainState> {
+        let (plan, step) = self.step_of_train(id)?;
+        let t = self.trains.get(&id)?;
+        let active = self.step_status(plan, &step) == Some(StationStatus::Active);
+        (t.state == TrainState::Detached || !active).then(|| t.state.clone())
+    }
+
+    /// Observe input for a launched session: only the discovery's path is kept.
+    pub(super) fn launched_observe(&mut self, train: TrainId, e: Event) -> bool {
+        if let Event::SessionDiscovered { path, .. } = e {
+            self.agent(train).path = Some(path);
+        } else {
+            self.deduped += 1;
+        }
+        false
+    }
+
+    /// `Launched` / `ThreadKnown`: the train takes its real key (F11), and an
+    /// observed train already made for that key is folded away.
+    pub(super) fn claim_launched(&mut self, train: TrainId, key: SessionKey) -> bool {
+        if !self.drives(train) || self.step_of_train(train).is_none() {
+            return false;
+        }
+        if let Some(&dup) = self.by_key.get(&key)
+            && dup != train
+        {
+            // Two agents reporting one session is an orchestrator bug; neither is dropped.
+            if self.step_of_train(dup).is_some() {
+                return false;
+            }
+            if let Some(path) = observed_path(&self.trains[&dup].runtime) {
+                self.agent(train).path = Some(path);
+            }
+            let kids: Vec<TrainId> = self
+                .trains
+                .values()
+                .filter(|t| t.parent == Some(dup))
+                .map(|t| t.id)
+                .collect();
+            self.remove(dup, &key);
+            for k in kids {
+                self.train_mut(k).parent = Some(train);
+            }
+        }
+        let old = self.trains[&train].session.clone();
+        if old != key {
+            self.rekey(train, &old, &key);
+        }
+        let id = key.session_id().to_string();
+        let t = self.train_mut(train);
+        t.runtime = match t.runtime {
+            RuntimeRef::LaunchedCodex { .. } => RuntimeRef::LaunchedCodex {
+                thread_id: Some(id),
+            },
+            _ => RuntimeRef::LaunchedClaude { session_id: id },
+        };
+        self.launched.retain(|_, t| *t != train);
+        self.launched.insert(key.clone(), train);
+        self.record_session(train, key);
+        true
+    }
+
+    /// A launch (first or retried) starts a fresh turn.
+    pub(super) fn agent_relaunched(&mut self, train: TrainId) {
+        let a = self.agent(train);
+        a.in_turn = true;
+        a.signalled = false;
+        if let Some(label) = a.paused.take() {
+            self.train_mut(train).label = label;
+        }
+    }
+
+    pub(super) fn train_event(&mut self, train: TrainId, mut e: Event) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        // §8.2.3: an error event fails the station like a non-zero exit.
+        if let Event::Failed { reason, .. } = &e {
+            return match self.active_step(train) {
+                Some((plan, step)) => {
+                    self.fail_step(plan, &step, reason.clone(), self.now);
+                    true
+                }
+                None => false,
+            };
+        }
+        let key = self.trains[&train].session.clone();
+        set_session(&mut e, key) && self.fold_event(e)
+    }
+
+    /// Sends to a train pelhaim drives; the train runs again.
+    pub(super) fn send(&mut self, train: TrainId, text: String) -> bool {
+        self.effects.push(Effect::Job(Job::Send { train, text }));
+        let a = self.agent(train);
+        a.in_turn = true;
+        let label = a.paused.take();
+        let t = self.train_mut(train);
+        if let Some(label) = label {
+            t.label = label;
+        }
+        if matches!(
+            t.state,
+            TrainState::Idle | TrainState::Waiting(_) | TrainState::ProbablyWaiting
+        ) {
+            t.state = TrainState::Working;
+            t.position.berthed = false;
+        }
+        true
+    }
+
+    pub(super) fn on_signal(&mut self, train: TrainId, signal: Signal) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        // F43: every signal needs an Active station, so a second completion in a turn is a no-op.
+        let Some((plan, step)) = self.active_step(train) else {
+            return false;
+        };
+        match signal {
+            Signal::StepComplete {
+                station,
+                summary,
+                notes,
+            } => station == step && self.step_complete(train, summary, notes, false),
+            Signal::Ask { questions } if questions.is_empty() => false,
+            Signal::Ask { questions } => {
+                self.signal_ask(train, questions);
+                true
+            }
+            Signal::Park {
+                question,
+                default,
+                why,
+            } => {
+                let slug = self.plans[&plan].plan.project.clone();
+                if self.launch_for(&slug).is_ok_and(|p| p.park_when_blocked) {
+                    self.park(train, slug, question, default, why);
+                } else {
+                    let q = Question {
+                        header: String::new(),
+                        question,
+                        multi_select: false,
+                        options: vec![QOption {
+                            label: default,
+                            description: why,
+                        }],
+                    };
+                    self.signal_ask(train, vec![q]);
+                }
+                true
+            }
+        }
+    }
+
+    fn signal_ask(&mut self, train: TrainId, questions: Vec<Question>) {
+        let a = self.agent(train);
+        a.asks += 1;
+        a.signalled = true;
+        let call = format!("signal-{}", a.asks);
+        let key = self.trains[&train].session.clone();
+        self.question_asked(train, &key, &call, questions, self.now);
+    }
+
+    /// §8.5 rule 1's exception: logged and raised, but the train keeps going.
+    fn park(
+        &mut self,
+        train: TrainId,
+        slug: String,
+        question: String,
+        default: String,
+        why: String,
+    ) {
+        let a = self.agent(train);
+        a.asks += 1;
+        a.signalled = true;
+        let aid = AlertId(format!(
+            "park:{}:{}",
+            self.trains[&train].session.0, self.agents[&train].asks
+        ));
+        let head = truncate_chars(&question, QUESTION_TITLE_CHARS);
+        let decision = self.record_decision(DecisionRow {
+            project: slug,
+            title: truncate_chars(&format!("{head}: {default}"), DECISION_TITLE_CHARS),
+            why,
+            who: Who::AgentDefaultUnconfirmed,
+            origin: Origin::Local,
+            source_alert: Some(aid.clone()),
+            at: self.now,
+        });
+        let kind = AlertKind::ParkedDefault {
+            question,
+            default,
+            decision,
+        };
+        let mut alert = self.new_alert(aid, train, kind, self.now, true);
+        alert.decision = Some(decision);
+        self.raise(alert);
+    }
+
+    pub(super) fn answer_park(
+        &mut self,
+        train: Option<TrainId>,
+        decision: DecisionId,
+        a: ParkAnswer,
+    ) {
+        // The amended row is not persisted yet: the store keeps the first
+        // DecisionLogged per id, and an amendment event is Task 8's to add.
+        let Some(d) = self.decisions.iter_mut().find(|d| d.id == decision) else {
+            return;
+        };
+        match a {
+            ParkAnswer::Confirm => d.who = Who::AgentDefaultOwnerConfirmed,
+            ParkAnswer::Override(text) => {
+                d.title = truncate_chars(
+                    &format!("{} → owner: {text}", d.title),
+                    DECISION_TITLE_CHARS,
+                );
+                d.who = Who::Owner;
+                if let Some(t) = train.filter(|&t| self.drives(t)) {
+                    self.send(t, format!("Owner overrides the parked default: {text}"));
+                }
+            }
+        }
+    }
+
+    /// Checking begins here (§7.9); Task 7 emits the checks. False unless the
+    /// train's station is Active.
+    pub(super) fn step_complete(
+        &mut self,
+        train: TrainId,
+        summary: String,
+        notes: Option<String>,
+        by_owner: bool,
+    ) -> bool {
+        let Some((plan, step)) = self.active_step(train) else {
+            return false;
+        };
+        let now = self.now;
+        let st = self.step_mut(plan, &step);
+        st.close_active(now);
+        st.completion = Some(Completion {
+            summary,
+            notes,
+            by_owner,
+        });
+        self.set_status(plan, &step, StationStatus::Checking);
+        if self.trains[&train].state != TrainState::Detached {
+            self.set_train_state(Some(train), TrainState::Checking);
+        }
+        self.agent(train).signalled = true;
+        self.expire_where(|a| {
+            a.train == Some(train) && a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })
+        });
+        true
+    }
+
+    pub(super) fn permission_requested(
+        &mut self,
+        train: TrainId,
+        request_id: String,
+        tool: String,
+        input_summary: String,
+    ) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        if self
+            .agents
+            .get(&train)
+            .is_some_and(|a| a.always.contains(&tool))
+        {
+            self.effects.push(Effect::Job(Job::ReplyPermission {
+                train,
+                request_id,
+                allow: true,
+            }));
+            return false;
+        }
+        let aid = AlertId(format!(
+            "perm:{}:{request_id}",
+            self.trains[&train].session.0
+        ));
+        let kind = AlertKind::Permission {
+            tool,
+            input_summary,
+            request_id,
+        };
+        let alert = self.new_alert(aid.clone(), train, kind, self.now, true);
+        self.raise(alert);
+        self.train_mut(train).state = TrainState::Waiting(aid);
+        true
+    }
+
+    pub(super) fn answer_permission(
+        &mut self,
+        train: TrainId,
+        alert: &AlertId,
+        request_id: String,
+        allow: bool,
+        always: Option<String>,
+    ) {
+        self.effects.push(Effect::Job(Job::ReplyPermission {
+            train,
+            request_id,
+            allow,
+        }));
+        if let Some(tool) = always {
+            self.agent(train).always.insert(tool);
+        }
+        if let Some(t) = self.trains.get_mut(&train)
+            && t.state == TrainState::Waiting(alert.clone())
+        {
+            t.state = TrainState::Working;
+        }
+    }
+
+    /// The process finished a turn. No accepted signal and nothing pending:
+    /// the owner hears it stopped short (§7.9 "silence is not completion").
+    pub(super) fn turn_ended(&mut self, train: TrainId, final_text: Option<String>) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        let now = self.now;
+        let key = self.trains[&train].session.clone();
+        self.touch(train, now);
+        self.recover(train);
+        let t = self.train_mut(train);
+        t.counters.turns += 1;
+        t.position.berthed = true;
+        let waiting = matches!(t.state, TrainState::Waiting(_));
+        if matches!(t.state, TrainState::Working | TrainState::ProbablyWaiting) {
+            t.state = TrainState::Idle;
+        }
+        self.settle_after_turn(train);
+        if let Some(text) = final_text {
+            self.raise_result(train, &key, &text, now);
+        }
+        let a = self.agent(train);
+        a.in_turn = false;
+        if !std::mem::take(&mut a.signalled) && !waiting {
+            self.raise_stopped(train, true);
+        }
+        true
+    }
+
+    pub(super) fn raise_stopped(&mut self, train: TrainId, can_send: bool) {
+        if self.active_step(train).is_none() {
+            return;
+        }
+        let t = &self.trains[&train];
+        let aid = AlertId(format!("stopped:{}:{}", t.session.0, t.counters.turns));
+        let summary = format!(
+            "Train {} stopped without declaring the step complete",
+            format_train_number(t.number)
+        );
+        let kind = AlertKind::Stopped { summary, can_send };
+        let alert = self.new_alert(aid, train, kind, self.now, true);
+        self.raise(alert);
+    }
+
+    /// F12: a taken-over train's exit is the owner's own act and is ignored.
+    pub(super) fn exited(&mut self, train: TrainId, code: Option<i32>) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        let Some((plan, step)) = self.active_step(train) else {
+            return false;
+        };
+        match code {
+            // A clean exit inside a turn ends that turn; after one, the turn-end rule already ran.
+            Some(0) => {
+                self.agents.get(&train).is_some_and(|a| a.in_turn) && self.turn_ended(train, None)
+            }
+            Some(c) => {
+                self.fail_step(plan, &step, format!("exit {c}"), self.now);
+                true
+            }
+            None => {
+                self.fail_step(plan, &step, "killed".into(), self.now);
+                true
+            }
+        }
+    }
+
+    /// §8.2.4: observe follows the session from here; pelhaim no longer answers.
+    pub(super) fn taken_over(&mut self, train: TrainId) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        self.launched.retain(|_, t| *t != train);
+        let a = self.agent(train);
+        let (path, label) = (a.path.clone(), a.paused.take());
+        a.in_turn = false;
+        let t = self.train_mut(train);
+        if let Some(label) = label {
+            t.label = label;
+        }
+        let session_id = t.session.session_id().to_string();
+        if let Some(path) = path {
+            t.runtime = match t.runtime {
+                RuntimeRef::LaunchedCodex { .. } => RuntimeRef::ObservedCodex { path, session_id },
+                _ => RuntimeRef::ObservedClaude {
+                    path,
+                    session_id,
+                    agent_id: None,
+                },
+            };
+        }
+        t.state = TrainState::Detached;
+        let mut updated = Vec::new();
+        for a in self
+            .alerts
+            .iter_mut()
+            .filter(|a| a.train == Some(train) && a.is_open() && a.answerable)
+        {
+            a.answerable = false;
+            updated.push(a.clone());
+        }
+        self.effects.extend(
+            updated
+                .into_iter()
+                .map(|a| Effect::Alert(AlertEvent::Updated(a))),
+        );
+        true
+    }
+
+    /// S9 (2026-11-25): alive means the interrupt only ended the turn.
+    pub(super) fn owner_stopped(&mut self, train: TrainId, session_alive: bool) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        let Some((plan, step)) = self.active_step(train) else {
+            return false;
+        };
+        let a = self.agent(train);
+        a.in_turn = false;
+        a.signalled = false;
+        if !session_alive {
+            self.fail_step(plan, &step, PAUSED_LABEL.into(), self.now);
+            return true;
+        }
+        let paused = a.paused.is_some();
+        let t = self.train_mut(train);
+        t.state = TrainState::Idle;
+        t.position.berthed = true;
+        if !paused {
+            let label = std::mem::replace(&mut t.label, PAUSED_LABEL.into());
+            self.agent(train).paused = Some(label);
+        }
+        true
+    }
+
+    /// F13: the owner's terminal turn ended; only the owner can mark the step complete.
+    pub(super) fn detached_turn_end(&mut self, id: TrainId) {
+        if self
+            .trains
+            .get(&id)
+            .is_some_and(|t| t.state == TrainState::Detached)
+        {
+            self.raise_stopped(id, false);
+        }
+    }
+}

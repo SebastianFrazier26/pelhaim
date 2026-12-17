@@ -31,7 +31,7 @@ fn cutoff(now: Ts, after: Option<Duration>) -> Option<Ts> {
 }
 
 impl Engine {
-    fn new_alert(
+    pub(super) fn new_alert(
         &self,
         id: AlertId,
         train: TrainId,
@@ -92,12 +92,14 @@ impl Engine {
         if self.alerts.iter().any(|a| a.id == aid && !a.is_open()) {
             return;
         }
+        // Observed questions are answered in the terminal; a launched train's from the board.
+        let answerable = self.drives(id);
         let alert = self.new_alert(
             aid.clone(),
             id,
             AlertKind::Question { questions },
             at,
-            false,
+            answerable,
         );
         self.raise(alert);
         self.train_mut(id).state = TrainState::Waiting(aid);

@@ -8,7 +8,7 @@ use pelhaim_board::{
 use pelhaim_core::testkit::{self, launch_cfg, plan4, ts};
 use pelhaim_core::{
     AlertId, Answer, AnswerOutcome, Choice, Command, Effect, Engine, Input, Job, LineKey,
-    OrchEvent, Origin, RefSnapshot, RestoredState, Snapshot, StationStatus, TrainState, Ts,
+    OrchEvent, Origin, RefSnapshot, RestoredState, Signal, Snapshot, StationStatus, TrainState, Ts,
 };
 
 fn t(hms: &str) -> Ts {
@@ -152,6 +152,56 @@ fn parallel_chains_fold_into_one_line_train() {
     assert_eq!(lts.len(), 1, "owner F: one train on the line");
     assert_eq!(lts[0].members.len(), 3, "a (done), b and c");
     assert_eq!(lts[0].state(&s), &TrainState::Working);
+    frame(&s);
+}
+
+#[test]
+fn waiting_agent_makes_line_train_waiting() {
+    let (mut e, alert) = drafted();
+    e.answer(
+        Answer {
+            alert_id: alert,
+            choice: Choice::Options(vec![0]),
+            origin: Origin::Local,
+        },
+        t("09:05:00"),
+    );
+    ready(&mut e, "a");
+    let a = e
+        .snapshot()
+        .stations
+        .values()
+        .find(|s| s.title == "Lay the groundwork")
+        .unwrap()
+        .id;
+    e.settle_station_for_test(a, StationStatus::Done, t("10:00:00"));
+    ready(&mut e, "b");
+    ready(&mut e, "c");
+    let c = e
+        .snapshot()
+        .trains
+        .values()
+        .find(|t| t.session.0.contains("/c-"))
+        .unwrap()
+        .id;
+    e.apply(Input::Orch(OrchEvent::Signal {
+        train: c,
+        signal: Signal::Ask {
+            questions: vec![testkit::question("Input", "Reject or clamp?", &["Reject"])],
+        },
+    }));
+
+    let s = e.snapshot();
+    assert!(matches!(s.trains[&c].state, TrainState::Waiting(_)));
+    let lts: Vec<_> = line_trains(&s)
+        .into_iter()
+        .filter(|lt| lt.line == proj())
+        .collect();
+    assert_eq!(lts.len(), 1);
+    assert!(
+        matches!(lts[0].state(&s), TrainState::Waiting(_)),
+        "owner F: waiting beats working"
+    );
     frame(&s);
 }
 

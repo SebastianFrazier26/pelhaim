@@ -1,3 +1,4 @@
+use super::launched::ParkAnswer;
 use super::plans::ReviewAnswer;
 use super::{
     AlertEvent, Answer, AnswerOutcome, Choice, Command, Effect, Engine, LogError, OwnerEvent,
@@ -7,16 +8,31 @@ use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, TrainId};
 use crate::model::{
     Alert, AlertKind, AlertState, AnsweredBy, AssignTarget, Decision, LineKey, Origin, Who,
 };
-use crate::text::truncate_chars;
+use crate::text::{sanitize_line, truncate_chars};
 
-const QUESTION_TITLE_CHARS: usize = 60;
+pub(super) const QUESTION_TITLE_CHARS: usize = 60;
+const TYPED_ANSWER_CHARS: usize = 120;
 /// §7.6: a bold one-line title.
 pub(super) const DECISION_TITLE_CHARS: usize = 160;
 
 enum AfterAnswer {
-    Nothing,
     Assign(SessionKey, AssignTarget),
     Review(PlanId, ReviewAnswer),
+    /// A launched train's question: the answer goes to the train and is logged (§8.5 rule 2).
+    Answered(TrainId, String),
+    Send(TrainId, String),
+    Permit {
+        train: TrainId,
+        request_id: String,
+        allow: bool,
+        always: Option<String>,
+    },
+    MarkComplete(TrainId),
+    Park(Option<TrainId>, DecisionId, ParkAnswer),
+}
+
+fn typed(text: &str) -> String {
+    truncate_chars(&sanitize_line(text), TYPED_ANSWER_CHARS)
 }
 
 impl Engine {
@@ -194,10 +210,62 @@ impl Engine {
             (AlertKind::AssignProject { .. }, Choice::Text(_)) => {
                 return AnswerOutcome::InvalidChoice;
             }
-            (AlertKind::Question { questions }, choice) => match question_answer(questions, choice)
-            {
-                Some(text) => (text, AfterAnswer::Nothing),
-                None => return AnswerOutcome::InvalidChoice,
+            // Only a launched train's question is answerable here.
+            (AlertKind::Question { questions }, choice) => {
+                match (question_answer(questions, choice), alert.train) {
+                    (Some(text), Some(train)) => (text.clone(), AfterAnswer::Answered(train, text)),
+                    _ => return AnswerOutcome::InvalidChoice,
+                }
+            }
+            (
+                AlertKind::Permission {
+                    tool, request_id, ..
+                },
+                Choice::Options(picked),
+            ) => {
+                let Some(train) = alert.train else {
+                    return AnswerOutcome::InvalidChoice;
+                };
+                let (label, allow, always) = match picked.as_slice() {
+                    [0] => ("Yes", true, None),
+                    [1] => ("No", false, None),
+                    [2] => ("Always for this train", true, Some(tool.clone())),
+                    _ => return AnswerOutcome::InvalidChoice,
+                };
+                let after = AfterAnswer::Permit {
+                    train,
+                    request_id: request_id.clone(),
+                    allow,
+                    always,
+                };
+                (label.to_string(), after)
+            }
+            (AlertKind::Permission { .. }, Choice::Text(_)) => {
+                return AnswerOutcome::InvalidChoice;
+            }
+            (AlertKind::Stopped { can_send, .. }, choice) => match (choice, alert.train) {
+                (Choice::Options(o), Some(train))
+                    if o.as_slice() == [0] && self.active_step(train).is_some() =>
+                {
+                    ("Mark complete".into(), AfterAnswer::MarkComplete(train))
+                }
+                (Choice::Text(t), Some(train))
+                    if *can_send && !t.trim().is_empty() && self.drives(train) =>
+                {
+                    (typed(t), AfterAnswer::Send(train, t.clone()))
+                }
+                _ => return AnswerOutcome::InvalidChoice,
+            },
+            (AlertKind::ParkedDefault { decision, .. }, choice) => match choice {
+                Choice::Options(o) if o.as_slice() == [0] => (
+                    "Confirm default".into(),
+                    AfterAnswer::Park(alert.train, *decision, ParkAnswer::Confirm),
+                ),
+                Choice::Text(t) if !t.trim().is_empty() => (
+                    typed(t),
+                    AfterAnswer::Park(alert.train, *decision, ParkAnswer::Override(t.clone())),
+                ),
+                _ => return AnswerOutcome::InvalidChoice,
             },
             (
                 AlertKind::PlanReview {
@@ -240,11 +308,30 @@ impl Engine {
         self.effects
             .push(Effect::Alert(AlertEvent::Answered(alert)));
         match after {
-            AfterAnswer::Nothing => {}
             AfterAnswer::Assign(session, target) => self.assign(session, target, now),
             AfterAnswer::Review(plan, act) => {
                 self.apply_review(plan, act, &alert_id, a.origin, now)
             }
+            AfterAnswer::Answered(train, text) => {
+                if self.drives(train) {
+                    self.send(train, text);
+                }
+                // A launched train is always on its project's line, so a project is known.
+                let _ = self.log_decision_as(&alert_id, None, now, a.origin);
+            }
+            AfterAnswer::Send(train, text) => {
+                self.send(train, text);
+            }
+            AfterAnswer::Permit {
+                train,
+                request_id,
+                allow,
+                always,
+            } => self.answer_permission(train, &alert_id, request_id, allow, always),
+            AfterAnswer::MarkComplete(train) => {
+                self.step_complete(train, "Marked complete by the owner".into(), None, true);
+            }
+            AfterAnswer::Park(train, decision, act) => self.answer_park(train, decision, act),
         }
         AnswerOutcome::Accepted
     }
@@ -254,6 +341,16 @@ impl Engine {
         alert_id: &AlertId,
         project: Option<String>,
         at: Ts,
+    ) -> Result<(), LogError> {
+        self.log_decision_as(alert_id, project, at, Origin::Local)
+    }
+
+    fn log_decision_as(
+        &mut self,
+        alert_id: &AlertId,
+        project: Option<String>,
+        at: Ts,
+        origin: Origin,
     ) -> Result<(), LogError> {
         let idx = self
             .alerts
@@ -319,7 +416,7 @@ impl Engine {
             title,
             why,
             who: Who::Owner,
-            origin: Origin::Local,
+            origin,
             source_alert: Some(alert_id.clone()),
             at,
         });
