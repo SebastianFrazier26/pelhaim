@@ -1,0 +1,949 @@
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use pelhaim_core::{AlertId, PrSpec, RefSnapshot, WorktreeReq};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+const ERROR_LINE_MAX: usize = 200;
+
+/// The name `moved` reports when the root's `git status --porcelain` changed.
+pub const ROOT_WORKING_TREE: &str = "working tree";
+
+pub struct Git {
+    pub root: PathBuf,
+    pub base_branch: String,
+    pub branch_prefix: String,
+    pub git_bin: PathBuf,
+    pub gh_bin: PathBuf,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum WorktreeOutcome {
+    Ready {
+        path: PathBuf,
+        refs: RefSnapshot,
+    },
+    Failed(String),
+    Conflict {
+        path: PathBuf,
+        other: String,
+        files: Vec<String>,
+    },
+}
+
+/// Proof that the owner answered a GitApproval: only crate code can build one, so
+/// `push_and_open` is unreachable from outside the orchestrator.
+pub struct ApprovedPush {
+    pub(crate) alert: AlertId,
+}
+
+enum Merged {
+    Clean,
+    Conflict { other: String, files: Vec<String> },
+    Failed(String),
+}
+
+impl Git {
+    pub async fn prepare(&self, req: &WorktreeReq, worktree_root: &Path) -> WorktreeOutcome {
+        if let Err(why) = self.check_request(req) {
+            return WorktreeOutcome::Failed(why);
+        }
+        if let Err(why) = self.check_root().await {
+            return WorktreeOutcome::Failed(why);
+        }
+        match self.branch_exists(&req.branch).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return WorktreeOutcome::Failed(format!(
+                    "branch {} already exists; pelhaim never reuses a branch",
+                    req.branch
+                ));
+            }
+            Err(why) => return WorktreeOutcome::Failed(why),
+        }
+        let path = worktree_root.join(&req.project).join(&req.path_leaf);
+        // Checked here because `git worktree add` itself accepts an existing empty directory.
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return WorktreeOutcome::Failed(format!(
+                "worktree path {} already exists; pelhaim never reuses a path",
+                path.display()
+            ));
+        }
+        if let Some(parent) = path.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            return WorktreeOutcome::Failed(format!("creating {}: {e}", parent.display()));
+        }
+        let add = [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("-b"),
+            OsStr::new(&req.branch),
+            path.as_os_str(),
+            OsStr::new(&req.base),
+        ];
+        if let Err(why) = self.git_ok(&self.root, add, "git worktree add").await {
+            return WorktreeOutcome::Failed(why);
+        }
+        match self.merge_all(&path, &req.merge).await {
+            Merged::Clean => match self.snapshot().await {
+                Ok(refs) => WorktreeOutcome::Ready { path, refs },
+                Err(e) => self.abandon(&path, e.to_string()).await,
+            },
+            Merged::Conflict { other, files } => WorktreeOutcome::Conflict { path, other, files },
+            Merged::Failed(why) => self.abandon(&path, why).await,
+        }
+    }
+
+    /// A worktree this call just made is removed (never forced) on failure, so the
+    /// engine's "no worktree" retry with the next train number holds. Its branch stays.
+    async fn abandon(&self, path: &Path, why: String) -> WorktreeOutcome {
+        if let Err(e) = self.remove_worktree(path).await {
+            tracing::warn!(path = %path.display(), "leaving worktree after failed prepare: {e}");
+        }
+        WorktreeOutcome::Failed(why)
+    }
+
+    pub async fn retry_merge(&self, req: &WorktreeReq, path: &Path) -> WorktreeOutcome {
+        if let Err(why) = self.check_request(req) {
+            return WorktreeOutcome::Failed(why);
+        }
+        if let Err(why) = self.check_own_worktree(path, &req.branch).await {
+            return WorktreeOutcome::Failed(why);
+        }
+        // Only someone else's merge can be in progress here (ours always abort), and
+        // aborting it would throw away their resolution.
+        if self.merge_in_progress(path).await {
+            return WorktreeOutcome::Failed(format!(
+                "a merge is in progress in {}; finish or abort it, then retry",
+                path.display()
+            ));
+        }
+        match self.merge_all(path, &req.merge).await {
+            Merged::Clean => match self.snapshot().await {
+                Ok(refs) => WorktreeOutcome::Ready {
+                    path: path.to_path_buf(),
+                    refs,
+                },
+                Err(e) => WorktreeOutcome::Failed(e.to_string()),
+            },
+            Merged::Conflict { other, files } => WorktreeOutcome::Conflict {
+                path: path.to_path_buf(),
+                other,
+                files,
+            },
+            Merged::Failed(why) => WorktreeOutcome::Failed(why),
+        }
+    }
+
+    pub async fn snapshot(&self) -> io::Result<RefSnapshot> {
+        let base = format!("refs/heads/{}", self.base_branch);
+        let listed = self
+            .git_ok(
+                &self.root,
+                [
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    &base,
+                    "refs/remotes",
+                ],
+                "git for-each-ref",
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let refs = listed
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(name, _)| *name == base || name.starts_with("refs/remotes/"))
+            .map(|(name, sha)| (name.to_string(), sha.to_string()))
+            .collect();
+        // `--no-optional-locks`: a status refresh must not take the index lock from
+        // under the owner's own git commands in the root.
+        let status = self
+            .git_ok(
+                &self.root,
+                ["--no-optional-locks", "status", "--porcelain"],
+                "git status",
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let root_status = Sha256::digest(status.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(RefSnapshot { refs, root_status })
+    }
+
+    pub async fn moved(&self, before: &RefSnapshot) -> io::Result<Vec<String>> {
+        let now = self.snapshot().await?;
+        let names: BTreeSet<&String> = before.refs.keys().chain(now.refs.keys()).collect();
+        let mut moved: Vec<String> = names
+            .into_iter()
+            .filter(|n| before.refs.get(*n) != now.refs.get(*n))
+            .cloned()
+            .collect();
+        if before.root_status != now.root_status {
+            moved.push(ROOT_WORKING_TREE.to_string());
+        }
+        Ok(moved)
+    }
+
+    pub async fn fill_pr(&self, pr: &mut PrSpec) -> io::Result<()> {
+        for r in [&pr.base, &pr.branch] {
+            if !plain_ref(r) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{r:?} is not a usable ref name"),
+                ));
+            }
+        }
+        let range = format!("{}..{}", pr.base, pr.branch);
+        let log = self
+            .git_ok(
+                &self.root,
+                ["log", "--no-color", "--format=%h %s", &range],
+                "git log",
+            )
+            .await
+            .map_err(io::Error::other)?;
+        pr.commits = log
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        pr.diffstat = self
+            .stat(&self.root, &format!("{}...{}", pr.base, pr.branch))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn diffstat(&self, worktree: &Path, base: &str) -> io::Result<String> {
+        if !plain_ref(base) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{base:?} is not a usable ref name"),
+            ));
+        }
+        self.stat(worktree, &format!("{base}...HEAD")).await
+    }
+
+    async fn stat(&self, dir: &Path, range: &str) -> io::Result<String> {
+        let out = self
+            .git_ok(dir, ["diff", "--no-color", "--stat", range], "git diff")
+            .await
+            .map_err(io::Error::other)?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    /// Stops at the first failure, leaving later PRs unpushed; nothing here retries.
+    pub async fn push_and_open(
+        &self,
+        approval: &ApprovedPush,
+        prs: &[PrSpec],
+    ) -> Result<Vec<String>, String> {
+        tracing::info!(alert = %approval.alert.0, prs = prs.len(), "approved push");
+        let mut urls = Vec::with_capacity(prs.len());
+        for pr in prs {
+            self.check_branch(&pr.branch)
+                .map_err(|why| format!("git push: {why}"))?;
+            if !plain_ref(&pr.base) {
+                return Err(format!(
+                    "gh pr create: {:?} is not a usable base branch",
+                    pr.base
+                ));
+            }
+            // A bare `<branch>` refspec can be remapped by `remote.origin.push`; spelling out
+            // the destination keeps the push off every ref but the train's own.
+            let refspec = format!("refs/heads/{0}:refs/heads/{0}", pr.branch);
+            let out = self
+                .git(&self.root, ["push", "-u", "origin", &refspec])
+                .await
+                .map_err(|e| format!("git push: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("git push: {}", failure_line(&out)));
+            }
+
+            let mut gh = child(&self.gh_bin);
+            gh.current_dir(&self.root)
+                .env("GH_PROMPT_DISABLED", "1")
+                .args(["pr", "create", "--base", &pr.base, "--head", &pr.branch])
+                .args(["--title", &pr.title, "--body-file", "-"])
+                .stdin(Stdio::piped());
+            let mut running = gh.spawn().map_err(|e| format!("gh pr create: {e}"))?;
+            let stdin = running.stdin.take();
+            // Written while gh runs, so a gh that prints before reading cannot deadlock us.
+            let write = async {
+                if let Some(mut s) = stdin {
+                    let _ = s.write_all(pr.body.as_bytes()).await;
+                }
+            };
+            let ((), out) = tokio::join!(write, running.wait_with_output());
+            let out = out.map_err(|e| format!("gh pr create: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("gh pr create: {}", failure_line(&out)));
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            match stdout.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+                Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+                    urls.push(url.to_string());
+                }
+                _ => return Err("gh pr create: no pull request URL in its output".to_string()),
+            }
+        }
+        Ok(urls)
+    }
+
+    pub async fn remove_worktree(&self, path: &Path) -> io::Result<()> {
+        self.git_ok(
+            &self.root,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                path.as_os_str(),
+            ],
+            "git worktree remove",
+        )
+        .await
+        .map(drop)
+        .map_err(io::Error::other)
+    }
+
+    fn check_branch(&self, branch: &str) -> Result<(), String> {
+        if branch == self.base_branch {
+            return Err(format!(
+                "branch {branch} is the base branch; pelhaim never works on it"
+            ));
+        }
+        if !branch.starts_with(&self.branch_prefix) || branch.len() == self.branch_prefix.len() {
+            return Err(format!(
+                "branch {branch} lacks the prefix {}",
+                self.branch_prefix
+            ));
+        }
+        if !plain_ref(branch) {
+            return Err(format!("{branch:?} is not a usable branch name"));
+        }
+        Ok(())
+    }
+
+    fn check_request(&self, req: &WorktreeReq) -> Result<(), String> {
+        self.check_branch(&req.branch)?;
+        for r in std::iter::once(&req.base).chain(&req.merge) {
+            if !plain_ref(r) {
+                return Err(format!("{r:?} is not a usable ref name"));
+            }
+        }
+        for name in [&req.project, &req.path_leaf] {
+            if !plain_name(name) {
+                return Err(format!("{name:?} is not a plain directory name"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_root(&self) -> Result<(), String> {
+        let inside = self
+            .git_ok(
+                &self.root,
+                ["rev-parse", "--is-inside-work-tree"],
+                "git rev-parse",
+            )
+            .await
+            .map_err(|why| format!("{} is not a git work tree ({why})", self.root.display()))?;
+        if inside.trim() == "true" {
+            Ok(())
+        } else {
+            Err(format!("{} is not a git work tree", self.root.display()))
+        }
+    }
+
+    async fn branch_exists(&self, branch: &str) -> Result<bool, String> {
+        let full = format!("refs/heads/{branch}");
+        let out = self
+            .git(&self.root, ["show-ref", "--verify", "--quiet", &full])
+            .await
+            .map_err(|e| format!("git show-ref: {e}"))?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(format!("git show-ref: {}", failure_line(&out))),
+        }
+    }
+
+    async fn check_own_worktree(&self, path: &Path, branch: &str) -> Result<(), String> {
+        let not_ours = || {
+            format!(
+                "{} is not this project's worktree for {branch}",
+                path.display()
+            )
+        };
+        let head = self
+            .git_ok(
+                path,
+                ["symbolic-ref", "--short", "-q", "HEAD"],
+                "git symbolic-ref",
+            )
+            .await
+            .map_err(|_| not_ours())?;
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        let theirs = self.git_ok(path, common, "git rev-parse").await;
+        let ours = self.git_ok(&self.root, common, "git rev-parse").await?;
+        let same = theirs.is_ok_and(|t| {
+            let canon = |s: &str| std::fs::canonicalize(s.trim()).ok();
+            canon(&t).is_some() && canon(&t) == canon(&ours)
+        });
+        if head.trim() == branch && same {
+            Ok(())
+        } else {
+            Err(not_ours())
+        }
+    }
+
+    async fn merge_in_progress(&self, dir: &Path) -> bool {
+        self.git(dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+            .await
+            .is_ok_and(|o| o.status.success())
+    }
+
+    async fn merge_all(&self, dir: &Path, merges: &[String]) -> Merged {
+        for other in merges {
+            let out = match self
+                .git(dir, ["merge", "--no-ff", "--no-edit", other.as_str()])
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => return Merged::Failed(format!("git merge: {e}")),
+            };
+            if out.status.success() {
+                continue;
+            }
+            let files = self
+                .git_ok(
+                    dir,
+                    ["diff", "--name-only", "-z", "--diff-filter=U"],
+                    "git diff",
+                )
+                .await
+                .map(|s| {
+                    s.split('\0')
+                        .filter(|f| !f.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if self.merge_in_progress(dir).await
+                && let Err(why) = self
+                    .git_ok(dir, ["merge", "--abort"], "git merge --abort")
+                    .await
+            {
+                return Merged::Failed(why);
+            }
+            if files.is_empty() {
+                return Merged::Failed(format!("git merge {other}: {}", failure_line(&out)));
+            }
+            return Merged::Conflict {
+                other: other.clone(),
+                files,
+            };
+        }
+        Merged::Clean
+    }
+
+    async fn git<I, S>(&self, dir: &Path, args: I) -> io::Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut c = child(&self.git_bin);
+        c.arg("-C").arg(dir).args(args);
+        c.output().await
+    }
+
+    /// Stdout on success, else `"<what>: <first error line>"`.
+    async fn git_ok<I, S>(&self, dir: &Path, args: I, what: &str) -> Result<String, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let out = self
+            .git(dir, args)
+            .await
+            .map_err(|e| format!("{what}: {e}"))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(format!("{what}: {}", failure_line(&out)))
+        }
+    }
+}
+
+fn child(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    c.env("GIT_TERMINAL_PROMPT", "0")
+        // An inherited GIT_DIR (pelhaim started from inside a git hook, say) would
+        // point every call at another repository.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    c.process_group(0);
+    c
+}
+
+/// Not empty, no leading `-` (it would parse as an option) or `+` (a forced refspec),
+/// no `:` (a `src:dst` refspec could name the base), whitespace or control characters.
+fn plain_ref(r: &str) -> bool {
+    !r.is_empty()
+        && !r.starts_with(['-', '+'])
+        && !r
+            .chars()
+            .any(|c| c == ':' || c.is_whitespace() || c.is_control())
+}
+
+fn plain_name(n: &str) -> bool {
+    !n.is_empty()
+        && n != "."
+        && n != ".."
+        && !n
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control())
+}
+
+fn failure_line(out: &Output) -> String {
+    let line = first_line(&out.stderr);
+    if !line.is_empty() {
+        return line;
+    }
+    let line = first_line(&out.stdout);
+    if line.is_empty() {
+        out.status.to_string()
+    } else {
+        line
+    }
+}
+
+/// The first non-empty line, with any `user:token@` in a URL masked, at most 200 chars.
+fn first_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    redact_userinfo(line).chars().take(ERROR_LINE_MAX).collect()
+}
+
+fn redact_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c == '\'' || c == '"' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use pelhaim_core::StationId;
+    use std::process::Command;
+
+    /// git.rs's own copy of the `tests/git_flow.rs` sandbox (F18 keeps these tests inside the
+    /// crate): tempdir repos, a bare `origin` beside them, and a git wrapper pinning `HOME`
+    /// and the global config, whose `protocol.allow = never` blocks every non-file remote.
+    struct Sandbox {
+        dir: tempfile::TempDir,
+        home: PathBuf,
+        config: PathBuf,
+        real_git: PathBuf,
+    }
+
+    fn write_script(p: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let src = p.with_extension("src");
+        std::fs::write(&src, body).unwrap();
+        assert!(
+            Command::new("cp")
+                .arg(&src)
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let config = dir.path().join("gitconfig");
+            std::fs::write(
+                &config,
+                "[user]\n\tname = Pelhaim Test\n\temail = pelhaim-test@example.invalid\n\
+                 [commit]\n\tgpgsign = false\n\
+                 [protocol]\n\tallow = never\n\
+                 [protocol \"file\"]\n\tallow = always\n",
+            )
+            .unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            let real_git = std::env::split_paths(&path)
+                .map(|d| d.join("git"))
+                .find(|p| p.is_file())
+                .expect("git on PATH");
+            let s = Sandbox {
+                dir,
+                home,
+                config,
+                real_git,
+            };
+            write_script(
+                &s.git_bin(),
+                &format!(
+                    "#!/bin/sh\nHOME='{h}'; export HOME\nXDG_CONFIG_HOME='{h}/.config'; export XDG_CONFIG_HOME\n\
+                     GIT_CONFIG_GLOBAL='{c}'; export GIT_CONFIG_GLOBAL\n\
+                     GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_NOSYSTEM\nexec '{g}' \"$@\"\n",
+                    h = s.home.display(),
+                    c = s.config.display(),
+                    g = s.real_git.display()
+                ),
+            );
+            write_script(
+                &s.gh_bin(),
+                &format!(
+                    "#!/bin/sh\nd='{d}'\nn=$(( $(cat \"$d/gh-count\" 2>/dev/null || echo 0) + 1 ))\n\
+                     echo $n > \"$d/gh-count\"\npwd > \"$d/gh-cwd-$n.txt\"\n\
+                     printf '%s\\n' \"$@\" > \"$d/gh-argv-$n.txt\"\ncat > \"$d/gh-body-$n.txt\"\n\
+                     echo \"https://example.invalid/pr/$n\"\n",
+                    d = s.dir.path().display()
+                ),
+            );
+            s
+        }
+
+        fn git_bin(&self) -> PathBuf {
+            self.dir.path().join("git")
+        }
+
+        fn gh_bin(&self) -> PathBuf {
+            self.dir.path().join("gh")
+        }
+
+        fn git(&self, cwd: &Path, args: &[&str]) -> String {
+            let out = Command::new(&self.real_git)
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("HOME", &self.home)
+                .env("XDG_CONFIG_HOME", self.home.join(".config"))
+                .env("GIT_CONFIG_GLOBAL", &self.config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        }
+
+        fn commit(&self, dir: &Path, file: &str, msg: &str) -> String {
+            std::fs::write(dir.join(file), msg).unwrap();
+            self.git(dir, &["add", file]);
+            self.git(dir, &["commit", "-q", "-m", msg]);
+            self.git(dir, &["rev-parse", "HEAD"])
+        }
+
+        fn repo(&self) -> PathBuf {
+            let root = self.dir.path().join("proj");
+            std::fs::create_dir_all(&root).unwrap();
+            self.git(&root, &["init", "-q", "-b", "main"]);
+            self.commit(&root, "README.md", "initial");
+            root
+        }
+
+        fn git_for(&self, root: &Path) -> Git {
+            Git {
+                root: root.to_path_buf(),
+                base_branch: "main".to_string(),
+                branch_prefix: "pelhaim/".to_string(),
+                git_bin: self.git_bin(),
+                gh_bin: self.gh_bin(),
+            }
+        }
+
+        fn gh_runs(&self) -> usize {
+            std::fs::read_to_string(self.dir.path().join("gh-count"))
+                .map_or(0, |s| s.trim().parse().unwrap())
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.path().join(name)).unwrap()
+        }
+
+        async fn branch(&self, git: &Git, leaf: &str, base: &str) -> PathBuf {
+            let req = WorktreeReq {
+                station: StationId(1),
+                project: "demo".to_string(),
+                branch: format!("pelhaim/demo/{leaf}"),
+                path_leaf: leaf.to_string(),
+                base: base.to_string(),
+                merge: Vec::new(),
+            };
+            match git.prepare(&req, &self.dir.path().join("worktrees")).await {
+                WorktreeOutcome::Ready { path, .. } => path,
+                other => panic!("prepare: {other:?}"),
+            }
+        }
+    }
+
+    fn pr(branch: &str, base: &str, title: &str, body: &str) -> PrSpec {
+        PrSpec {
+            branch: branch.to_string(),
+            base: base.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            commits: Vec::new(),
+            diffstat: String::new(),
+        }
+    }
+
+    fn approval() -> ApprovedPush {
+        ApprovedPush {
+            alert: AlertId("git:demo:1".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn push_and_pr_uses_bare_origin_and_fake_gh() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let origin = s.dir.path().join("origin.git");
+        s.git(
+            s.dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                root.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        s.git(
+            &root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        let origin_main = s.git(&origin, &["rev-parse", "refs/heads/main"]);
+        let git = s.git_for(&root);
+        let wa = s.branch(&git, "a-1", "main").await;
+        let a_tip = s.commit(&wa, "a.txt", "step a");
+        let wb = s.branch(&git, "b-2", "pelhaim/demo/a-1").await;
+        let b_tip = s.commit(&wb, "b.txt", "step b");
+
+        let prs = [
+            pr(
+                "pelhaim/demo/a-1",
+                "main",
+                "Step a",
+                "body of a\nline two\n",
+            ),
+            pr(
+                "pelhaim/demo/b-2",
+                "pelhaim/demo/a-1",
+                "Step b",
+                "body of b",
+            ),
+        ];
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+
+        assert_eq!(
+            urls,
+            [
+                "https://example.invalid/pr/1",
+                "https://example.invalid/pr/2"
+            ]
+        );
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            a_tip
+        );
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/b-2"]),
+            b_tip
+        );
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/main"]),
+            origin_main
+        );
+        assert_eq!(
+            s.git(
+                &root,
+                &["rev-parse", "--abbrev-ref", "pelhaim/demo/a-1@{upstream}"]
+            ),
+            "origin/pelhaim/demo/a-1"
+        );
+        assert_eq!(
+            s.read("gh-argv-1.txt").lines().collect::<Vec<_>>(),
+            [
+                "pr",
+                "create",
+                "--base",
+                "main",
+                "--head",
+                "pelhaim/demo/a-1",
+                "--title",
+                "Step a",
+                "--body-file",
+                "-"
+            ]
+        );
+        assert_eq!(
+            s.read("gh-argv-2.txt").lines().collect::<Vec<_>>(),
+            [
+                "pr",
+                "create",
+                "--base",
+                "pelhaim/demo/a-1",
+                "--head",
+                "pelhaim/demo/b-2",
+                "--title",
+                "Step b",
+                "--body-file",
+                "-"
+            ]
+        );
+        assert_eq!(s.read("gh-body-1.txt"), "body of a\nline two\n");
+        assert_eq!(s.read("gh-body-2.txt"), "body of b");
+        assert_eq!(
+            Path::new(s.read("gh-cwd-1.txt").trim())
+                .canonicalize()
+                .unwrap(),
+            root.canonicalize().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn push_without_origin_reports_error() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        s.commit(&w, "a.txt", "step a");
+
+        let err = git
+            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .await
+            .unwrap_err();
+
+        assert!(err.starts_with("git push: "), "{err}");
+        assert!(err.contains("origin"), "{err}");
+        assert!(err.chars().count() <= "git push: ".len() + 200, "{err}");
+        assert!(!err.contains('\n'));
+        assert_eq!(s.gh_runs(), 0, "gh must not run after a failed push");
+    }
+
+    #[tokio::test]
+    async fn push_refuses_base_and_unprefixed_branches() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let origin = s.dir.path().join("origin.git");
+        s.git(
+            s.dir.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        s.git(
+            &root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        s.git(&root, &["branch", "feature/x"]);
+        let git = s.git_for(&root);
+
+        for branch in [
+            "main",
+            "feature/x",
+            "pelhaim/demo/a:main",
+            "pelhaim/demo/+x",
+        ] {
+            let err = git
+                .push_and_open(&approval(), &[pr(branch, "main", "t", "b")])
+                .await
+                .unwrap_err();
+            assert!(err.starts_with("git push: "), "{err}");
+        }
+        assert_eq!(
+            s.git(&origin, &["for-each-ref"]),
+            "",
+            "nothing reached origin"
+        );
+        assert_eq!(s.gh_runs(), 0);
+    }
+
+    #[test]
+    fn redacts_userinfo_and_caps_the_first_line() {
+        assert_eq!(
+            first_line(b"\nfatal: unable to access 'https://bob:s3cret@host/x.git/': 403\nmore"),
+            "fatal: unable to access 'https://***@host/x.git/': 403"
+        );
+        assert_eq!(first_line(b"ok https://host/a@b"), "ok https://host/a@b");
+        assert_eq!(first_line("é".repeat(300).as_bytes()).chars().count(), 200);
+        assert_eq!(first_line(b""), "");
+    }
+
+    #[test]
+    fn source_never_merges_into_base_or_runs_pr_merge() {
+        let src = include_str!("git.rs");
+        let code = &src[..src.find("#[cfg(all(test, unix))]").unwrap()];
+        for banned in [
+            "pr merge",
+            "\"merge\", \"--into",
+            "--force",
+            "\"-f\"",
+            "\"-D\"",
+            "\"reset\"",
+            "--hard",
+            "--no-verify",
+            "\"commit\"",
+            "\"checkout\"",
+            "\"switch\"",
+            "sh -c",
+        ] {
+            assert!(!code.contains(banned), "git.rs contains {banned:?}");
+        }
+        assert_eq!(code.matches("\"push\"").count(), 1, "one push site");
+        assert_eq!(code.matches("\"pr\", \"create\"").count(), 1, "one PR site");
+        let push_fn = &code[code.find("pub async fn push_and_open").unwrap()..];
+        let push_fn = &push_fn[..push_fn.find("\n    }\n").unwrap()];
+        assert!(push_fn.contains("\"push\"") && push_fn.contains("\"pr\", \"create\""));
+    }
+}

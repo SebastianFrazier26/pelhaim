@@ -4,6 +4,7 @@ pub mod config;
 pub mod doctor;
 pub mod engine_task;
 pub mod env;
+pub mod git;
 pub mod keep_awake;
 pub mod plan_file;
 pub mod policy;
