@@ -1,6 +1,6 @@
 # pelhaim — agent notes
 
-Rust workspace: a subway-style board that observes Claude Code and Codex sessions. Spec: `docs/superpowers/specs/`. Plans: `docs/superpowers/plans/`.
+Rust workspace: a subway-style board that observes Claude Code and Codex sessions and, in launch mode, plans and runs them (one agent per plan step, each in its own git worktree). Spec: `docs/superpowers/specs/`. Plans: `docs/superpowers/plans/`.
 
 ## PATH
 
@@ -14,32 +14,36 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - Build: `cargo build --workspace`
 - Test: `cargo test --workspace`
-- Run: `cargo run -p pelhaim -- observe` (also `doctor`, `decisions [--open]`, `--headless --dump-scene out.json`)
+- Run: `cargo run -p pelhaim -- observe` (also `doctor`, `decisions [--open]`, `--headless --dump-scene out.json`, `plan --project <slug> "goal"`, `launch --project <slug> [--tool codex] [--estimate 2h] "prompt"`; hidden `mcp-step`, which pelhaim spawns for Claude). A bare run, `observe`, `plan` and `launch` open the GPU window and never exit: never run them from a test or a script.
 - Gate (must pass before every commit):
 
   ```sh
   cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
   ```
 
+- GPU goldens (not in the gate's default features): `cargo test -p pelhaim-gpu --features gpu-goldens`
 - Licences and advisories: `cargo deny check`
 - App icon: `tools/icon/build.sh` (PNGs, iconset and `.icns` under `assets/icon/`); macOS app: `scripts/bundle-macos.sh [--install]` → `target/pelhaim.app`
 
 ## Layout
 
-`crates/pelhaim-core` (pure engine, no IO) ← `pelhaim-store`, `pelhaim-adapters`, `pelhaim-board`, `pelhaim-remote`; `pelhaim-board` ← `pelhaim-gpu`; everything ← `crates/pelhaim` (the binary, with logic in `src/lib.rs` and a thin `main.rs`).
+`crates/pelhaim-core` (pure engine, no IO) ← `pelhaim-store`, `pelhaim-adapters`, `pelhaim-board`, `pelhaim-remote`; `pelhaim-board` ← `pelhaim-gpu`; everything ← `crates/pelhaim` (the binary, with logic in `src/lib.rs` and a thin `main.rs`). `pelhaim-fakes` is test-only (a dev-dependency).
 
-- `pelhaim-core`: the reducer (`Engine`), events, commands, snapshot, tag and milestone-marker parsing, the ETA correction factor, train numbers.
-- `pelhaim-store`: SQLite owner events and projections; the `DECISION-LOG.md` writer and open-decision reader.
-- `pelhaim-adapters`: read-only tailer, home watcher, `ObserveClaude` / `ObserveCodex`, tested CLI versions.
+- `pelhaim-core`: the reducer (`Engine`), events, commands, snapshot, tag and milestone-marker parsing, the ETA correction factor, train numbers; M2's plans (`plan.rs`: validation, derived flags, layout chains), the orchestrator contract (`orch.rs`: `Job`, `OrchEvent`, `Signal`), and the engine's plan, launched-agent and definition-of-done logic (`engine/{plans,launched,done}.rs`). `testkit` (feature) has `plan4()` and `finish_station`.
+- `pelhaim-store`: SQLite owner events and projections (schema 3: plans and stations; migration is forward-only); the `DECISION-LOG.md` writer and open-decision reader.
+- `pelhaim-adapters`: read-only tailer, home watcher, `ObserveClaude` / `ObserveCodex`, tested CLI versions; `launch/` builds the exact `claude` / `codex` argv, parses their JSON streams and completion signals, and owns the child processes (`TrainHandle`).
 - `pelhaim-board`: palette, pixel font, layout, scene (display list + hits), input handling, a11y tree.
 - `pelhaim-gpu`: wgpu renderer, winit app (`run_app`, `UiBackend`), offscreen render.
 - `pelhaim-remote`: the `RemoteApi` seam and compact snapshot.
-- `crates/pelhaim/src`: `cli` (clap), `config`, `env`, `run` (wiring, headless dump, `decisions`), `doctor`, `backend` (UI → engine), `engine_task`, `store_worker`, `keep_awake`.
+- `crates/pelhaim/src`: `cli` (clap), `config`, `env`, `run` (wiring, `BoardMode`, headless dump, `decisions`), `doctor` (also launch flags, Codex resume keys, `gh auth`, project repos), `backend` (UI → engine), `engine_task` (`EngineHandle`, `JobRunner`), `store_worker`, `keep_awake`; M2: `orchestrator` (runs the engine's jobs), `policy` (`[approval]` → permission argv), `git` (worktrees, merges, refs, approved push and PR), `checks`, `prompts` (train and planner prompts, `PLAN_SCHEMA`), `plan_file` (plan ⇄ TOML), `terminal` (take-over and editor scripts), `mcp_step` (the `step_complete` MCP server).
+- `pelhaim-fakes`: `pelhaim-fake-cli`, a scripted stand-in for `claude`, `codex` and `gh` (`install(dir, names)` writes wrappers; scripts in `<dir>/scripts/`, logs `argv-*.log`, `stdin-*.log`, `events-*.log`; canned `--help` / `--version` / `doctor` replies in `<dir>/scripts/<name>/`). See its `src/main.rs`.
 
 ## Fixtures and tests
 
 - Fixtures are synthetic, or scrubbed recordings of throwaway probe sessions (e.g. `crates/pelhaim-adapters/tests/fixtures/launch`, see `docs/spikes/2026-11-24-m2-cli-protocols.md`) — never real work sessions: `crates/pelhaim-adapters/tests/fixtures/{claude,codex}` and `crates/pelhaim/tests/fixtures/config`.
-- Tests never touch the real `~/.claude`, `~/.codex`, `~/.config/pelhaim` or `~/Developer/DECISION-LOG.md`: they copy fixtures into a tempdir and inject paths through an `Env` or a child's env (`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PELHAIM_DATA_DIR`, `PELHAIM_CONFIG`, `PATH`).
+- Tests never touch the real `~/.claude`, `~/.codex`, `~/.config/pelhaim`, `~/.local/share/pelhaim` or `~/Developer/DECISION-LOG.md`: they copy fixtures into a tempdir and inject paths through an `Env` or a child's env (`HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PELHAIM_DATA_DIR`, `PELHAIM_CONFIG`, `PATH`).
+- Tests never run a real `claude`, `codex`, `gh`, terminal or editor. Launch tests use `pelhaim-fakes`, tempdir repos with a bare `origin` beside them, git through a wrapper that pins `HOME`, `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`, and a recorder for the terminal (`crates/pelhaim/tests/{orchestrator,git_flow,m2_acceptance}.rs`). Put every CLI the code resolves by bare name (`git`, `gh`) into the injected `PATH`, and keep system directories out of it: the orchestrator resolves a bare name on the injected `PATH` only and fails the spawn if it is missing, but a rig that lists a system directory would still reach the real CLI.
+- `pelhaim doctor` runs the CLIs it finds (`--version`, `--help`, `codex doctor`, `gh auth status`, read-only git): in tests and by hand, only with `env_clear` and a fake `PATH`.
 
 ## Rules
 
@@ -47,6 +51,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 - Observe code never writes: adapters open session files with `File::open` only, and never write, rename, create or delete anything under `~/.claude` or `~/.codex`, or touch another process.
 - No transcript text is persisted or logged.
 - No `unsafe` (workspace lint `unsafe_code = "deny"`).
+- Never pass a dangerous permission flag (`--dangerously-skip-permissions`, `bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`) and add no config key for one. Permission argv comes only from `policy`; `git push` and `gh pr create` run only from an answered GitApproval (`ApprovedPush`); pelhaim never runs `gh pr merge` and never commits to, merges into or pushes the base branch.
 - Add dependencies with `cargo add`; commit `Cargo.lock`.
 
 ## Comments and CHANGELOG

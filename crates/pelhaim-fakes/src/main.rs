@@ -24,6 +24,9 @@
 //!   interrupt control request is answered (default `ack`, as Claude 2.1.332 does).
 //! - `{"ignore": ["stdin_eof", "sigint"]}`: survive those, to reach later shutdown rungs.
 //!
+//! `claude` or `codex` run with `--help`, with `--version`, or as `doctor` (as
+//! `pelhaim doctor` runs them) plays a canned reply instead; see `canned_name`.
+//!
 //! After the last step the fake idles like Claude between turns: stdin EOF exits 0.
 //! A SIGINT that is not ignored emits Claude's aborted `result` and exits 0 (S9); as `codex`
 //! it exits 130 with no output (Codex's own SIGINT output was not recorded in the spike).
@@ -401,6 +404,59 @@ async fn agent(fake: &Fake, args: &[String]) {
     }
 }
 
+/// `--help`, `--version` and `doctor` runs, which a launch never makes: `cli`, then the
+/// leading subcommand words, then `help` or `version` (`exec resume --help` →
+/// `cli-exec-resume-help`, `doctor --json -c …` → `cli-doctor`).
+fn canned_name(args: &[String]) -> Option<String> {
+    let flag = if args.iter().any(|a| a == "--help") {
+        Some("help")
+    } else if args.iter().any(|a| a == "--version") {
+        Some("version")
+    } else if args.first().is_some_and(|a| a == "doctor") {
+        None
+    } else {
+        return None;
+    };
+    let words = args.iter().take_while(|a| !a.starts_with('-'));
+    let parts: Vec<&str> = std::iter::once("cli")
+        .chain(words.map(String::as_str))
+        .chain(flag)
+        .collect();
+    Some(parts.join("-"))
+}
+
+/// Plays `<dir>/scripts/<name>/<canned>.json` (`emit`, `exit` and `sleep_ms` steps); with
+/// no such script it fails as clap does for an unknown subcommand.
+fn canned(fake: &Fake, canned: &str, args: &[String]) -> i32 {
+    let path = fake
+        .dir
+        .join("scripts")
+        .join(&fake.name)
+        .join(format!("{canned}.json"));
+    let Ok(bytes) = fs::read(&path) else {
+        let word = args.first().map_or("", String::as_str);
+        eprintln!("error: unrecognized subcommand '{word}'");
+        return 2;
+    };
+    let Ok(Value::Array(steps)) = serde_json::from_slice(&bytes) else {
+        eprintln!(
+            "pelhaim-fake-cli: {} is not a list of steps",
+            path.display()
+        );
+        return NO_SCRIPT;
+    };
+    for step in &steps {
+        if let Some(v) = step.get("emit") {
+            fake.emit(v);
+        } else if let Some(code) = step.get("exit").and_then(Value::as_i64) {
+            return i32::try_from(code).unwrap_or(1);
+        } else if let Some(ms) = step.get("sleep_ms").and_then(Value::as_u64) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+    0
+}
+
 fn gh(fake: &Fake) -> i32 {
     if fake.dir.join("gh-fail").exists() {
         eprintln!("gh: failure requested by the test");
@@ -449,6 +505,9 @@ fn main() {
 
     match fake.name.as_str() {
         "gh" => finish(gh(&fake)),
+        "claude" | "codex" if let Some(name) = canned_name(rest) => {
+            finish(canned(&fake, &name, rest));
+        }
         "claude" | "codex" => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
