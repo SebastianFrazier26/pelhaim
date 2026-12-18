@@ -82,8 +82,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A bare name is looked up on the `PATH` of `env`, so tests reach fakes through it; a
-/// name that is not found is left bare for the OS to resolve (and fail on) at spawn.
+/// Where a bare name that is not on the `PATH` of `env` resolves to. It has a separator,
+/// so the OS never searches the process's own `PATH` for it and the spawn fails.
+const NOT_ON_PATH: &str = "/pelhaim-not-on-PATH";
+
+/// A bare name is looked up on the `PATH` of `env` only. Leaving a miss bare would let the
+/// OS find it on the process's real `PATH`: a test rig without a fake `gh` ran the real one
+/// that way (2026-12-17).
 fn resolve_bin(name: &str, env: &dyn Env) -> PathBuf {
     if name.contains('/') {
         return expand_tilde(name, env);
@@ -93,7 +98,7 @@ fn resolve_bin(name: &str, env: &dyn Env) -> PathBuf {
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .map(|d| d.join(name))
         .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(name))
+        .unwrap_or_else(|| Path::new(NOT_ON_PATH).join(name))
 }
 
 impl Orchestrator {
@@ -864,6 +869,27 @@ async fn edit_plan(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, plan: Plan) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bare_name_missing_from_env_path_never_falls_back_to_the_real_path() {
+        use super::{NOT_ON_PATH, resolve_bin};
+        use crate::env::MapEnv;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gh"), "").unwrap();
+        let env = MapEnv::new("/tmp/h").with("PATH", dir.path().to_str().unwrap());
+        assert_eq!(resolve_bin("gh", &env), dir.path().join("gh"));
+        // `sh` is on every real PATH, so a bare fallback would find it.
+        let missing = resolve_bin("sh", &env);
+        assert_eq!(missing, Path::new(NOT_ON_PATH).join("sh"));
+        assert!(missing.is_absolute() && !missing.exists());
+        assert_eq!(
+            resolve_bin("sh", &MapEnv::new("/tmp/h")),
+            Path::new(NOT_ON_PATH).join("sh")
+        );
+        assert_eq!(resolve_bin("/opt/x/gh", &env), Path::new("/opt/x/gh"));
+    }
+
     /// §7.8: `push_and_open` is reachable only through an `ApprovedPush`, built in exactly
     /// one place (the `PushAndOpenPrs` job); no source here can merge a PR or lift a CLI's
     /// permission checks, and permission argv comes only from `policy`.
