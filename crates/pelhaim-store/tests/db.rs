@@ -1,7 +1,11 @@
 use chrono::{NaiveDate, TimeZone, Utc};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use pelhaim_core::{
-    AlertId, AssignTarget, Choice, Decision, DecisionId, Origin, OwnerEvent, RestoredState,
-    SessionKey, StationTiming, Ts, Who,
+    AlertId, AssignTarget, Check, Choice, Decision, DecisionId, Origin, OwnerEvent, Plan, PlanId,
+    PlanStatus, PlanStep, RefSnapshot, RestoredPlan, RestoredState, RestoredStation, SavedPlan,
+    SessionKey, StationStatus, StationTiming, Tool, Ts, Who,
 };
 use pelhaim_store::Store;
 use rusqlite::Connection;
@@ -285,7 +289,7 @@ fn reopening_db_keeps_data_and_schema_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let kinds: Vec<String> = conn
         .prepare("SELECT kind FROM events ORDER BY id")
         .unwrap()
@@ -366,23 +370,299 @@ fn station_timings_load_in_order_once_and_survive_rebuild() {
     assert_eq!(s.load().unwrap().timings, [a, b]);
 }
 
+const V1_SQL: &str = "
+CREATE TABLE events(id INTEGER PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE assignments(session_key TEXT PRIMARY KEY, target_json TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE tray(alert_id TEXT PRIMARY KEY);
+CREATE TABLE decisions(id INTEGER PRIMARY KEY, json TEXT NOT NULL, written_to_md INTEGER NOT NULL);
+CREATE UNIQUE INDEX decisions_source_alert ON decisions(json_extract(json, '$.source_alert'));
+PRAGMA user_version = 1;
+";
+
+const V2_SQL: &str = "
+CREATE TABLE station_timings(sample_key TEXT PRIMARY KEY, project TEXT, estimate_secs INTEGER NOT NULL, actual_secs INTEGER NOT NULL, at TEXT NOT NULL);
+PRAGMA user_version = 2;
+";
+
+fn user_version(path: &Path) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Rows an older pelhaim wrote, through its own SQL rather than this build's `append`.
+fn seed_v1_rows(conn: &Connection) {
+    let d = decision(1, "q:old");
+    conn.execute(
+        "INSERT INTO decisions(id, json, written_to_md) VALUES (?1, ?2, 1)",
+        rusqlite::params![d.id.0, serde_json::to_string(&d).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO assignments(session_key, target_json, at) VALUES ('claude:S1', ?1, '2026-11-23T10:00:00Z')",
+        [serde_json::to_string(&AssignTarget::Project("ethica".into())).unwrap()],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO tray(alert_id) VALUES ('q:old')", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO events(ts, source, kind, payload_json) VALUES ('2026-11-23T10:00:00Z', 'owner', 'Dismissed', ?1)",
+        [serde_json::to_string(&OwnerEvent::Dismissed { alert: AlertId("q:old".into()) }).unwrap()],
+    )
+    .unwrap();
+}
+
+fn plan(id: u32, status: PlanStatus) -> Plan {
+    let step = |sid: &str, deps: &[&str]| PlanStep {
+        id: sid.into(),
+        title: format!("Step {sid}"),
+        detail: format!("Do {sid}."),
+        depends_on: deps.iter().map(|d| d.to_string()).collect(),
+        tool: Tool::Claude,
+        model: None,
+        estimate_hours: Some(1.0),
+        design: false,
+        security: false,
+        signoff: Vec::new(),
+        acceptance: vec![Check::Command {
+            argv: vec!["cargo".into(), "test".into()],
+        }],
+        keyword_override: false,
+        skip: false,
+    };
+    Plan {
+        id: PlanId(id),
+        project: "ethica".into(),
+        goal: "Ship the parser".into(),
+        steps: vec![step("a", &[]), step("b", &["a"])],
+        status,
+        revision: 2,
+    }
+}
+
+fn saved(id: u32, status: PlanStatus) -> SavedPlan {
+    SavedPlan {
+        plan: plan(id, status),
+        approved_at: Some(t(5)),
+        prs_opened: BTreeMap::new(),
+    }
+}
+
+fn station(step: &str, status: StationStatus) -> RestoredStation {
+    RestoredStation {
+        step: step.into(),
+        status,
+        branch: Some(format!("pelhaim/ethica/{step}-1005")),
+        base: Some("main".into()),
+        session: Some(SessionKey::claude(&format!("S-{step}"))),
+        worktree: Some(PathBuf::from(format!("/wt/ethica/{step}-1005"))),
+        attempts: 2,
+        train_number: Some(1005),
+        refs: Some(RefSnapshot {
+            refs: BTreeMap::from([("refs/heads/main".into(), "abc".into())]),
+            root_status: String::new(),
+        }),
+        conflict: false,
+    }
+}
+
+fn changed(plan: u32, s: &RestoredStation) -> OwnerEvent {
+    OwnerEvent::StationChanged {
+        plan: PlanId(plan),
+        step: s.step.clone(),
+        status: s.status,
+        branch: s.branch.clone(),
+        base: s.base.clone(),
+        session: s.session.clone(),
+        worktree: s.worktree.clone(),
+        attempts: s.attempts,
+        train_number: s.train_number,
+        refs: s.refs.clone(),
+        conflict: s.conflict,
+    }
+}
+
 #[test]
-fn a_v1_store_migrates_to_v2() {
+fn v1_database_migrates_to_v3() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE events(id INTEGER PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
-             CREATE TABLE assignments(session_key TEXT PRIMARY KEY, target_json TEXT NOT NULL, at TEXT NOT NULL);
-             CREATE TABLE tray(alert_id TEXT PRIMARY KEY);
-             CREATE TABLE decisions(id INTEGER PRIMARY KEY, json TEXT NOT NULL, written_to_md INTEGER NOT NULL);
-             PRAGMA user_version = 1;",
-        )
-        .unwrap();
+        conn.execute_batch(V1_SQL).unwrap();
+        seed_v1_rows(&conn);
     }
     let mut s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 3);
+    let restored = s.load().unwrap();
+    assert_eq!(
+        restored.decisions,
+        vec![Decision {
+            written_to_md: true,
+            ..decision(1, "q:old")
+        }]
+    );
+    assert_eq!(restored.assignments.len(), 1);
+    assert!(restored.tray.contains(&AlertId("q:old".into())));
+    assert!(restored.plans.is_empty());
+
     s.append(&OwnerEvent::StationTimed(timing("k#0", None, 10, 20)), t(1))
         .unwrap();
-    assert_eq!(s.load().unwrap().timings.len(), 1);
+    s.append(&OwnerEvent::PlanSaved(saved(1, PlanStatus::Running)), t(2))
+        .unwrap();
+    let restored = s.load().unwrap();
+    assert_eq!(restored.timings.len(), 1);
+    assert_eq!(restored.plans.len(), 1);
+}
+
+#[test]
+fn v2_database_migrates_to_v3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V1_SQL).unwrap();
+        conn.execute_batch(V2_SQL).unwrap();
+        seed_v1_rows(&conn);
+        for (key, project, est, actual) in [
+            ("claude:S1#0", Some("ethica"), 600, 900),
+            ("claude:S2#1", None, 60, 30),
+        ] {
+            conn.execute(
+                "INSERT INTO station_timings(sample_key, project, estimate_secs, actual_secs, at) VALUES (?1, ?2, ?3, ?4, '2026-11-23T10:00:00Z')",
+                rusqlite::params![key, project, est, actual],
+            )
+            .unwrap();
+        }
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 3);
+    let restored = s.load().unwrap();
+    assert_eq!(
+        restored.timings,
+        vec![
+            timing("claude:S1#0", Some("ethica"), 600, 900),
+            timing("claude:S2#1", None, 60, 30)
+        ]
+    );
+    assert_eq!(restored.decisions.len(), 1);
+    assert_eq!(restored.assignments.len(), 1);
+    assert_eq!(restored.tray.len(), 1);
+    drop(s);
+    // Reopening a v3 store migrates nothing again.
+    let again = Store::open(&path).unwrap().load().unwrap();
+    assert_eq!(again, restored);
+    let events: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events, 1);
+}
+
+// Forward-only and transactional: a v3 step that fails leaves the v2 store as it was.
+#[test]
+fn failed_v3_migration_leaves_v2_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V1_SQL).unwrap();
+        conn.execute_batch(V2_SQL).unwrap();
+        seed_v1_rows(&conn);
+        conn.execute_batch("CREATE TABLE stations(x TEXT);")
+            .unwrap();
+    }
+    assert!(Store::open(&path).is_err());
+    assert_eq!(user_version(&path), 2);
+    let conn = Connection::open(&path).unwrap();
+    let plans: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'plans'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(plans, 0);
+    let decisions: i64 = conn
+        .query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decisions, 1);
+}
+
+#[test]
+fn plans_and_stations_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let first = saved(3, PlanStatus::Approved);
+    s.append(&OwnerEvent::PlanSaved(first), t(1)).unwrap();
+    let a_ready = station("a", StationStatus::Ready);
+    s.append(&changed(3, &a_ready), t(2)).unwrap();
+    // Later saves replace the row: the plan moves on, a station changes twice.
+    let mut later = saved(3, PlanStatus::Running);
+    later
+        .prs_opened
+        .insert("git:3:a".into(), vec!["pelhaim/ethica/a-1005".into()]);
+    s.append(&OwnerEvent::PlanSaved(later.clone()), t(3))
+        .unwrap();
+    let a_active = station("a", StationStatus::Active);
+    s.append(&changed(3, &a_active), t(4)).unwrap();
+    let mut b = station("b", StationStatus::Pending);
+    b.branch = None;
+    b.base = None;
+    b.session = None;
+    b.worktree = None;
+    b.attempts = 0;
+    b.train_number = None;
+    b.refs = None;
+    b.conflict = true;
+    s.append(&changed(3, &b), t(5)).unwrap();
+    s.append(&OwnerEvent::PlanSaved(saved(1, PlanStatus::Done)), t(6))
+        .unwrap();
+
+    let restored = s.load().unwrap();
+    assert_eq!(
+        restored.plans,
+        vec![
+            RestoredPlan {
+                plan: plan(1, PlanStatus::Done),
+                approved_at: Some(t(5)),
+                stations: Vec::new(),
+                prs_opened: BTreeMap::new(),
+            },
+            RestoredPlan {
+                plan: later.plan,
+                approved_at: later.approved_at,
+                stations: vec![a_active, b],
+                prs_opened: later.prs_opened,
+            },
+        ]
+    );
+    let back: RestoredState =
+        serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+    assert_eq!(back, restored);
+}
+
+#[test]
+fn rebuild_projections_includes_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.append(&OwnerEvent::PlanSaved(saved(2, PlanStatus::Running)), t(1))
+        .unwrap();
+    s.append(&changed(2, &station("a", StationStatus::Checking)), t(2))
+        .unwrap();
+    s.append(&changed(2, &station("a", StationStatus::Done)), t(3))
+        .unwrap();
+    s.append(&changed(2, &station("b", StationStatus::Active)), t(4))
+        .unwrap();
+    let before = s.load().unwrap();
+    assert_eq!(before.plans.len(), 1);
+    assert_eq!(before.plans[0].stations.len(), 2);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM plans; DELETE FROM stations; INSERT INTO stations(plan_id, step, json) VALUES (9, 'zz', '{}');")
+        .unwrap();
+    s.rebuild_projections().unwrap();
+    assert_eq!(s.load().unwrap(), before);
 }

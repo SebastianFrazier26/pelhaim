@@ -5,7 +5,10 @@ use super::done::Approval;
 use super::eta::correction_factor;
 use super::owner::{DECISION_TITLE_CHARS, DecisionRow};
 use super::sessions::{SessionMeta, parent_of};
-use super::{AlertEvent, Choice, Command, Effect, Engine, ProjectLaunch};
+use super::{
+    AlertEvent, Choice, Command, Effect, Engine, OwnerEvent, ProjectLaunch, RestoredPlan,
+    RestoredStation, SavedPlan,
+};
 use crate::event::{Tool, Ts};
 use crate::ids::{AlertId, PlanId, SessionKey, StationId, TrackId, TrainId};
 use crate::milestone::{MILESTONE_NAME_MAX, estimate_secs_from_hours};
@@ -16,7 +19,7 @@ use crate::model::{
 use crate::number::train_number;
 use crate::orch::{CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, RefSnapshot, WorktreeReq};
 use crate::plan::{
-    Check, FlagReason, Plan, PlanStatus, PlanStep, SignoffFlag, apply_derived_flags,
+    Check, FlagReason, Plan, PlanStatus, PlanStep, SignoffFlag, apply_derived_flags, derive_flags,
     effective_deps, layout, projected_finish, validate,
 };
 use crate::snapshot::PlanView;
@@ -56,7 +59,7 @@ pub(super) struct StepState {
     /// VerifyRefs compares against it.
     pub(super) refs: Option<RefSnapshot>,
     pub(super) conflict: Option<PathBuf>,
-    session: Option<SessionKey>,
+    pub(super) session: Option<SessionKey>,
     /// F31: actual time is the sum of these; Checking and sign-off time are not in it.
     pub(super) active: Vec<(Ts, Option<Ts>)>,
     pub(super) finished: Option<Ts>,
@@ -70,6 +73,8 @@ pub(super) struct StepState {
     pub(super) asked: Vec<Vec<String>>,
     /// The passing results the station was accepted on.
     pub(super) checks: Vec<CheckResult>,
+    /// Restored mid-flight: its Active time before the restart is unknown, so it records no timing.
+    pub(super) untimed: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -99,6 +104,7 @@ impl StepState {
             check_failures: 0,
             asked: Vec::new(),
             checks: Vec::new(),
+            untimed: false,
         }
     }
 
@@ -410,13 +416,25 @@ impl Engine {
         let id = PlanId(self.last_plan);
         let mut plan = Plan {
             id,
-            project: project.clone(),
+            project,
             goal,
             steps,
             status: PlanStatus::Draft,
             revision: 1,
         };
         let derived = apply_derived_flags(&mut plan);
+        self.insert_plan(plan, derived, None);
+        id
+    }
+
+    /// The plan's track and Pending stations, as for a fresh draft.
+    fn insert_plan(
+        &mut self,
+        plan: Plan,
+        derived: BTreeMap<String, Vec<(SignoffFlag, FlagReason)>>,
+        approved_at: Option<Ts>,
+    ) {
+        let (id, project) = (plan.id, plan.project.clone());
         let errors = plan_errors(&plan);
         let track = self.ids.track();
         self.tracks.insert(
@@ -435,7 +453,7 @@ impl Engine {
             id,
             PlanState {
                 plan,
-                approved_at: None,
+                approved_at,
                 derived,
                 errors,
                 track,
@@ -446,7 +464,6 @@ impl Engine {
             },
         );
         self.rebuild_stations(id);
-        id
     }
 
     /// A Draft's steps changed: revision + 1, flags re-derived, stations rebuilt,
@@ -786,11 +803,17 @@ impl Engine {
             });
         }
         self.activate(plan, &step, self.now);
-        self.launch(plan, &step, None);
+        self.launch(plan, &step, None, None);
         true
     }
 
-    fn launch(&mut self, plan: PlanId, step: &str, resume: Option<SessionKey>) {
+    pub(super) fn launch(
+        &mut self,
+        plan: PlanId,
+        step: &str,
+        resume: Option<SessionKey>,
+        feedback: Option<String>,
+    ) {
         let ps = &self.plans[&plan];
         let slug = ps.plan.project.clone();
         let Ok(pl) = self.launch_for(&slug) else {
@@ -815,7 +838,7 @@ impl Engine {
             train_number: self.trains[&train].number,
             resume,
             park_allowed,
-            feedback: None,
+            feedback,
         };
         self.effects.push(Effect::Job(Job::Launch(spec)));
         self.agent_relaunched(train);
@@ -892,8 +915,9 @@ impl Engine {
                 .push(Effect::Job(Job::RetryMerge { req, path }));
         } else if worktree.is_some() && train.is_some() {
             self.activate(plan, &step, at);
-            self.launch(plan, &step, session);
+            self.launch(plan, &step, session, None);
         } else {
+            st.untimed = false;
             st.req = None;
             st.worktree = None;
             st.session = None;
@@ -946,6 +970,7 @@ impl Engine {
         for id in ids {
             changed |= self.refresh_plan(id);
         }
+        self.persist_plans();
         changed
     }
 
@@ -1052,57 +1077,8 @@ impl Engine {
             merge,
         };
 
-        let id = self.ids.train();
-        let track = self.ids.track();
         let key = SessionKey(format!("pelhaim-plan:{}/{step}-{number}", plan.0));
-        self.tracks.insert(
-            track,
-            Track {
-                id: track,
-                line: LineKey::Project(slug.clone()),
-                session: key.clone(),
-                stations: Vec::new(),
-                origin: None,
-                last_activity: now,
-                folded: 0,
-            },
-        );
-        let runtime = match pstep.tool {
-            Tool::Claude => RuntimeRef::LaunchedClaude {
-                session_id: String::new(),
-            },
-            Tool::Codex => RuntimeRef::LaunchedCodex { thread_id: None },
-        };
-        self.trains.insert(
-            id,
-            Train {
-                id,
-                number,
-                track,
-                session: key.clone(),
-                position: Position::default(),
-                state: TrainState::Idle,
-                tag: TagResolution::Tagged(slug.clone()),
-                runtime,
-                parent: None,
-                label: pstep.title.clone(),
-                counters: Counters {
-                    tool_calls: 0,
-                    turns: 0,
-                    started: now,
-                    last_seen: now,
-                },
-                cwd: None,
-                version_untested: false,
-                tail: Vec::new(),
-                worktree: None,
-                projected_arrival: None,
-            },
-        );
-        self.by_key.insert(key.clone(), id);
-        self.meta
-            .insert(key, SessionMeta::launched(pstep.tool, &slug, &pstep.title));
-
+        let id = self.new_agent(&slug, &pstep, number, key, false);
         let st = self.step_mut(plan, step);
         st.train = Some(id);
         st.numbers.insert(number);
@@ -1120,7 +1096,8 @@ impl Engine {
     fn refresh_plan(&mut self, id: PlanId) -> bool {
         let now = self.now;
         let ps = &self.plans[&id];
-        if ps.plan.status == PlanStatus::Abandoned {
+        // Abandoned plans, and Done plans restored without their stations, have no track.
+        if ps.plan.status == PlanStatus::Abandoned || !self.tracks.contains_key(&ps.track) {
             return false;
         }
         let factor = correction_factor(&self.timings, Some(&ps.plan.project));
@@ -1293,6 +1270,422 @@ impl Engine {
             }
         }
         changed
+    }
+}
+
+/// Stands in for the agent's summary in a restored sign-off: summaries are never stored.
+const RESTORED_SUMMARY: &str =
+    "Declared complete before pelhaim restarted; the agent's summary is not kept across restarts.";
+const RESTORED_CHECK: &str = "from before restart";
+const INTERRUPTED: &str = "interrupted by restart";
+
+/// Only what the owner approved is persisted: a draft holds planner text the owner
+/// has not accepted, and a discarded draft never had any (Task 8 ruling, owner to confirm).
+fn persisted(status: PlanStatus) -> bool {
+    matches!(
+        status,
+        PlanStatus::Approved | PlanStatus::Running | PlanStatus::Done
+    )
+}
+
+/// Flags the rules would add to the step on their own, for the review's "derived" mark.
+fn restored_derived(plan: &Plan) -> BTreeMap<String, Vec<(SignoffFlag, FlagReason)>> {
+    plan.steps
+        .iter()
+        .filter_map(|s| {
+            let bare = PlanStep {
+                signoff: Vec::new(),
+                ..s.clone()
+            };
+            let flags: Vec<_> = derive_flags(&bare)
+                .into_iter()
+                .filter(|(f, _)| s.signoff.contains(f))
+                .collect();
+            (!flags.is_empty()).then(|| (s.id.clone(), flags))
+        })
+        .collect()
+}
+
+impl StepState {
+    fn row_matches(&self, saved: &RestoredStation, number: Option<u16>) -> bool {
+        saved.status == self.status
+            && saved.branch.as_deref() == self.req.as_ref().map(|r| r.branch.as_str())
+            && saved.base.as_deref() == self.req.as_ref().map(|r| r.base.as_str())
+            && saved.session == self.session
+            && saved.worktree == self.worktree
+            && saved.attempts == self.attempts
+            && saved.train_number == number
+            && saved.refs == self.refs
+            && saved.conflict == self.conflict.is_some()
+    }
+
+    fn row(&self, step: &str, number: Option<u16>) -> RestoredStation {
+        RestoredStation {
+            step: step.to_string(),
+            status: self.status,
+            branch: self.req.as_ref().map(|r| r.branch.clone()),
+            base: self.req.as_ref().map(|r| r.base.clone()),
+            session: self.session.clone(),
+            worktree: self.worktree.clone(),
+            attempts: self.attempts,
+            train_number: number,
+            refs: self.refs.clone(),
+            conflict: self.conflict.is_some(),
+        }
+    }
+}
+
+impl Engine {
+    /// A plan agent's own train and track on the project line. `real` when `key`
+    /// is the CLI's session rather than pelhaim's placeholder.
+    pub(super) fn new_agent(
+        &mut self,
+        slug: &str,
+        pstep: &PlanStep,
+        number: u16,
+        key: SessionKey,
+        real: bool,
+    ) -> TrainId {
+        let now = self.now;
+        let id = self.ids.train();
+        let track = self.ids.track();
+        self.tracks.insert(
+            track,
+            Track {
+                id: track,
+                line: LineKey::Project(slug.to_string()),
+                session: key.clone(),
+                stations: Vec::new(),
+                origin: None,
+                last_activity: now,
+                folded: 0,
+            },
+        );
+        let sid = real.then(|| key.session_id().to_string());
+        let runtime = match pstep.tool {
+            Tool::Claude => RuntimeRef::LaunchedClaude {
+                session_id: sid.unwrap_or_default(),
+            },
+            Tool::Codex => RuntimeRef::LaunchedCodex { thread_id: sid },
+        };
+        self.trains.insert(
+            id,
+            Train {
+                id,
+                number,
+                track,
+                session: key.clone(),
+                position: Position::default(),
+                state: TrainState::Idle,
+                tag: TagResolution::Tagged(slug.to_string()),
+                runtime,
+                parent: None,
+                label: pstep.title.clone(),
+                counters: Counters {
+                    tool_calls: 0,
+                    turns: 0,
+                    started: now,
+                    last_seen: now,
+                },
+                cwd: None,
+                version_untested: false,
+                tail: Vec::new(),
+                worktree: None,
+                projected_arrival: None,
+            },
+        );
+        self.by_key.insert(key.clone(), id);
+        self.meta
+            .insert(key, SessionMeta::launched(pstep.tool, slug, &pstep.title));
+        id
+    }
+
+    /// F5: a `PlanSaved` or `StationChanged` for whatever differs from the last save.
+    fn persist_plans(&mut self) {
+        let mut plans = Vec::new();
+        let mut rows = Vec::new();
+        for (id, ps) in &self.plans {
+            if !persisted(ps.plan.status) {
+                continue;
+            }
+            let opened = ps
+                .approvals
+                .iter()
+                .filter_map(|(k, a)| a.opened_branches().map(|b| (k.clone(), b)))
+                .collect();
+            let same = self.saved_plans.get(id).is_some_and(|s| {
+                s.plan == ps.plan && s.approved_at == ps.approved_at && s.prs_opened == opened
+            });
+            if !same {
+                plans.push(SavedPlan {
+                    plan: ps.plan.clone(),
+                    approved_at: ps.approved_at,
+                    prs_opened: opened,
+                });
+            }
+            for (step, st) in &ps.steps {
+                let number = st
+                    .train
+                    .and_then(|t| self.trains.get(&t))
+                    .map(|t| t.number)
+                    .or_else(|| st.numbers.last().copied());
+                let key = (*id, step.clone());
+                if !self
+                    .saved_steps
+                    .get(&key)
+                    .is_some_and(|saved| st.row_matches(saved, number))
+                {
+                    rows.push((*id, st.row(step, number)));
+                }
+            }
+        }
+        let now = self.now;
+        for p in plans {
+            self.saved_plans.insert(p.plan.id, p.clone());
+            self.effects
+                .push(Effect::Persist(OwnerEvent::PlanSaved(p), now));
+        }
+        for (plan, row) in rows {
+            self.saved_steps
+                .insert((plan, row.step.clone()), row.clone());
+            let ev = OwnerEvent::StationChanged {
+                plan,
+                step: row.step,
+                status: row.status,
+                branch: row.branch,
+                base: row.base,
+                session: row.session,
+                worktree: row.worktree,
+                attempts: row.attempts,
+                train_number: row.train_number,
+                refs: row.refs,
+                conflict: row.conflict,
+            };
+            self.effects.push(Effect::Persist(ev, now));
+        }
+    }
+
+    /// Task 8. Nothing restored departs or runs by itself: stations that were in
+    /// flight come back Failed with Retry (F32), and sign-offs are asked again.
+    pub(super) fn restore_plans(&mut self, restored: Vec<RestoredPlan>) {
+        for rp in restored {
+            if persisted(rp.plan.status) {
+                self.saved_plans.insert(
+                    rp.plan.id,
+                    SavedPlan {
+                        plan: rp.plan.clone(),
+                        approved_at: rp.approved_at,
+                        prs_opened: rp.prs_opened.clone(),
+                    },
+                );
+                for row in &rp.stations {
+                    self.saved_steps
+                        .insert((rp.plan.id, row.step.clone()), row.clone());
+                }
+            }
+            self.restore_plan(rp);
+        }
+    }
+
+    fn restore_plan(&mut self, rp: RestoredPlan) {
+        let RestoredPlan {
+            plan,
+            approved_at,
+            stations,
+            prs_opened,
+        } = rp;
+        let id = plan.id;
+        let derived = restored_derived(&plan);
+        match plan.status {
+            PlanStatus::Draft => {
+                self.insert_plan(plan, derived, approved_at);
+                self.raise_review(id);
+                return;
+            }
+            PlanStatus::Approved | PlanStatus::Running => {
+                self.insert_plan(plan, derived, approved_at);
+            }
+            // Owner B: only plans still under way rebuild their stations and agents.
+            PlanStatus::Done | PlanStatus::Abandoned => {
+                let steps = plan
+                    .steps
+                    .iter()
+                    .map(|s| {
+                        let status = if s.skip {
+                            StationStatus::Skipped
+                        } else {
+                            StationStatus::Pending
+                        };
+                        (s.id.clone(), StepState::new(status, None))
+                    })
+                    .collect();
+                let track = self.ids.track();
+                self.plans.insert(
+                    id,
+                    PlanState {
+                        errors: plan_errors(&plan),
+                        plan,
+                        approved_at,
+                        derived,
+                        track,
+                        steps,
+                        factor: 1.0,
+                        etas: BTreeMap::new(),
+                        approvals: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+        let ps = self.plans.get_mut(&id).expect("plan");
+        for (key, branches) in prs_opened {
+            ps.approvals.insert(key, Approval::opened(branches));
+        }
+        let under_way = matches!(ps.plan.status, PlanStatus::Approved | PlanStatus::Running);
+        let rows: Vec<RestoredStation> = stations
+            .into_iter()
+            .filter(|r| ps.plan.steps.iter().any(|s| s.id == r.step && !s.skip))
+            .collect();
+        for row in &rows {
+            self.restore_step_state(id, row);
+        }
+        self.restore_merges(id);
+        for row in rows {
+            if under_way {
+                self.restore_station(id, row);
+            } else {
+                if let Some(key) = row.session {
+                    // F24: a finished plan's sessions stay pelhaim's; observe adds nothing.
+                    self.claimed.insert(key);
+                }
+                self.step_mut(id, &row.step).status = row.status;
+            }
+        }
+    }
+
+    fn restore_step_state(&mut self, plan: PlanId, row: &RestoredStation) {
+        let slug = self.plans[&plan].plan.project.clone();
+        let fresh = self.ids.station();
+        let st = self.step_mut(plan, &row.step);
+        st.numbers.extend(row.train_number);
+        st.attempts = row.attempts;
+        st.refs = row.refs.clone();
+        st.worktree = row.worktree.clone();
+        st.session = row.session.clone();
+        st.untimed = row.status != StationStatus::Pending;
+        if row.conflict {
+            st.conflict = row.worktree.clone();
+        }
+        if let (Some(branch), Some(base), Some(n)) = (&row.branch, &row.base, row.train_number) {
+            st.req = Some(WorktreeReq {
+                // A Done plan has no stations; its request needs an id no station has.
+                station: st.station.unwrap_or(fresh),
+                project: slug,
+                branch: branch.clone(),
+                path_leaf: format!("{}-{n}", row.step),
+                base: base.clone(),
+                merge: Vec::new(),
+            });
+        }
+    }
+
+    /// `merge` is not stored: it is every dependency branch but the base, as `dispatch` made it.
+    fn restore_merges(&mut self, plan: PlanId) {
+        let ps = &self.plans[&plan];
+        let merges: Vec<(String, Vec<String>)> = ps
+            .steps
+            .iter()
+            .filter_map(|(step, st)| {
+                let base = &st.req.as_ref()?.base;
+                let merge = effective_deps(&ps.plan, step)
+                    .iter()
+                    .filter_map(|d| ps.steps.get(d)?.req.as_ref().map(|r| r.branch.clone()))
+                    .filter(|b| b != base)
+                    .collect();
+                Some((step.clone(), merge))
+            })
+            .collect();
+        for (step, merge) in merges {
+            if let Some(req) = self.step_mut(plan, &step).req.as_mut() {
+                req.merge = merge;
+            }
+        }
+    }
+
+    fn restore_station(&mut self, plan: PlanId, row: RestoredStation) {
+        let step = row.step.as_str();
+        if row.status == StationStatus::Pending {
+            return;
+        }
+        let slug = self.plans[&plan].plan.project.clone();
+        let pstep = self.step_def(plan, step).clone();
+        if let Some(number) = row.train_number {
+            let (key, real) = match &row.session {
+                Some(k) => (k.clone(), true),
+                None => (
+                    SessionKey(format!("pelhaim-plan:{}/{step}-{number}", plan.0)),
+                    false,
+                ),
+            };
+            let train = self.new_agent(&slug, &pstep, number, key.clone(), real);
+            if real {
+                // F24: observe finding this session again only feeds the train its path.
+                self.launched.insert(key, train);
+            }
+            if let (Some(path), Some(branch), Some(base)) = (&row.worktree, &row.branch, &row.base)
+            {
+                self.train_mut(train).worktree = Some(Worktree {
+                    path: path.clone(),
+                    branch: branch.clone(),
+                    base: base.clone(),
+                });
+            }
+            self.agent_restored(train);
+            self.step_mut(plan, step).train = Some(train);
+        }
+        let now = self.now;
+        match row.status {
+            StationStatus::Pending | StationStatus::Skipped => {}
+            StationStatus::Done => {
+                self.set_status(plan, step, StationStatus::Done);
+                let train = self.plans[&plan].steps[step].train;
+                self.set_train_state(train, TrainState::Done);
+            }
+            StationStatus::AwaitingSignoff => self.restore_signoff(plan, step),
+            StationStatus::Failed if row.conflict => {
+                self.fail_step(plan, step, format!("merge conflict, {INTERRUPTED}"), now);
+            }
+            StationStatus::Failed => {
+                self.fail_step(plan, step, "failed before restart".into(), now);
+            }
+            StationStatus::Ready | StationStatus::Active | StationStatus::Checking => {
+                self.fail_step(plan, step, INTERRUPTED.into(), now);
+            }
+        }
+    }
+
+    /// The checks passed before the restart; their output is not kept, so each is marked.
+    fn restore_signoff(&mut self, plan: PlanId, step: &str) {
+        let asked = self.checks_for(plan, step);
+        let checks: Vec<CheckResult> = asked
+            .iter()
+            .map(|argv| CheckResult {
+                argv: argv.clone(),
+                passed: true,
+                exit: Some(0),
+                timed_out: false,
+                output_tail: RESTORED_CHECK.into(),
+            })
+            .collect();
+        let st = self.step_mut(plan, step);
+        st.asked = asked;
+        st.checks = checks.clone();
+        st.completion = Some(Completion {
+            summary: RESTORED_SUMMARY.into(),
+            notes: None,
+            by_owner: false,
+        });
+        let (station, attempt) = (st.station.expect("planned station"), st.attempts);
+        self.await_signoff(plan, step, station, attempt, checks, String::new());
     }
 }
 

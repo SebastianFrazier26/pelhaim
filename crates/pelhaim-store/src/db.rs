@@ -2,11 +2,12 @@ use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use pelhaim_core::{
-    AlertId, AssignTarget, Decision, OwnerEvent, RestoredState, SessionKey, StationTiming, Ts,
+    AlertId, AssignTarget, Decision, OwnerEvent, RestoredPlan, RestoredState, RestoredStation,
+    SavedPlan, SessionKey, StationTiming, Ts,
 };
 use rusqlite::{Connection, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 // The unique index keeps decision logging idempotent across restarts: the
 // engine forgets which alerts it logged, and may log one again under a new id.
@@ -23,6 +24,13 @@ PRAGMA user_version = 1;
 const SCHEMA_V2: &str = "
 CREATE TABLE station_timings(sample_key TEXT PRIMARY KEY, project TEXT, estimate_secs INTEGER NOT NULL, actual_secs INTEGER NOT NULL, at TEXT NOT NULL);
 PRAGMA user_version = 2;
+";
+
+// F5. Each row is the latest save, as JSON; the events table keeps the history.
+const SCHEMA_V3: &str = "
+CREATE TABLE plans(id INTEGER PRIMARY KEY, project TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE stations(plan_id INTEGER NOT NULL, step TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(plan_id, step));
+PRAGMA user_version = 3;
 ";
 
 #[derive(Debug)]
@@ -160,8 +168,37 @@ impl Store {
             tray,
             decisions,
             timings,
-            plans: Vec::new(),
+            plans: self.load_plans()?,
         })
+    }
+
+    fn load_plans(&self) -> Result<Vec<RestoredPlan>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT json FROM plans ORDER BY id")?;
+        let saved: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM stations WHERE plan_id = ?1 ORDER BY rowid")?;
+        let mut plans = Vec::new();
+        for json in saved {
+            let SavedPlan {
+                plan,
+                approved_at,
+                prs_opened,
+            } = serde_json::from_str(&json)?;
+            let stations = stmt
+                .query_map(params![plan.id.0], |r| r.get::<_, String>(0))?
+                .map(|j| Ok(serde_json::from_str::<RestoredStation>(&j?)?))
+                .collect::<Result<_, StoreError>>()?;
+            plans.push(RestoredPlan {
+                plan,
+                approved_at,
+                stations,
+                prs_opened,
+            });
+        }
+        Ok(plans)
     }
 
     /// Newest first.
@@ -176,7 +213,8 @@ impl Store {
     pub fn rebuild_projections(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
-            "DELETE FROM assignments; DELETE FROM tray; DELETE FROM decisions; DELETE FROM station_timings;",
+            "DELETE FROM assignments; DELETE FROM tray; DELETE FROM decisions; DELETE FROM station_timings;
+             DELETE FROM plans; DELETE FROM stations;",
         )?;
         let events = {
             let mut stmt = tx.prepare("SELECT ts, payload_json FROM events ORDER BY id")?;
@@ -219,6 +257,11 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         tx.execute_batch(SCHEMA_V2)?;
         tx.commit()?;
     }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V3)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -255,6 +298,44 @@ fn project(tx: &Transaction<'_>, ev: &OwnerEvent, at: Ts) -> Result<(), StoreErr
                 params![id.0],
             )?;
         }
+        OwnerEvent::PlanSaved(p) => {
+            tx.execute(
+                "INSERT INTO plans(id, project, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET project = excluded.project, json = excluded.json",
+                params![p.plan.id.0, p.plan.project, serde_json::to_string(p)?],
+            )?;
+        }
+        OwnerEvent::StationChanged {
+            plan,
+            step,
+            status,
+            branch,
+            base,
+            session,
+            worktree,
+            attempts,
+            train_number,
+            refs,
+            conflict,
+        } => {
+            let row = RestoredStation {
+                step: step.clone(),
+                status: *status,
+                branch: branch.clone(),
+                base: base.clone(),
+                session: session.clone(),
+                worktree: worktree.clone(),
+                attempts: *attempts,
+                train_number: *train_number,
+                refs: refs.clone(),
+                conflict: *conflict,
+            };
+            tx.execute(
+                "INSERT INTO stations(plan_id, step, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(plan_id, step) DO UPDATE SET json = excluded.json",
+                params![plan.0, step, serde_json::to_string(&row)?],
+            )?;
+        }
         OwnerEvent::StationTimed(t) => {
             tx.execute(
                 "INSERT OR IGNORE INTO station_timings(sample_key, project, estimate_secs, actual_secs, at)
@@ -275,6 +356,8 @@ fn kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::DecisionLogged(_) => "DecisionLogged",
         OwnerEvent::DecisionExported { .. } => "DecisionExported",
         OwnerEvent::StationTimed(_) => "StationTimed",
+        OwnerEvent::PlanSaved(_) => "PlanSaved",
+        OwnerEvent::StationChanged { .. } => "StationChanged",
     }
 }
 

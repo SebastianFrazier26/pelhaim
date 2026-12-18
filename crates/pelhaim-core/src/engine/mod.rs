@@ -18,7 +18,7 @@ use crate::model::{
     Alert, AlertState, AnsweredBy, AssignTarget, Decision, Fork, LineKey, Origin, Station,
     StationStatus, StationTiming, Track, Train, TrainState,
 };
-use crate::orch::{Job, OrchEvent};
+use crate::orch::{Job, OrchEvent, RefSnapshot};
 use crate::plan::Plan;
 use crate::snapshot::{LineView, Snapshot};
 
@@ -260,6 +260,33 @@ pub enum OwnerEvent {
     },
     /// Not the owner's act, but owner-side state: the learned ETA correction.
     StationTimed(StationTiming),
+    /// Owner-side state too: a plan the owner approved, saved on every change (F5).
+    PlanSaved(SavedPlan),
+    StationChanged {
+        plan: PlanId,
+        step: String,
+        status: StationStatus,
+        branch: Option<String>,
+        base: Option<String>,
+        session: Option<SessionKey>,
+        worktree: Option<std::path::PathBuf>,
+        attempts: u32,
+        train_number: Option<u16>,
+        #[serde(default)]
+        refs: Option<RefSnapshot>,
+        #[serde(default)]
+        conflict: bool,
+    },
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct SavedPlan {
+    pub plan: Plan,
+    pub approved_at: Option<Ts>,
+    /// PR stacks already opened, alert key to branches, so a restart never asks
+    /// to push them again. Branch names only: PR bodies carry agent summaries.
+    #[serde(default)]
+    pub prs_opened: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Default)]
@@ -278,6 +305,8 @@ pub struct RestoredPlan {
     pub plan: Plan,
     pub approved_at: Option<Ts>,
     pub stations: Vec<RestoredStation>,
+    #[serde(default)]
+    pub prs_opened: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -290,6 +319,12 @@ pub struct RestoredStation {
     pub worktree: Option<std::path::PathBuf>,
     pub attempts: u32,
     pub train_number: Option<u16>,
+    /// The WorktreeReady snapshot, so a station retried after a restart is still verified.
+    #[serde(default)]
+    pub refs: Option<RefSnapshot>,
+    /// Failed on a merge conflict: Retry re-runs the merge in `worktree`.
+    #[serde(default)]
+    pub conflict: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -369,6 +404,9 @@ pub struct Engine {
     deduped: u64,
     next_req: u32,
     last_plan: u32,
+    /// The last persisted save of each plan and step row; only differences are written (F5).
+    saved_plans: BTreeMap<PlanId, SavedPlan>,
+    saved_steps: BTreeMap<(PlanId, String), RestoredStation>,
 }
 
 const TIMINGS_KEPT: usize = 1000;
@@ -377,10 +415,9 @@ impl Engine {
     pub fn new(cfg: EngineConfig, restored: RestoredState) -> Engine {
         let timed = restored.timings.iter().map(|t| t.key.clone()).collect();
         let mut timings = restored.timings;
-        // Restoring plans themselves is Task 8; ids must not be reused meanwhile.
         let last_plan = restored.plans.iter().map(|p| p.plan.id.0).max();
         timings.drain(..timings.len().saturating_sub(TIMINGS_KEPT));
-        Engine {
+        let mut e = Engine {
             cfg,
             version: 0,
             now: chrono::DateTime::UNIX_EPOCH,
@@ -418,7 +455,11 @@ impl Engine {
             deduped: 0,
             next_req: 0,
             last_plan: last_plan.unwrap_or(0),
-        }
+            saved_plans: BTreeMap::new(),
+            saved_steps: BTreeMap::new(),
+        };
+        e.restore_plans(restored.plans);
+        e
     }
 
     pub fn apply(&mut self, input: Input) -> Vec<Effect> {

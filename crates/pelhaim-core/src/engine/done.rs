@@ -23,6 +23,32 @@ pub(super) struct Approval {
     state: ApprovalState,
 }
 
+impl Approval {
+    /// A stack opened before a restart: only its branches are kept.
+    pub(super) fn opened(branches: Vec<String>) -> Approval {
+        let prs = branches
+            .into_iter()
+            .map(|branch| PrSpec {
+                branch,
+                base: String::new(),
+                title: String::new(),
+                body: String::new(),
+                commits: Vec::new(),
+                diffstat: String::new(),
+            })
+            .collect();
+        Approval {
+            prs,
+            state: ApprovalState::Opened,
+        }
+    }
+
+    pub(super) fn opened_branches(&self) -> Option<Vec<String>> {
+        (self.state == ApprovalState::Opened)
+            .then(|| self.prs.iter().map(|p| p.branch.clone()).collect())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ApprovalState {
     Filling,
@@ -106,22 +132,7 @@ impl Engine {
     /// checks run; with no command check a pass is synthesised at once.
     pub(super) fn begin_checks(&mut self, plan: PlanId, step: &str) {
         let slug = self.plans[&plan].plan.project.clone();
-        let default = self
-            .launch_for(&slug)
-            .ok()
-            .and_then(|p| p.default_check.clone());
-        let mut checks: Vec<Vec<String>> = self
-            .step_def(plan, step)
-            .acceptance
-            .iter()
-            .filter_map(|c| match c {
-                Check::Command { argv } => Some(argv.clone()),
-                Check::Manual { .. } => None,
-            })
-            .collect();
-        if checks.is_empty() {
-            checks.extend(default);
-        }
+        let checks = self.checks_for(plan, step);
         let st = self.step_mut(plan, step);
         st.attempts += 1;
         st.asked = checks.clone();
@@ -151,6 +162,28 @@ impl Engine {
             })),
             None => self.fail_step(plan, step, "no worktree to check".into(), self.now),
         }
+    }
+
+    /// The step's command checks, or the project's default check when it has none.
+    pub(super) fn checks_for(&self, plan: PlanId, step: &str) -> Vec<Vec<String>> {
+        let slug = &self.plans[&plan].plan.project;
+        let default = self
+            .launch_for(slug)
+            .ok()
+            .and_then(|p| p.default_check.clone());
+        let mut checks: Vec<Vec<String>> = self
+            .step_def(plan, step)
+            .acceptance
+            .iter()
+            .filter_map(|c| match c {
+                Check::Command { argv } => Some(argv.clone()),
+                Check::Manual { .. } => None,
+            })
+            .collect();
+        if checks.is_empty() {
+            checks.extend(default);
+        }
+        checks
     }
 
     pub(super) fn checks_finished(
@@ -227,7 +260,7 @@ impl Engine {
         }
     }
 
-    fn await_signoff(
+    pub(super) fn await_signoff(
         &mut self,
         plan: PlanId,
         step: &str,
@@ -279,7 +312,7 @@ impl Engine {
         let st = self.step_mut(plan, step);
         st.close_active(at);
         st.finished = Some(at);
-        let by_owner = st.completion.as_ref().is_none_or(|c| c.by_owner);
+        let by_owner = st.completion.as_ref().is_none_or(|c| c.by_owner) || st.untimed;
         let actual: i64 = st
             .active
             .iter()

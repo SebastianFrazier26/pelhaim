@@ -27,6 +27,8 @@ pub(super) struct Agent {
     /// Tools the owner allowed for the rest of this train's life.
     always: BTreeSet<String>,
     asks: u32,
+    /// Restored after a restart: no process exists until pelhaim launches one.
+    dormant: bool,
 }
 
 /// The owner's answer to a parked default.
@@ -152,11 +154,16 @@ impl Engine {
         true
     }
 
+    pub(super) fn agent_restored(&mut self, train: TrainId) {
+        self.agent(train).dormant = true;
+    }
+
     /// A launch (first or retried) starts a fresh turn.
     pub(super) fn agent_relaunched(&mut self, train: TrainId) {
         let a = self.agent(train);
         a.in_turn = true;
         a.signalled = false;
+        a.dormant = false;
         if let Some(label) = a.paused.take() {
             self.train_mut(train).label = label;
         }
@@ -182,6 +189,9 @@ impl Engine {
 
     /// Sends to a train pelhaim drives; the train runs again.
     pub(super) fn send(&mut self, train: TrainId, text: String) -> bool {
+        if self.agents.get(&train).is_some_and(|a| a.dormant) {
+            return self.wake(train, text);
+        }
         self.effects.push(Effect::Job(Job::Send { train, text }));
         let a = self.agent(train);
         a.in_turn = true;
@@ -197,6 +207,22 @@ impl Engine {
             t.state = TrainState::Working;
             t.position.berthed = false;
         }
+        true
+    }
+
+    /// A restored train has no process to send to: a station that is Active
+    /// again (a rejected sign-off) resumes its session with the text; anything
+    /// else waits for the owner's Retry.
+    fn wake(&mut self, train: TrainId, text: String) -> bool {
+        let Some((plan, step)) = self.active_step(train) else {
+            return false;
+        };
+        let st = &self.plans[&plan].steps[&step];
+        if st.worktree.is_none() {
+            return false;
+        }
+        let resume = st.session.clone();
+        self.launch(plan, &step, resume, Some(text));
         true
     }
 
@@ -295,8 +321,8 @@ impl Engine {
         decision: DecisionId,
         a: ParkAnswer,
     ) {
-        // The amended row is not persisted yet: the store keeps the first
-        // DecisionLogged per id, and an amendment event is Task 8's to add.
+        // The amended row is not persisted: the store keeps the first
+        // DecisionLogged per id, and an amendment event is parked for the owner.
         let Some(d) = self.decisions.iter_mut().find(|d| d.id == decision) else {
             return;
         };

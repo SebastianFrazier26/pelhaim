@@ -15,7 +15,7 @@ pub mod text;
 pub use engine::{
     AlertEvent, Answer, AnswerOutcome, Choice, Command, Effect, Engine, EngineConfig, Input,
     KeepAwakeAction, LaunchEngineCfg, LogError, OwnerEvent, ProjectCfg, ProjectLaunch,
-    RestoredPlan, RestoredState, RestoredStation,
+    RestoredPlan, RestoredState, RestoredStation, SavedPlan,
 };
 pub use event::{Event, QOption, Question, RepoRef, Tool, Ts};
 pub use ids::{AlertId, DecisionId, ForkId, PlanId, SessionKey, StationId, TrackId, TrainId};
