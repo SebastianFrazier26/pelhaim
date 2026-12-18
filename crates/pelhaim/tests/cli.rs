@@ -357,13 +357,35 @@ fn bare_and_observe_accept_no_extra_modes() {
     let rig = Rig::new();
     for args in [
         &["launch"][..],
-        &["plan", "--project", "cabn", "goal"],
+        &["plan", "--project", "cabn"],
+        &["launch", "--project", "cabn", "--estimate", "soon", "x"],
         &["direct"],
         &["observe", "--tool", "codex"],
     ] {
         let out = rig.run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(stderr(&out).contains("error"), "{args:?}: {}", stderr(&out));
+    }
+
+    // `plan` and `launch` refuse before any window opens (F40). Guarded: with launch on and
+    // a path for cabn, this run would open the board and never exit.
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/fixture.toml");
+    let fixture = fs::read_to_string(&config).unwrap();
+    assert!(
+        fixture.contains("mode = [\"observe\"]\n"),
+        "the fixture must keep launch off"
+    );
+    for args in [
+        &["plan", "--project", "cabn", "goal"][..],
+        &["launch", "--project", "cabn", "--estimate", "2h", "prompt"],
+    ] {
+        let out = rig.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&out).contains("launch mode is off"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
     }
 
     let out = rig.run(&["--dump-scene", rig.p("x.json").to_str().unwrap()]);

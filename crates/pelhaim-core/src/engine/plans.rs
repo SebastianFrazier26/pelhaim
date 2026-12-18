@@ -235,7 +235,7 @@ impl Engine {
         );
     }
 
-    fn plan_request(&mut self, project: String, goal: String, revise: Option<(PlanId, String)>) {
+    fn plan_request(&mut self, project: String, goal: String, revise: Option<(Plan, String)>) {
         self.next_req += 1;
         let id = self.next_req;
         self.planners.insert(
@@ -243,7 +243,7 @@ impl Engine {
             PlannerReq {
                 project: project.clone(),
                 goal: goal.clone(),
-                revise: revise.as_ref().map(|(p, _)| *p),
+                revise: revise.as_ref().map(|(p, _)| p.id),
             },
         );
         self.effects.push(Effect::Job(Job::Plan(PlanRequest {
@@ -261,8 +261,12 @@ impl Engine {
         if ps.plan.status != PlanStatus::Draft || feedback.trim().is_empty() {
             return false;
         }
-        let (project, goal) = (ps.plan.project.clone(), ps.plan.goal.clone());
-        self.plan_request(project, goal, Some((plan, feedback)));
+        let (project, goal, draft) = (
+            ps.plan.project.clone(),
+            ps.plan.goal.clone(),
+            ps.plan.clone(),
+        );
+        self.plan_request(project, goal, Some((draft, feedback)));
         true
     }
 
@@ -399,8 +403,11 @@ impl Engine {
             OrchEvent::PrsFilled { alert_key, prs } => self.prs_filled(&alert_key, prs),
             OrchEvent::PrsOpened { alert, urls } => self.prs_opened(&alert, urls),
             OrchEvent::PushFailed { alert, reason } => self.push_failed(&alert, &reason),
-            // The orchestrator's (Task 14).
-            OrchEvent::JobFailed { .. } => false,
+            OrchEvent::JobFailed {
+                what,
+                train,
+                reason,
+            } => self.job_failed(&what, train, &reason),
         }
     }
 

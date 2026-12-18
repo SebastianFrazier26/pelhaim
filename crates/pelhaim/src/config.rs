@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use chrono::FixedOffset;
-use pelhaim_core::engine::{EngineConfig, ProjectCfg};
+use pelhaim_core::engine::{EngineConfig, LaunchEngineCfg, ProjectCfg, ProjectLaunch};
 use pelhaim_core::{DISPATCH_SLUG, is_valid_slug, sanitize_line};
 use serde::{Deserialize, Deserializer};
 
@@ -730,6 +730,38 @@ impl Config {
         }
     }
 
+    /// `EngineConfig.launch`: `None` unless launch mode is on. Only configured projects
+    /// with a `path` can plan or launch (owner D).
+    pub fn launch_engine_config(&self) -> Option<LaunchEngineCfg> {
+        if !self.launch_enabled() {
+            return None;
+        }
+        let projects = self
+            .project
+            .iter()
+            .filter(|p| p.path.is_some())
+            .map(|p| {
+                let launch = ProjectLaunch {
+                    base_branch: p.base_branch.clone(),
+                    default_check: p.check.clone(),
+                    park_when_blocked: p.park_when_blocked,
+                    policy_loosened: crate::policy::resolve(self, &p.slug)
+                        .loosened
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect(),
+                };
+                (p.slug.clone(), launch)
+            })
+            .collect();
+        Some(LaunchEngineCfg {
+            max_concurrent: self.launch.max_concurrent,
+            max_check_attempts: self.launch.max_check_attempts,
+            branch_prefix: self.git.branch_prefix.clone(),
+            projects,
+        })
+    }
+
     pub fn claude_home(&self, env: &dyn Env) -> PathBuf {
         home_dir(
             &self.observe.claude_home,
@@ -879,6 +911,39 @@ mod tests {
             Config::default().engine_config(utc, &MapEnv::new("/tmp/h")),
             EngineConfig::default()
         );
+    }
+
+    #[test]
+    fn launch_engine_config_lists_projects_with_a_path() {
+        let mut c = Config::default();
+        for (slug, path) in [("a", Some("/r/a")), ("b", None)] {
+            c.project.push(ProjectEntry {
+                slug: slug.into(),
+                name: slug.into(),
+                path: path.map(String::from),
+                repo: None,
+                order: 0,
+                log_section: None,
+                color: None,
+                base_branch: "trunk".into(),
+                check: Some(vec!["make".into(), "test".into()]),
+                check_env: Vec::new(),
+                park_when_blocked: true,
+            });
+        }
+        c.approval.destructive = Rule::Allow;
+        let l = c.launch_engine_config().unwrap();
+        assert_eq!(l.max_concurrent, 4);
+        assert_eq!(l.max_check_attempts, 3);
+        assert_eq!(l.branch_prefix, "pelhaim/");
+        assert_eq!(l.projects.keys().collect::<Vec<_>>(), ["a"]);
+        let a = &l.projects["a"];
+        assert_eq!(a.base_branch, "trunk");
+        assert_eq!(a.default_check, Some(vec!["make".into(), "test".into()]));
+        assert!(a.park_when_blocked);
+        assert_eq!(a.policy_loosened, ["destructive"]);
+        c.mode = vec![Mode::Observe];
+        assert_eq!(c.launch_engine_config(), None);
     }
 
     #[test]

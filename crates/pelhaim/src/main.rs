@@ -8,12 +8,7 @@ use pelhaim::{config, doctor, mcp_step, run};
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let env = ProcessEnv;
-    if cli.headless
-        && matches!(
-            cli.command,
-            Some(Cmd::Doctor | Cmd::Decisions { .. } | Cmd::McpStep { .. })
-        )
-    {
+    if cli.headless && !matches!(cli.command, None | Some(Cmd::Observe)) {
         Cli::command()
             .error(
                 clap::error::ErrorKind::ArgumentConflict,
@@ -57,12 +52,18 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(Cmd::Plan { project, .. } | Cmd::Launch { project, .. }) = &cli.command
+        && let Err(e) = run::preflight(&loaded.config, project)
+    {
+        eprintln!("pelhaim: {e}");
+        return ExitCode::from(2);
+    }
     let result = match cli.command {
         Some(Cmd::Decisions { open }) => run::decisions(&loaded, &env, open).map(|s| print!("{s}")),
         Some(Cmd::Doctor | Cmd::McpStep { .. }) => unreachable!("handled above"),
-        None | Some(Cmd::Observe) => run::init_tracing(&env).and_then(|()| match &cli.dump_scene {
+        command => run::init_tracing(&env).and_then(|()| match &cli.dump_scene {
             Some(out) => run::dump_scene(&loaded, &env, out),
-            None => run::observe(&loaded, &env),
+            None => run::board(&loaded, &env, &run::BoardMode::from_cli(command)),
         }),
     };
     match result {

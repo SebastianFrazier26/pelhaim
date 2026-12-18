@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pelhaim_core::{
-    AlertEvent, AlertId, Answer, AnswerOutcome, Command, Effect, Engine, Event, Input, Origin,
+    AlertEvent, AlertId, Answer, AnswerOutcome, Command, Effect, Engine, Event, Input, Job, Origin,
     Snapshot,
 };
 use pelhaim_remote::{CompactBoard, RemoteApi, RemoteError, compact};
@@ -21,6 +21,12 @@ const PMSET_TIMEOUT: Duration = Duration::from_secs(5);
 /// the engine task exists.
 pub fn input_channel() -> (mpsc::Sender<Input>, mpsc::Receiver<Input>) {
     mpsc::channel(INPUT_CAPACITY)
+}
+
+/// Runs the engine's side effects (`Effect::Job`); the orchestrator in launch mode.
+/// `run` is called on the engine task and must not block.
+pub trait JobRunner: Send {
+    fn run(&mut self, job: Job);
 }
 
 enum Request {
@@ -47,6 +53,19 @@ impl EngineHandle {
         holder: Holder,
         input: (mpsc::Sender<Input>, mpsc::Receiver<Input>),
     ) -> EngineHandle {
+        Self::spawn_with_jobs(rt, engine, store, holder, input, None)
+    }
+
+    /// The task owns `jobs` and drops it when it stops, which for the orchestrator kills
+    /// every child it spawned (Review Focus 1).
+    pub fn spawn_with_jobs(
+        rt: &tokio::runtime::Handle,
+        engine: Engine,
+        store: StoreWorker,
+        holder: Holder,
+        input: (mpsc::Sender<Input>, mpsc::Receiver<Input>),
+        jobs: Option<Box<dyn JobRunner>>,
+    ) -> EngineHandle {
         let (input_tx, input_rx) = input;
         let (req_tx, req_rx) = mpsc::channel(REQUEST_CAPACITY);
         let (alert_tx, _) = broadcast::channel(ALERT_CAPACITY);
@@ -62,6 +81,7 @@ impl EngineHandle {
             alerts: alert_tx.clone(),
             snapshot: snap_tx,
             power_tx,
+            jobs,
         };
         rt.spawn(task.run(input_rx, req_rx, power_rx));
         EngineHandle {
@@ -143,6 +163,7 @@ struct EngineTask {
     snapshot: watch::Sender<Arc<Snapshot>>,
     published: u64,
     power_tx: mpsc::Sender<Option<bool>>,
+    jobs: Option<Box<dyn JobRunner>>,
 }
 
 impl EngineTask {
@@ -236,9 +257,12 @@ impl EngineTask {
                     let env = self.keep_awake_env();
                     self.step(env);
                 }
-                // The orchestrator that runs jobs is Task 14; with `launch: None`
-                // the engine emits none. Never log the job: it can carry prompt text.
-                Effect::Job(_) => tracing::warn!("orchestrator job dropped: no orchestrator"),
+                Effect::Job(job) => match &mut self.jobs {
+                    Some(jobs) => jobs.run(job),
+                    // Observe only: with `launch: None` the engine emits none. Never log
+                    // the job: it can carry prompt text.
+                    None => tracing::warn!("orchestrator job dropped: no orchestrator"),
+                },
             }
         }
     }

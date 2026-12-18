@@ -1,0 +1,1355 @@
+//! The orchestrator against the fake CLIs (`pelhaim-fakes`), a tempdir repository with a
+//! bare `origin` beside it, git through a wrapper that pins `HOME` and the global config,
+//! a recorder standing in for the take-over terminal and a temp data dir. No real
+//! `claude`, `codex`, `gh`, terminal or editor ever runs.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use pelhaim::cli::{Cli, Cmd, ToolArg};
+use pelhaim::config::{Config, Mode, ProjectEntry, Rule};
+use pelhaim::env::MapEnv;
+use pelhaim::keep_awake::Holder;
+use pelhaim::orchestrator::Orchestrator;
+use pelhaim::run::{BoardMode, preflight, start_board_engine};
+use pelhaim_adapters::launch::Grace;
+use pelhaim_core::{
+    AlertKind, Command, Event, Input, Job, LaunchSpec, OrchEvent, Plan, PlanId, PlanRequest,
+    PlanStatus, PlanStep, SessionKey, StationId, Tool, TrainId,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+/// A guard against a hung test, never a synchronisation point.
+const LIMIT: Duration = Duration::from_secs(30);
+const SCRIPT: &str = "migrate-the-schema";
+
+fn write_exec(p: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    // Written under another name and copied into place: a sibling test thread that forks
+    // while the file is open for writing would otherwise make exec fail (ETXTBSY).
+    let src = p.with_extension("src");
+    std::fs::write(&src, body).unwrap();
+    assert!(
+        StdCommand::new("cp")
+            .arg(&src)
+            .arg(p)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn real_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH");
+    std::env::split_paths(&path)
+        .map(|d| d.join("git"))
+        .find(|p| p.is_file())
+        .expect("git on PATH")
+}
+
+fn alive(pid: u32) -> bool {
+    StdCommand::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + LIMIT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+struct Rig {
+    tmp: TempDir,
+    fake: PathBuf,
+    bin: PathBuf,
+    repo: PathBuf,
+    data: PathBuf,
+    home: PathBuf,
+    cfg: Config,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let fake = pelhaim_fakes::install(&root.join("fake"), &["claude", "codex", "gh"]);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let gitconfig = root.join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            "[user]\n\tname = Pelhaim Test\n\temail = pelhaim-test@example.invalid\n\
+             [init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n\
+             [protocol]\n\tallow = never\n[protocol \"file\"]\n\tallow = always\n",
+        )
+        .unwrap();
+        write_exec(
+            &bin.join("git"),
+            &format!(
+                "#!/bin/sh\nHOME='{h}'; export HOME\nXDG_CONFIG_HOME='{h}/.config'; export XDG_CONFIG_HOME\n\
+                 GIT_CONFIG_GLOBAL='{c}'; export GIT_CONFIG_GLOBAL\n\
+                 GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_NOSYSTEM\nexec '{g}' \"$@\"\n",
+                h = home.display(),
+                c = gitconfig.display(),
+                g = real_git().display()
+            ),
+        );
+        std::os::unix::fs::symlink(fake.join("gh"), bin.join("gh")).unwrap();
+        write_exec(
+            &bin.join("terminal"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}/terminal-argv.log'\n",
+                root.display()
+            ),
+        );
+        write_exec(&bin.join("editor"), "#!/bin/sh\nexit 0\n");
+
+        let repo = root.join("proj");
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let rig_git = |dir: &Path, args: &[&str]| {
+            let out = StdCommand::new(bin.join("git"))
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        rig_git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        rig_git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "initial\n").unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "# proj notes\nRun cargo test.\n").unwrap();
+        rig_git(&repo, &["add", "README.md", "CLAUDE.md"]);
+        rig_git(&repo, &["commit", "-q", "-m", "initial"]);
+        rig_git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+
+        let data = root.join("data");
+        let mut cfg = Config::default();
+        cfg.project.push(ProjectEntry {
+            slug: "proj".into(),
+            name: "Proj".into(),
+            path: Some(repo.to_string_lossy().into_owned()),
+            repo: None,
+            order: 1,
+            log_section: None,
+            color: None,
+            base_branch: "main".into(),
+            check: None,
+            check_env: Vec::new(),
+            park_when_blocked: false,
+        });
+        cfg.launch.claude_bin = fake.join("claude").to_string_lossy().into_owned();
+        cfg.launch.codex_bin = fake.join("codex").to_string_lossy().into_owned();
+        cfg.launch.takeover_terminal = vec![bin.join("terminal").to_string_lossy().into_owned()];
+        cfg.decision_log.path = root.join("DECISION-LOG.md").to_string_lossy().into_owned();
+        cfg.observe.claude_home = Some(root.join("claude-home").to_string_lossy().into_owned());
+        cfg.observe.codex_home = Some(root.join("codex-home").to_string_lossy().into_owned());
+        Rig {
+            tmp,
+            fake,
+            bin,
+            repo,
+            data,
+            home,
+            cfg,
+        }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap()
+    }
+
+    fn env(&self) -> MapEnv {
+        let path = format!("{}:/usr/bin:/bin", self.bin.display());
+        MapEnv::new(&self.home)
+            .with("PELHAIM_DATA_DIR", self.data.to_str().unwrap())
+            .with("PATH", &path)
+            .with("VISUAL", self.bin.join("editor").to_str().unwrap())
+            .with("SHELL", "/bin/sh")
+    }
+
+    fn script(&self, name: &str, steps: Value) {
+        std::fs::write(
+            self.fake.join("scripts").join(format!("{name}.json")),
+            serde_json::to_vec(&steps).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn log(&self, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.fake.join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn fake_events(&self, name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.fake.join(format!("events-{name}.log")))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn terminal_argv(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root().join("terminal-argv.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A plain directory standing in for a prepared worktree.
+    fn worktree(&self, leaf: &str) -> PathBuf {
+        let w = self.root().join("wt").join(leaf);
+        std::fs::create_dir_all(&w).unwrap();
+        w
+    }
+
+    fn orchestrator(&self, rt: &tokio::runtime::Runtime) -> (Orchestrator, mpsc::Receiver<Input>) {
+        self.orchestrator_with(&self.cfg, rt)
+    }
+
+    fn orchestrator_with(
+        &self,
+        cfg: &Config,
+        rt: &tokio::runtime::Runtime,
+    ) -> (Orchestrator, mpsc::Receiver<Input>) {
+        let (tx, rx) = mpsc::channel(1024);
+        let mut o = Orchestrator::new(
+            cfg,
+            &self.env(),
+            PathBuf::from("/nonexistent/pelhaim"),
+            tx,
+            rt.handle().clone(),
+        );
+        o.set_grace(Grace {
+            close: Duration::from_millis(500),
+            sigint: Duration::from_millis(500),
+            interrupt_ack: Duration::from_millis(500),
+            drain: Duration::from_millis(500),
+        });
+        o.set_edit_poll(Duration::from_millis(20));
+        (o, rx)
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn next(rt: &tokio::runtime::Runtime, rx: &mut mpsc::Receiver<Input>) -> OrchEvent {
+    match rt
+        .block_on(async { tokio::time::timeout(LIMIT, rx.recv()).await })
+        .expect("no orchestrator event in time")
+        .expect("channel closed")
+    {
+        Input::Orch(o) => o,
+        other => panic!("not an orchestrator event: {other:?}"),
+    }
+}
+
+/// Receives until `pred` matches, returning everything seen including the match.
+fn until(
+    rt: &tokio::runtime::Runtime,
+    rx: &mut mpsc::Receiver<Input>,
+    pred: impl Fn(&OrchEvent) -> bool,
+) -> Vec<OrchEvent> {
+    let mut seen = Vec::new();
+    loop {
+        let e = next(rt, rx);
+        let done = pred(&e);
+        seen.push(e);
+        if done {
+            return seen;
+        }
+    }
+}
+
+fn is_turn_ended(e: &OrchEvent) -> bool {
+    matches!(e, OrchEvent::TurnEnded { .. })
+}
+
+fn is_exit_or_stop(e: &OrchEvent) -> bool {
+    matches!(e, OrchEvent::Exited { .. } | OrchEvent::Stopped { .. })
+}
+
+fn step(id: &str, title: &str, tool: Tool) -> PlanStep {
+    PlanStep {
+        id: id.into(),
+        title: title.into(),
+        detail: "Do the thing.".into(),
+        depends_on: Vec::new(),
+        tool,
+        model: None,
+        estimate_hours: Some(2.0),
+        design: false,
+        security: false,
+        signoff: Vec::new(),
+        acceptance: Vec::new(),
+        keyword_override: false,
+        skip: false,
+    }
+}
+
+fn spec(rig: &Rig, train: u32, tool: Tool) -> LaunchSpec {
+    let leaf = format!("schema-{train}");
+    LaunchSpec {
+        train: TrainId(train),
+        station: StationId(train),
+        tool,
+        project: "proj".into(),
+        step: step("schema", "Migrate the schema", tool),
+        goal: "Ship the board".into(),
+        base_branch: "main".into(),
+        worktree: rig.worktree(&leaf),
+        train_number: 40 + train as u16,
+        resume: None,
+        park_allowed: false,
+        feedback: None,
+    }
+}
+
+fn init(sid: &str) -> Value {
+    json!({"type":"system","subtype":"init","session_id":sid})
+}
+
+fn text(t: &str) -> Value {
+    json!({"type":"assistant","parent_tool_use_id":null,"message":{"role":"assistant","content":[
+        {"type":"text","text":t}]}})
+}
+
+fn tool_use(id: &str) -> Value {
+    json!({"type":"assistant","parent_tool_use_id":null,"message":{"role":"assistant","content":[
+        {"type":"tool_use","id":id,"name":"Bash","input":{"command":"sleep 20"}}]}})
+}
+
+fn result(t: &str) -> Value {
+    json!({"type":"result","subtype":"success","is_error":false,"result":t})
+}
+
+fn wire_step(id: &str, title: &str) -> Value {
+    json!({"id": id, "title": title, "detail": "Do it.", "depends_on": [], "tool": "claude",
+           "estimate_hours": 1.0, "design": false, "security": false, "signoff": [],
+           "acceptance": [{"command": ["cargo", "test"]}]})
+}
+
+fn planner_script(rig: &Rig, structured: Value) {
+    rig.script(
+        "planner",
+        json!([
+            {"emit": {"type":"result","subtype":"success","is_error":false,
+                      "structured_output": structured}},
+            {"exit": 0}
+        ]),
+    );
+}
+
+fn plan_job(id: u32) -> Job {
+    Job::Plan(PlanRequest {
+        id,
+        project: "proj".into(),
+        goal: "Add a sub function".into(),
+        revise: None,
+    })
+}
+
+fn launched_pid(rig: &Rig, name: &str, n: usize) -> u32 {
+    rig.log(&format!("argv-{name}.log"))[n]["pid"]
+        .as_u64()
+        .unwrap() as u32
+}
+
+#[test]
+fn planner_job_claims_then_drafts() {
+    let rig = Rig::new();
+    planner_script(
+        &rig,
+        json!({"steps": [wire_step("a", "Add the sub function")]}),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(plan_job(1));
+
+    let OrchEvent::PlannerStarted { req: 1, key } = next(&rt, &mut rx) else {
+        panic!("PlannerStarted must come first");
+    };
+    match next(&rt, &mut rx) {
+        OrchEvent::PlanDrafted { req: 1, steps } => {
+            assert_eq!(steps.len(), 1);
+            assert_eq!(steps[0].id, "a");
+            assert_eq!(steps[0].estimate_hours, Some(1.0));
+        }
+        other => panic!("{other:?}"),
+    }
+    let argv = rig.log("argv-claude.log");
+    assert_eq!(argv.len(), 1);
+    let args: Vec<String> = serde_json::from_value(argv[0]["argv"].clone()).unwrap();
+    let sid = &args[args.iter().position(|a| a == "--session-id").unwrap() + 1];
+    assert_eq!(key, SessionKey::claude(sid));
+    assert!(uuid::Uuid::parse_str(sid).is_ok(), "{sid}");
+    for pair in [
+        ["-p", "--output-format"],
+        ["--output-format", "json"],
+        ["--permission-mode", "plan"],
+    ] {
+        assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+    }
+    let schema = &args[args.iter().position(|a| a == "--json-schema").unwrap() + 1];
+    assert_eq!(schema, pelhaim::prompts::PLAN_SCHEMA);
+    assert_eq!(
+        Path::new(argv[0]["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        rig.repo.canonicalize().unwrap()
+    );
+    let stdin = rig.log("stdin-claude.log");
+    assert_eq!(stdin[0]["line"], "pelhaim-project: dispatch");
+    assert!(
+        stdin.iter().any(|l| l["line"] == "# proj notes"),
+        "the project's CLAUDE.md is in the prompt"
+    );
+
+    // A result without a usable plan is a failure, never an empty draft.
+    planner_script(&rig, json!({"steps": [{"id": "a"}]}));
+    o.run(plan_job(2));
+    assert!(matches!(
+        next(&rt, &mut rx),
+        OrchEvent::PlannerStarted { req: 2, .. }
+    ));
+    match next(&rt, &mut rx) {
+        OrchEvent::PlannerFailed { req: 2, reason } => {
+            assert!(reason.contains("title"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn launch_job_sends_launched_before_any_train_event() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([{"emit": init("x")}, {"emit": text("working")}, {"emit": result("done")}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let claude = spec(&rig, 1, Tool::Claude);
+    o.run(Job::Launch(claude.clone()));
+    let events = until(&rt, &mut rx, is_turn_ended);
+    let OrchEvent::Launched {
+        train: TrainId(1),
+        key: Some(key),
+    } = &events[0]
+    else {
+        panic!("Launched must come first: {events:?}");
+    };
+    assert!(
+        events[1..]
+            .iter()
+            .all(|e| !matches!(e, OrchEvent::Launched { .. }))
+    );
+    let argv = rig.log("argv-claude.log");
+    let args: Vec<String> = serde_json::from_value(argv[0]["argv"].clone()).unwrap();
+    let sid = &args[args.iter().position(|a| a == "--session-id").unwrap() + 1];
+    assert_eq!(key, &SessionKey::claude(sid));
+    assert!(uuid::Uuid::parse_str(sid).is_ok());
+    // Permission argv comes from the policy (auto mode by default).
+    assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+    assert!(!args.iter().any(|a| a.contains("dangerously")));
+    let stdin = rig.log("stdin-claude.log");
+    let first: Value = serde_json::from_str(stdin[0]["line"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        first["message"]["content"],
+        pelhaim::prompts::train_prompt(&claude)
+    );
+
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": {"type":"thread.started","thread_id":"00000000-0000-4000-8000-0000000000c1"}},
+            {"emit": {"type":"turn.started"}},
+            {"emit": {"type":"turn.completed","usage":{}}},
+            {"exit": 0}
+        ]),
+    );
+    o.run(Job::Launch(spec(&rig, 2, Tool::Codex)));
+    let events = until(&rt, &mut rx, |e| {
+        matches!(
+            e,
+            OrchEvent::ThreadKnown {
+                train: TrainId(2),
+                ..
+            }
+        )
+    });
+    let mine: Vec<&OrchEvent> = events
+        .iter()
+        .filter(|e| match e {
+            OrchEvent::Launched { train, .. } | OrchEvent::ThreadKnown { train, .. } => {
+                *train == TrainId(2)
+            }
+            OrchEvent::Train { train, .. } => *train == TrainId(2),
+            _ => false,
+        })
+        .collect();
+    assert_eq!(
+        mine[0],
+        &OrchEvent::Launched {
+            train: TrainId(2),
+            key: None
+        }
+    );
+    let codex = rig.log("argv-codex.log");
+    let args: Vec<String> = serde_json::from_value(codex[0]["argv"].clone()).unwrap();
+    assert!(args.contains(&"--approve-for-me".to_string()), "{args:?}");
+}
+
+#[test]
+fn launch_refused_by_policy_fails_without_spawning() {
+    let rig = Rig::new();
+    let mut cfg = rig.cfg.clone();
+    cfg.approval.worktree_write = Rule::Deny;
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator_with(&cfg, &rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    match next(&rt, &mut rx) {
+        OrchEvent::JobFailed {
+            train: Some(TrainId(1)),
+            reason,
+            ..
+        } => assert!(reason.contains("worktree_write"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(rig.log("argv-claude.log").is_empty(), "nothing spawned");
+}
+
+#[test]
+fn job_without_a_handle_fails_cleanly() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let train = TrainId(9);
+    for job in [
+        Job::Send {
+            train,
+            text: "hello".into(),
+        },
+        Job::Stop { train },
+        Job::TakeOver {
+            train,
+            force: false,
+        },
+        Job::ReplyPermission {
+            train,
+            request_id: "r1".into(),
+            allow: true,
+        },
+    ] {
+        o.run(job);
+        assert!(
+            matches!(next(&rt, &mut rx), OrchEvent::JobFailed { .. }),
+            "a job for a train with no process reports JobFailed"
+        );
+    }
+    assert!(rig.terminal_argv().is_empty());
+}
+
+#[test]
+fn dropping_orchestrator_kills_children() {
+    let rig = Rig::new();
+    let root = rig.root();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": init("x")},
+            {"ignore": ["stdin_eof", "sigint"]},
+            {"run": ["/bin/sh", "-c", format!("echo $$ > '{}/bg.pid'; exec /bin/sleep 600", root.display())],
+             "background": true},
+            {"emit": text("ready")},
+        ]),
+    );
+    rig.script("planner", json!([{"await_file": "never"}]));
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let train = spec(&rig, 1, Tool::Claude);
+    o.run(Job::Launch(train.clone()));
+    until(
+        &rt,
+        &mut rx,
+        |e| matches!(e, OrchEvent::Train { event: Event::TranscriptTail { line, .. }, .. } if line == "ready"),
+    );
+    o.run(plan_job(1));
+    until(&rt, &mut rx, |e| {
+        matches!(e, OrchEvent::PlannerStarted { .. })
+    });
+    o.run(Job::RunChecks {
+        station: StationId(1),
+        worktree: train.worktree.clone(),
+        project: "proj".into(),
+        base: "main".into(),
+        checks: vec![s(&[
+            "/bin/sh",
+            "-c",
+            &format!(
+                "echo $$ > '{}/check.pid'; exec /bin/sleep 600",
+                root.display()
+            ),
+        ])],
+        attempt: 1,
+    });
+    let read_pid = |f: &str| -> Option<u32> {
+        std::fs::read_to_string(root.join(f))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+    };
+    wait_until("the background child", || read_pid("bg.pid").is_some());
+    wait_until("the check", || read_pid("check.pid").is_some());
+    wait_until("the planner", || rig.log("argv-claude.log").len() == 2);
+    let mut pids = vec![
+        launched_pid(&rig, "claude", 0),
+        launched_pid(&rig, "claude", 1),
+        read_pid("bg.pid").unwrap(),
+        read_pid("check.pid").unwrap(),
+    ];
+    pids.sort_unstable();
+    for &pid in &pids {
+        assert!(alive(pid), "{pid} runs before the drop");
+    }
+
+    drop(o);
+    wait_until("every child to die", || pids.iter().all(|&p| !alive(p)));
+    drop(rx);
+    rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+#[test]
+fn take_over_opens_terminal_with_resume_script_and_reports_taken_over() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([{"emit": init("x")}, {"emit": result("idle")}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let l = spec(&rig, 1, Tool::Claude);
+    o.run(Job::Launch(l.clone()));
+    let events = until(&rt, &mut rx, is_turn_ended);
+    let OrchEvent::Launched { key: Some(key), .. } = &events[0] else {
+        panic!("{events:?}");
+    };
+    let pid = launched_pid(&rig, "claude", 0);
+    o.run(Job::TakeOver {
+        train: TrainId(1),
+        force: false,
+    });
+    let after = until(&rt, &mut rx, |e| matches!(e, OrchEvent::TakenOver { .. }));
+    assert_eq!(
+        after.last(),
+        Some(&OrchEvent::TakenOver { train: TrainId(1) })
+    );
+    assert!(!after.iter().any(is_exit_or_stop), "{after:?}");
+    assert!(!alive(pid));
+    // The terminal is detached: TakenOver does not wait for it to run.
+    wait_until("the terminal", || rig.terminal_argv().len() == 1);
+    let term = rig.terminal_argv();
+    let script = std::fs::read_to_string(&term[0]).unwrap();
+    assert!(
+        script.contains(&format!("cd '{}' || exit 1", l.worktree.display())),
+        "{script}"
+    );
+    assert!(
+        script.contains(&format!(
+            "exec '{}' '--resume' '{}'",
+            rig.cfg.launch.claude_bin,
+            key.session_id()
+        )),
+        "{script}"
+    );
+    assert!(
+        o.handle(TrainId(1)).is_none(),
+        "pelhaim gave the session up"
+    );
+
+    // Codex: the script resumes the thread with `codex resume`.
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": {"type":"thread.started","thread_id":"00000000-0000-4000-8000-0000000000c2"}},
+            {"emit": {"type":"turn.started"}},
+            {"emit": {"type":"turn.completed","usage":{}}},
+            {"exit": 0}
+        ]),
+    );
+    o.run(Job::Launch(spec(&rig, 2, Tool::Codex)));
+    until(&rt, &mut rx, |e| {
+        matches!(
+            e,
+            OrchEvent::Exited {
+                train: TrainId(2),
+                ..
+            }
+        )
+    });
+    o.run(Job::TakeOver {
+        train: TrainId(2),
+        force: true,
+    });
+    until(&rt, &mut rx, |e| {
+        matches!(e, OrchEvent::TakenOver { train: TrainId(2) })
+    });
+    wait_until("the second terminal", || rig.terminal_argv().len() == 2);
+    let term = rig.terminal_argv();
+    let script = std::fs::read_to_string(&term[1]).unwrap();
+    assert!(
+        script.contains(&format!(
+            "exec '{}' 'resume' '00000000-0000-4000-8000-0000000000c2'",
+            rig.cfg.launch.codex_bin
+        )),
+        "{script}"
+    );
+}
+
+#[test]
+fn stop_reports_stopped_alive_without_exit() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"on_interrupt": "ack"},
+            {"emit": init("x")},
+            {"emit": tool_use("toolu_01")},
+            {"await_stdin": "user"},
+            {"emit": text("after the stop")},
+            {"emit": result("resumed")},
+        ]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(&rt, &mut rx, |e| {
+        matches!(
+            e,
+            OrchEvent::Train {
+                event: Event::ToolOpened { .. },
+                ..
+            }
+        )
+    });
+    let pid = launched_pid(&rig, "claude", 0);
+    o.run(Job::Stop { train: TrainId(1) });
+    let events = until(&rt, &mut rx, |e| matches!(e, OrchEvent::Stopped { .. }));
+    assert_eq!(
+        events.last(),
+        Some(&OrchEvent::Stopped {
+            train: TrainId(1),
+            session_alive: true
+        })
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| is_turn_ended(e) || matches!(e, OrchEvent::Exited { .. }))
+    );
+    assert!(
+        alive(pid),
+        "the Claude process stays up after an acked interrupt"
+    );
+
+    o.run(Job::Send {
+        train: TrainId(1),
+        text: "Go on.".into(),
+    });
+    let after = until(&rt, &mut rx, is_turn_ended);
+    assert!(!after.iter().any(is_exit_or_stop), "{after:?}");
+    let stdin = rig.log("stdin-claude.log");
+    let last = stdin.last().unwrap();
+    assert_eq!(
+        last["pid"].as_u64(),
+        Some(u64::from(pid)),
+        "the same process"
+    );
+    let msg: Value = serde_json::from_str(last["line"].as_str().unwrap()).unwrap();
+    assert_eq!(msg["message"]["content"], "Go on.");
+}
+
+#[test]
+fn stop_without_ack_reports_stopped_dead() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"on_interrupt": "ignore"},
+            {"emit": init("x")},
+            {"emit": tool_use("toolu_01")},
+            {"await_stdin": "user"},
+        ]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(&rt, &mut rx, |e| {
+        matches!(
+            e,
+            OrchEvent::Train {
+                event: Event::ToolOpened { .. },
+                ..
+            }
+        )
+    });
+    let pid = launched_pid(&rig, "claude", 0);
+    o.run(Job::Stop { train: TrainId(1) });
+    // The supervisor reports Stopped as its very last event, so nothing can follow it.
+    let events = until(&rt, &mut rx, |e| matches!(e, OrchEvent::Stopped { .. }));
+    assert_eq!(
+        events.last(),
+        Some(&OrchEvent::Stopped {
+            train: TrainId(1),
+            session_alive: false
+        })
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, OrchEvent::Stopped { .. }))
+            .count(),
+        1
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| is_turn_ended(e) || matches!(e, OrchEvent::Exited { .. }))
+    );
+    assert!(!alive(pid));
+    assert!(
+        rig.fake_events("claude")
+            .contains(&"interrupt ignored".to_string())
+    );
+}
+
+#[test]
+fn take_over_shutdown_failure_clears_mark() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([{"emit": init("x")}, {"emit": result("idle")}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(&rt, &mut rx, is_turn_ended);
+    let pid = launched_pid(&rig, "claude", 0);
+    let handle = o.handle(TrainId(1)).expect("a live handle");
+    handle.fail_next_shutdown();
+    o.run(Job::TakeOver {
+        train: TrainId(1),
+        force: false,
+    });
+    match next(&rt, &mut rx) {
+        OrchEvent::JobFailed { train: None, .. } => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        rig.terminal_argv().is_empty(),
+        "no terminal after a failed shutdown"
+    );
+    assert!(alive(pid));
+    rt.block_on(handle.close());
+    assert_eq!(
+        next(&rt, &mut rx),
+        OrchEvent::Exited {
+            train: TrainId(1),
+            code: Some(0)
+        },
+        "the later exit is reported, not swallowed as a take-over"
+    );
+}
+
+#[test]
+fn take_over_waits_for_exit_before_terminal() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": init("x")},
+            {"ignore": ["stdin_eof", "sigint"]},
+            {"emit": text("ready")},
+        ]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(
+        &rt,
+        &mut rx,
+        |e| matches!(e, OrchEvent::Train { event: Event::TranscriptTail { line, .. }, .. } if line == "ready"),
+    );
+    let pid = launched_pid(&rig, "claude", 0);
+    write_exec(
+        &rig.bin.join("terminal"),
+        &format!(
+            "#!/bin/sh\nif /bin/kill -0 {pid} 2>/dev/null; then echo alive; else echo dead; fi \
+             >> '{r}/terminal-saw.log'\nprintf '%s\\n' \"$@\" >> '{r}/terminal-argv.log'\n",
+            r = rig.root().display()
+        ),
+    );
+    o.run(Job::TakeOver {
+        train: TrainId(1),
+        force: false,
+    });
+    let events = until(&rt, &mut rx, |e| matches!(e, OrchEvent::TakenOver { .. }));
+    assert!(!events.iter().any(is_exit_or_stop), "{events:?}");
+    assert!(!alive(pid));
+    let fake = rig.fake_events("claude");
+    let eof = fake
+        .iter()
+        .position(|e| e == "eof ignored")
+        .expect("stdin closed first");
+    let sig = fake
+        .iter()
+        .position(|e| e == "sigint ignored")
+        .expect("then SIGINT");
+    assert!(eof < sig, "{fake:?}");
+    wait_until("the terminal recorder", || rig.terminal_argv().len() == 1);
+    assert_eq!(
+        std::fs::read_to_string(rig.root().join("terminal-saw.log")).unwrap(),
+        "dead\n",
+        "the terminal opens only after the pid is reaped"
+    );
+}
+
+fn draft() -> Plan {
+    Plan {
+        id: PlanId(3),
+        project: "proj".into(),
+        goal: "Add stations".into(),
+        steps: vec![
+            step("a", "Lay the groundwork", Tool::Claude),
+            PlanStep {
+                depends_on: vec!["a".into()],
+                ..step("b", "Build the parser", Tool::Codex)
+            },
+        ],
+        status: PlanStatus::Draft,
+        revision: 1,
+    }
+}
+
+#[test]
+fn edit_plan_two_saves_apply() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let plan = draft();
+    o.run(Job::EditPlan(plan.clone()));
+    // The watcher takes its baseline before it opens the terminal.
+    wait_until("the editor terminal", || rig.terminal_argv().len() == 1);
+    let file = pelhaim::plan_file::plan_path(&rig.data, &plan).unwrap();
+    let rendered = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(rendered, pelhaim::plan_file::render(&plan).unwrap());
+    let script = std::fs::read_to_string(&rig.terminal_argv()[0]).unwrap();
+    assert!(
+        script.contains(&format!(
+            "exec '{}' '{}'",
+            rig.bin.join("editor").display(),
+            file.display()
+        )),
+        "{script}"
+    );
+
+    let first = rendered.replace("Build the parser", "Build the lexer");
+    std::fs::write(&file, &first).unwrap();
+    match next(&rt, &mut rx) {
+        OrchEvent::PlanEdited {
+            plan: PlanId(3),
+            revision: 1,
+            steps,
+        } => assert_eq!(steps[1].title, "Build the lexer"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::write(&file, first.replace("Build the lexer", "Build the tokens")).unwrap();
+    match next(&rt, &mut rx) {
+        OrchEvent::PlanEdited {
+            plan: PlanId(3),
+            revision: 2,
+            steps,
+        } => assert_eq!(steps[1].title, "Build the tokens"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::write(
+        &file,
+        first.replace("depends_on = [\"a\"]", "depends_on = [\"zz\"]"),
+    )
+    .unwrap();
+    match next(&rt, &mut rx) {
+        OrchEvent::PlanEditInvalid {
+            plan: PlanId(3),
+            errors,
+        } => assert!(errors.iter().any(|(line, _)| line.is_some()), "{errors:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn observe_command_never_starts_orchestrator() {
+    let rig = Rig::new();
+    planner_script(
+        &rig,
+        json!({"steps": [wire_step("a", "Add the sub function")]}),
+    );
+    assert!(rig.cfg.launch_enabled());
+    assert!(!BoardMode::Observe.orchestrates(&rig.cfg));
+    assert!(BoardMode::Configured.orchestrates(&rig.cfg));
+    let mut observe_only = rig.cfg.clone();
+    observe_only.mode = vec![Mode::Observe];
+    assert!(!BoardMode::Configured.orchestrates(&observe_only));
+
+    let plan_goal = || {
+        Input::Command(Command::PlanGoal {
+            project: "proj".into(),
+            goal: "Add a sub function".into(),
+            at: chrono::Utc::now(),
+        })
+    };
+    let failure_text = |snap: &pelhaim_core::Snapshot| {
+        snap.alerts.iter().find_map(|a| match &a.kind {
+            AlertKind::Failure { reason } => Some(reason.clone()),
+            _ => None,
+        })
+    };
+    let rt = runtime();
+    let env = rig.env();
+    let holder = || Holder::new(None, std::process::id(), false);
+    let handle =
+        start_board_engine(rt.handle(), &rig.cfg, &env, holder(), &BoardMode::Observe).unwrap();
+    handle.send(plan_goal());
+    wait_until("the refusal", || failure_text(&handle.snapshot()).is_some());
+    assert!(
+        failure_text(&handle.snapshot())
+            .unwrap()
+            .contains("launch mode is off")
+    );
+    assert!(rig.log("argv-claude.log").is_empty(), "no planner ran");
+    drop(handle);
+
+    // The same config without `observe` plans through the orchestrator.
+    let handle = start_board_engine(
+        rt.handle(),
+        &rig.cfg,
+        &env,
+        holder(),
+        &BoardMode::Configured,
+    )
+    .unwrap();
+    handle.send(plan_goal());
+    wait_until("the plan review", || {
+        handle
+            .snapshot()
+            .alerts
+            .iter()
+            .any(|a| matches!(a.kind, AlertKind::PlanReview { .. }))
+    });
+    assert_eq!(rig.log("argv-claude.log").len(), 1);
+    drop(handle);
+    rt.shutdown_timeout(Duration::from_secs(5));
+}
+
+#[test]
+fn cli_launch_errors_are_distinct() {
+    let rig = Rig::new();
+    let mut off = rig.cfg.clone();
+    off.mode = vec![Mode::Observe];
+    let mut no_path = rig.cfg.clone();
+    no_path.project[0].path = None;
+    let errors = [
+        preflight(&off, "proj").unwrap_err(),
+        preflight(&no_path, "proj").unwrap_err(),
+        preflight(&rig.cfg, "elsewhere").unwrap_err(),
+    ];
+    assert!(errors[0].contains("launch mode is off"), "{}", errors[0]);
+    assert!(errors[1].contains("add its path"), "{}", errors[1]);
+    assert!(
+        errors[2].contains("auto-created lines can't launch"),
+        "{}",
+        errors[2]
+    );
+    assert_ne!(errors[0], errors[1]);
+    assert_ne!(errors[1], errors[2]);
+    assert!(preflight(&rig.cfg, "proj").is_ok());
+}
+
+#[test]
+fn cli_launch_estimate_parses_marker_syntax() {
+    let c = Cli::try_parse_from([
+        "pelhaim",
+        "launch",
+        "--project",
+        "proj",
+        "--estimate",
+        "2h30m",
+        "Fix the parser",
+    ])
+    .unwrap();
+    assert_eq!(
+        c.command,
+        Some(Cmd::Launch {
+            project: "proj".into(),
+            tool: ToolArg::Claude,
+            estimate: Some(9000),
+            prompt: "Fix the parser".into(),
+        })
+    );
+    let c = Cli::try_parse_from([
+        "pelhaim",
+        "launch",
+        "--project",
+        "proj",
+        "--tool",
+        "codex",
+        "Fix it",
+    ])
+    .unwrap();
+    assert!(matches!(
+        c.command,
+        Some(Cmd::Launch {
+            tool: ToolArg::Codex,
+            estimate: None,
+            ..
+        })
+    ));
+    let err = Cli::try_parse_from([
+        "pelhaim",
+        "launch",
+        "--project",
+        "proj",
+        "--estimate",
+        "soon",
+        "Fix it",
+    ])
+    .unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    let c = Cli::try_parse_from(["pelhaim", "plan", "--project", "proj", "Add stations"]).unwrap();
+    assert_eq!(
+        c.command,
+        Some(Cmd::Plan {
+            project: "proj".into(),
+            goal: "Add stations".into()
+        })
+    );
+    assert_eq!(
+        BoardMode::from_cli(c.command),
+        BoardMode::Plan {
+            project: "proj".into(),
+            goal: "Add stations".into()
+        }
+    );
+}
+
+impl Rig {
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let out = StdCommand::new(self.bin.join("git"))
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+}
+
+/// The git jobs end to end on the temp repo: a worktree off the base, filled PR specs, and
+/// the push and PR only from `PushAndOpenPrs` (which the engine emits only from an answered
+/// GitApproval), never touching the base branch and never merging.
+#[test]
+fn git_jobs_prepare_fill_and_push_only_the_train_branch() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let origin = rig.root().join("origin.git");
+    let main_before = rig.git(&rig.repo, &["rev-parse", "main"]);
+    let req = pelhaim_core::WorktreeReq {
+        station: StationId(1),
+        project: "proj".into(),
+        branch: "pelhaim/proj/a-41".into(),
+        path_leaf: "a-41".into(),
+        base: "main".into(),
+        merge: Vec::new(),
+    };
+    o.run(Job::PrepareWorktree(req.clone()));
+    let path = match next(&rt, &mut rx) {
+        OrchEvent::WorktreeReady { station, path, .. } => {
+            assert_eq!(station, StationId(1));
+            path
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(path, rig.data.join("worktrees/proj/a-41"));
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    rig.git(&path, &["add", "a.txt"]);
+    rig.git(&path, &["commit", "-q", "-m", "Lay the groundwork"]);
+
+    o.run(Job::PrepareWorktree(req));
+    assert!(
+        matches!(next(&rt, &mut rx), OrchEvent::WorktreeFailed { .. }),
+        "an existing branch is refused, never reused"
+    );
+
+    let pr = pelhaim_core::PrSpec {
+        branch: "pelhaim/proj/a-41".into(),
+        base: "main".into(),
+        title: "Lay the groundwork".into(),
+        body: "Summary".into(),
+        commits: Vec::new(),
+        diffstat: String::new(),
+    };
+    o.run(Job::FillPrs {
+        alert_key: "git:1:0".into(),
+        project: "proj".into(),
+        prs: vec![pr],
+    });
+    let prs = match next(&rt, &mut rx) {
+        OrchEvent::PrsFilled { alert_key, prs } => {
+            assert_eq!(alert_key, "git:1:0");
+            prs
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(prs[0].commits.len(), 1);
+    assert!(prs[0].commits[0].ends_with("Lay the groundwork"));
+    assert!(!prs[0].diffstat.is_empty());
+    assert!(
+        rig.log("argv-gh.log").is_empty(),
+        "nothing pushed before approval"
+    );
+    assert_eq!(rig.git(&origin, &["for-each-ref"]), "");
+
+    let alert = pelhaim_core::AlertId("git:1:0".into());
+    o.run(Job::PushAndOpenPrs {
+        alert: alert.clone(),
+        project: "proj".into(),
+        prs: prs.clone(),
+    });
+    match next(&rt, &mut rx) {
+        OrchEvent::PrsOpened { alert: a, urls } => {
+            assert_eq!(a, alert);
+            assert_eq!(urls.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    let refs = rig.git(&origin, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(
+        refs, "refs/heads/pelhaim/proj/a-41",
+        "only the train branch"
+    );
+    assert_eq!(rig.git(&rig.repo, &["rev-parse", "main"]), main_before);
+    let gh = rig.log("argv-gh.log");
+    assert_eq!(gh.len(), 1);
+    let args: Vec<String> = serde_json::from_value(gh[0]["argv"].clone()).unwrap();
+    assert!(args.windows(2).any(|w| w == ["--base", "main"]), "{args:?}");
+    assert!(!args.iter().any(|a| a == "merge"), "{args:?}");
+
+    // A push of the base branch itself is refused, and reported, never attempted.
+    o.run(Job::PushAndOpenPrs {
+        alert: alert.clone(),
+        project: "proj".into(),
+        prs: vec![pelhaim_core::PrSpec {
+            branch: "main".into(),
+            ..prs[0].clone()
+        }],
+    });
+    assert!(matches!(next(&rt, &mut rx), OrchEvent::PushFailed { .. }));
+    assert_eq!(rig.log("argv-gh.log").len(), 1);
+}
+
+/// F32 retry of a station whose process is still up (it failed on an error event or on its
+/// checks): the old process is stopped before the new one resumes the same session, and its
+/// exit is never reported, so it cannot fail the relaunched station.
+#[test]
+fn relaunch_stops_the_old_process_without_reporting_it() {
+    let rig = Rig::new();
+    let thread = "00000000-0000-4000-8000-0000000000c3";
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": {"type":"thread.started","thread_id":thread}},
+            {"emit": {"type":"turn.started"}},
+            {"await_file": "never"}
+        ]),
+    );
+    rig.script(
+        "resume-try-again",
+        json!([
+            {"emit": {"type":"thread.started","thread_id":thread}},
+            {"emit": {"type":"turn.started"}},
+            {"emit": {"type":"turn.completed","usage":{}}},
+            {"exit": 0}
+        ]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let first = spec(&rig, 1, Tool::Codex);
+    o.run(Job::Launch(first.clone()));
+    until(&rt, &mut rx, |e| matches!(e, OrchEvent::ThreadKnown { .. }));
+    let old = launched_pid(&rig, "codex", 0);
+    o.run(Job::Launch(LaunchSpec {
+        resume: Some(SessionKey(format!("codex:{thread}"))),
+        feedback: Some("Try again".into()),
+        ..first
+    }));
+    let events = until(&rt, &mut rx, |e| matches!(e, OrchEvent::Exited { .. }));
+    assert_eq!(
+        events.last(),
+        Some(&OrchEvent::Exited {
+            train: TrainId(1),
+            code: Some(0)
+        }),
+        "only the new process's exit: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OrchEvent::Stopped { .. }))
+    );
+    assert!(!alive(old));
+    let argv = rig.log("argv-codex.log");
+    assert_eq!(argv.len(), 2);
+    let args: Vec<String> = serde_json::from_value(argv[1]["argv"].clone()).unwrap();
+    assert_eq!(args[..2], ["exec", "resume"]);
+    assert_eq!(args.last().map(String::as_str), Some("Try again"));
+}

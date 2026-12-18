@@ -1186,3 +1186,75 @@ fn checking_holds_keep_awake() {
     assert!(e.snapshot().keep_awake.held);
     assert!(fx.contains(&Effect::KeepAwake(pelhaim_core::KeepAwakeAction::Hold)));
 }
+
+/// Task 14: a job the orchestrator cannot carry out is never silent. One that leaves its
+/// train unable to run (no process, spawn failure) fails the station, with Retry; any other
+/// raises a Failure and leaves the station alone.
+#[test]
+fn job_failed_is_a_visible_failure() {
+    let (mut e, train) = running();
+    orch(
+        &mut e,
+        OrchEvent::JobFailed {
+            what: "fill pull requests".into(),
+            train: None,
+            reason: "git log: bad revision".into(),
+        },
+    );
+    let s = e.snapshot();
+    let f = alert_of(&s, |k| matches!(k, AlertKind::Failure { .. }));
+    assert_eq!(f.line, LineKey::Dispatch);
+    let AlertKind::Failure { reason } = &f.kind else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("fill pull requests") && reason.contains("bad revision"),
+        "{reason}"
+    );
+    assert_eq!(
+        status(&e, "a"),
+        StationStatus::Active,
+        "not a station failure"
+    );
+
+    orch(
+        &mut e,
+        OrchEvent::JobFailed {
+            what: "launch".into(),
+            train: Some(train),
+            reason: "No such file or directory".into(),
+        },
+    );
+    let s = e.snapshot();
+    assert_eq!(status(&e, "a"), StationStatus::Failed);
+    assert!(matches!(s.trains[&train].state, TrainState::Failed(_)));
+    let failures: Vec<Alert> = open_alerts(&s)
+        .into_iter()
+        .filter(|a| a.train == Some(train))
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].line, proj());
+    let AlertKind::Failure { reason } = &failures[0].kind else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains("launch") && reason.contains("Retry"),
+        "{reason}"
+    );
+
+    // Once the station is no longer Active, a train's failed job is only reported.
+    orch(
+        &mut e,
+        OrchEvent::JobFailed {
+            what: "send".into(),
+            train: Some(train),
+            reason: "no process".into(),
+        },
+    );
+    let s = e.snapshot();
+    assert_eq!(status(&e, "a"), StationStatus::Failed);
+    assert!(
+        open_alerts(&s).iter().any(|a| matches!(&a.kind,
+        AlertKind::Failure { reason } if reason.contains("send") && reason.contains("no process")))
+    );
+}

@@ -12,8 +12,9 @@ pub struct PlanRequest {
     pub id: u32,
     pub project: String,
     pub goal: String,
-    /// The draft being revised and the owner's feedback on it.
-    pub revise: Option<(PlanId, String)>,
+    /// The draft being revised and the owner's feedback on it; the whole draft, so the
+    /// planner job needs no orchestrator state.
+    pub revise: Option<(Plan, String)>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -197,8 +198,12 @@ pub enum OrchEvent {
         train: TrainId,
         session_alive: bool,
     },
+    /// A job the orchestrator could not carry out. `train` is set only when the failure
+    /// leaves that train unable to run its turn, so its Active station fails.
     JobFailed {
         what: String,
+        #[serde(default)]
+        train: Option<TrainId>,
         reason: String,
     },
 }

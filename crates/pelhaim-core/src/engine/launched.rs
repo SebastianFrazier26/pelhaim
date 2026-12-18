@@ -6,7 +6,7 @@ use super::plans::Completion;
 use super::{AlertEvent, Effect, Engine};
 use crate::event::{Event, QOption, Question};
 use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, TrainId};
-use crate::model::{AlertKind, Origin, RuntimeRef, StationStatus, TrainState, Who};
+use crate::model::{AlertKind, LineKey, Origin, RuntimeRef, StationStatus, TrainState, Who};
 use crate::number::format_train_number;
 use crate::orch::{Job, Signal};
 use crate::text::truncate_chars;
@@ -549,6 +549,26 @@ impl Engine {
     }
 
     /// S9 (2026-11-25): alive means the interrupt only ended the turn.
+    /// A job the orchestrator could not carry out is never silent. With `train`, that train
+    /// cannot run its turn (no process, spawn failure), so its Active station fails and offers
+    /// Retry; otherwise, or once the station is no longer Active, a Failure is raised.
+    pub(super) fn job_failed(&mut self, what: &str, train: Option<TrainId>, reason: &str) -> bool {
+        let text = format!("{what} failed: {reason}");
+        if let Some(t) = train
+            && self.drives(t)
+            && let Some((plan, step)) = self.active_step(t)
+        {
+            self.fail_step(plan, &step, text, self.now);
+            return true;
+        }
+        let line = train
+            .and_then(|t| self.trains.get(&t))
+            .map_or(LineKey::Dispatch, |t| self.tracks[&t.track].line.clone());
+        let id = AlertId(format!("job-failed:{what}:{}", train.map_or(0, |t| t.0)));
+        self.raise_failure(id, train, line, text, self.now);
+        true
+    }
+
     pub(super) fn owner_stopped(&mut self, train: TrainId, session_alive: bool) -> bool {
         if !self.drives(train) {
             return false;

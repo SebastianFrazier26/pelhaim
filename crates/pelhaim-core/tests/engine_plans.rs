@@ -1126,7 +1126,10 @@ fn discard_and_revise_from_the_review() {
     let (out, fx) = answer(&mut e, &alert, Choice::Text("Split b in two".into()));
     assert_eq!(out, AnswerOutcome::Accepted);
     let req = request(&fx);
-    assert_eq!(req.revise, Some((plan, "Split b in two".into())));
+    assert_eq!(
+        req.revise.map(|(draft, feedback)| (draft.id, feedback)),
+        Some((plan, "Split b in two".into()))
+    );
     assert_eq!(e.snapshot().lines[0].running, 1);
     orch(
         &mut e,

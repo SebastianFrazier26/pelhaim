@@ -679,6 +679,7 @@ async fn supervise(s: Supervisor) {
                         let _ = tx
                             .send(OrchEvent::JobFailed {
                                 what: format!("resume codex train {}", train.0),
+                                train: Some(train),
                                 reason: e.to_string(),
                             })
                             .await;
