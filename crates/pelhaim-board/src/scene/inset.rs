@@ -1,5 +1,6 @@
 use pelhaim_core::{
-    RuntimeRef, Snapshot, StationStatus, TagResolution, Train, format_train_number, truncate_chars,
+    AlertKind, RuntimeRef, Snapshot, StationId, StationStatus, TagResolution, Train, TrainId,
+    TrainState, format_train_number, truncate_chars,
 };
 
 use super::{
@@ -20,6 +21,7 @@ pub const TWEEN_S: f64 = 0.15;
 pub const TAIL_LINES: usize = 8;
 const LINE_H: f32 = 10.0;
 const GUTTER: f32 = 8.0;
+const HIGHLIGHT_ALPHA: f32 = 0.35;
 
 pub fn session_id(t: &Train) -> &str {
     match &t.runtime {
@@ -30,9 +32,142 @@ pub fn session_id(t: &Train) -> &str {
     }
 }
 
+pub fn is_launched(t: &Train) -> bool {
+    matches!(
+        t.runtime,
+        RuntimeRef::LaunchedClaude { .. } | RuntimeRef::LaunchedCodex { .. }
+    )
+}
+
+/// A launched agent pelhaim still drives: the engine's own `drives` rule.
+pub fn drives(t: &Train) -> bool {
+    is_launched(t) && t.state != TrainState::Detached
+}
+
+fn members<'a>(snap: &'a Snapshot, t: &'a Train) -> Vec<&'a Train> {
+    line_train_of(snap, t.id)
+        .map(|lt| {
+            lt.members
+                .iter()
+                .filter_map(|id| snap.trains.get(id))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![t])
+}
+
+/// Owner F: the line's agents, one inset row each, when any of them is launched. An
+/// observe-only line keeps M1's inset, so it has none.
+pub fn agents(snap: &Snapshot, t: TrainId) -> Vec<TrainId> {
+    let Some(t) = snap.trains.get(&t) else {
+        return vec![];
+    };
+    let m = members(snap, t);
+    if m.iter().any(|m| is_launched(m)) {
+        m.iter().map(|m| m.id).collect()
+    } else {
+        vec![]
+    }
+}
+
+/// The selected agent row: `chosen` while it is still a row, else the first.
+pub fn selected_agent(snap: &Snapshot, t: TrainId, chosen: Option<TrainId>) -> Option<TrainId> {
+    let rows = agents(snap, t);
+    chosen
+        .filter(|c| rows.contains(c))
+        .or_else(|| rows.first().copied())
+}
+
+/// The planned station an agent runs: its branch `<prefix><slug>/<step>-<number>` names it.
+/// A station that failed before its worktree existed is found through its alerts.
+pub fn agent_station(snap: &Snapshot, t: &Train) -> Option<StationId> {
+    let by_branch = t.worktree.as_ref().and_then(|w| {
+        snap.stations.values().find_map(|st| {
+            let (plan, step) = st.plan.as_ref()?;
+            let slug = &snap.plans.get(plan)?.plan.project;
+            w.branch
+                .ends_with(&format!("{slug}/{step}-{}", t.number))
+                .then_some(st.id)
+        })
+    });
+    by_branch.or_else(|| {
+        snap.alerts
+            .iter()
+            .filter(|a| a.train == Some(t.id))
+            .find_map(|a| match &a.kind {
+                AlertKind::MergeConflict { station, .. } | AlertKind::Signoff { station, .. } => {
+                    Some(*station)
+                }
+                _ => super::popup::failed_station(a),
+            })
+    })
+}
+
+/// What the inset offers for an agent; empty for an observed one (M1's actions stay).
+pub fn agent_actions(snap: &Snapshot, a: &Train) -> Vec<(InsetAction, &'static str)> {
+    if !is_launched(a) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    if drives(a) {
+        out.push((InsetAction::TakeOver, "[T] Take over"));
+        out.push((InsetAction::Stop, "[S] Stop"));
+    }
+    let failed = agent_station(snap, a)
+        .and_then(|s| snap.stations.get(&s))
+        .is_some_and(|s| s.status == StationStatus::Failed);
+    if failed {
+        out.push((InsetAction::Retry, "[R] Retry"));
+    }
+    if a.worktree.is_some() {
+        out.push((InsetAction::OpenWorktree, "[O] Open worktree"));
+    }
+    out
+}
+
+/// The inset's 1-glyph state mark, so a row's state is never colour-only.
+fn state_glyph(s: &TrainState) -> char {
+    match s {
+        TrainState::Working | TrainState::Checking => '▸',
+        TrainState::Waiting(_)
+        | TrainState::ProbablyWaiting
+        | TrainState::Stalled
+        | TrainState::DoneAwaitingSignoff(_) => '?',
+        TrainState::Failed(_) => '✕',
+        TrainState::Done => '☑',
+        TrainState::Idle => '☐',
+        TrainState::Detached => '◀',
+    }
+}
+
+fn tool_word(t: &Train) -> &'static str {
+    match t.runtime {
+        RuntimeRef::ObservedClaude { .. } | RuntimeRef::LaunchedClaude { .. } => "claude",
+        RuntimeRef::ObservedCodex { .. } | RuntimeRef::LaunchedCodex { .. } => "codex",
+    }
+}
+
+/// An agent row: train number, tool, step, state glyph.
+pub fn agent_row(t: &Train) -> String {
+    format!(
+        "{} {} {} {}",
+        format_train_number(t.number),
+        tool_word(t),
+        pelhaim_core::sanitize_line(&t.label),
+        state_glyph(&t.state)
+    )
+}
+
 /// The right-hand text, top to bottom, each line with its colour: the line train, the
 /// agents folded into it, then `t`'s own session details and the line's stations.
 pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)> {
+    info_rows(snap, t, p)
+        .into_iter()
+        .map(|(s, c, _)| (s, c))
+        .collect()
+}
+
+/// `info_lines`, each with the agent it is the row of.
+fn info_rows(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba, Option<TrainId>)> {
     let lt = line_train_of(snap, t.id);
     let (number, state) = lt
         .as_ref()
@@ -41,12 +176,17 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
         (
             format!("{} · {}", format_train_number(number), train_line(snap, t)),
             p.label,
+            None,
         ),
-        (t.label.clone(), p.label),
-        (state_text(state, snap), block_color(p, block_state(state))),
+        (t.label.clone(), p.label, None),
+        (
+            state_text(state, snap),
+            block_color(p, block_state(state)),
+            None,
+        ),
     ];
     if let Some(at) = arrival(snap, t, lt.as_ref()) {
-        out.push((format!("arrives {at}"), p.glyph));
+        out.push((format!("arrives {at}"), p.glyph, None));
     }
     let members: Vec<&Train> = lt
         .as_ref()
@@ -57,8 +197,25 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
                 .collect()
         })
         .unwrap_or_else(|| vec![t]);
-    if members.len() > 1 {
-        out.push((format!("{} inside:", agents_words(members.len())), p.glyph));
+    if members.iter().any(|m| is_launched(m)) {
+        out.push((
+            format!("{} inside:", agents_words(members.len())),
+            p.glyph,
+            None,
+        ));
+        for m in &members {
+            out.push((
+                agent_row(m),
+                block_color(p, block_state(&m.state)),
+                Some(m.id),
+            ));
+        }
+    } else if members.len() > 1 {
+        out.push((
+            format!("{} inside:", agents_words(members.len())),
+            p.glyph,
+            None,
+        ));
         for m in &members {
             out.push((
                 format!(
@@ -68,20 +225,22 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
                     state_words(m, snap)
                 ),
                 block_color(p, block_state(&m.state)),
+                None,
             ));
         }
     }
     // F31: a mis-tagged session shows the slug it asked for.
     for m in &members {
         if let TagResolution::MisTagged(slug) = &m.tag {
-            out.push((format!("tag: {slug} (unknown project)"), p.fail));
+            out.push((format!("tag: {slug} (unknown project)"), p.fail, None));
         }
     }
     out.push((
         format!("cwd {}", t.cwd.as_deref().unwrap_or("unknown")),
         p.glyph,
+        None,
     ));
-    out.push((format!("session {}", session_id(t)), p.glyph));
+    out.push((format!("session {}", session_id(t)), p.glyph, None));
     let (stations, folded, next) = match &lt {
         Some(lt) => (lt.stations.clone(), lt.folded, lt.next),
         None => match snap.tracks.get(&t.track) {
@@ -90,7 +249,7 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
         },
     };
     if folded > 0 {
-        out.push((format!("+{folded} earlier"), p.done));
+        out.push((format!("+{folded} earlier"), p.done, None));
     }
     for (i, st) in stations
         .iter()
@@ -111,10 +270,10 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
             Some(arr) => format!("{mark} {} {arr}", st.title),
             None => format!("{mark} {}", st.title),
         };
-        out.push((text, c));
+        out.push((text, c, None));
     }
     for l in &t.tail[t.tail.len().saturating_sub(TAIL_LINES)..] {
-        out.push((l.clone(), p.done));
+        out.push((l.clone(), p.done, None));
     }
     out
 }
@@ -213,13 +372,41 @@ pub fn draw(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     let close = popup::close(out, &ov, body);
     ov.hit(out, close, Hit::InsetAction(InsetAction::Close));
     let buttons_y = body.y + body.h - LINE_H - 2.0;
+    let selected = selected_agent(inp.snap, t.id, inp.view.inset_agent);
+    let actions = selected
+        .and_then(|id| inp.snap.trains.get(&id))
+        .map(|a| agent_actions(inp.snap, a))
+        .unwrap_or_default();
+    let action_rows = flow_buttons(&actions, wc);
+    let text_end = buttons_y - action_rows.len() as f32 * LINE_H;
     let mut y = body.y + 16.0;
-    for (s, c) in info_lines(inp.snap, t, &p) {
-        if y + LINE_H > buttons_y {
+    for (s, c, agent) in info_rows(inp.snap, t, &p) {
+        if y + LINE_H > text_end {
             break;
+        }
+        if let Some(id) = agent {
+            let rr = R {
+                x: x - 2.0,
+                y: y - 1.5,
+                w: w + 4.0,
+                h: LINE_H,
+            };
+            if selected == Some(id) {
+                ov.rect(&mut out.list, rr, p.frame_dash.alpha(HIGHLIGHT_ALPHA));
+            }
+            ov.hit(out, rr, Hit::InsetAction(InsetAction::Agent(id)));
         }
         ov.text(&mut out.list, &truncate_chars(&s, wc), x, y, Cut::C5x7, c);
         y += LINE_H;
+    }
+    for (i, row) in action_rows.iter().enumerate() {
+        let mut bx = x;
+        let by = text_end + i as f32 * LINE_H;
+        for (act, label) in row {
+            let b = ov.button(&mut out.list, label, bx, by, Cut::C5x7, p.idle);
+            ov.hit(out, b, Hit::InsetAction(*act));
+            bx = b.x + b.w + 6.0;
+        }
     }
     let b = ov.button(&mut out.list, "[Open cwd]", x, buttons_y, Cut::C5x7, p.idle);
     ov.hit(out, b, Hit::InsetAction(InsetAction::OpenCwd));
@@ -232,4 +419,27 @@ pub fn draw(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
         p.idle,
     );
     ov.hit(out, b2, Hit::InsetAction(InsetAction::CopySessionId));
+}
+
+/// Buttons laid left to right, wrapping to a new row past `wc` chars.
+fn flow_buttons(
+    actions: &[(InsetAction, &'static str)],
+    wc: usize,
+) -> Vec<Vec<(InsetAction, &'static str)>> {
+    let mut rows: Vec<Vec<(InsetAction, &'static str)>> = Vec::new();
+    let mut used = 0;
+    for &(a, label) in actions {
+        let n = label.chars().count() + 2;
+        match rows.last_mut() {
+            Some(r) if used + n <= wc => {
+                r.push((a, label));
+                used += n;
+            }
+            _ => {
+                rows.push(vec![(a, label)]);
+                used = n;
+            }
+        }
+    }
+    rows
 }

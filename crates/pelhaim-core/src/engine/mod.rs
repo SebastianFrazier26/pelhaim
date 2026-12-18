@@ -553,6 +553,7 @@ impl Engine {
             utc_offset_secs: self.cfg.local_offset.local_minus_utc(),
             max_stations: self.cfg.max_stations.max(1) as u32,
             plans: self.plan_views(),
+            launch_enabled: self.cfg.launch.is_some(),
         }
     }
 

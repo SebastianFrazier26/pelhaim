@@ -28,6 +28,9 @@ pub struct Snapshot {
     /// F29: what the plan review and the planned stations are drawn from.
     #[serde(default)]
     pub plans: BTreeMap<PlanId, PlanView>,
+    /// `mode` includes launch: what the console's `/mode` reports.
+    #[serde(default)]
+    pub launch_enabled: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]

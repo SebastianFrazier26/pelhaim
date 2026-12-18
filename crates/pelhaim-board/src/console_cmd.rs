@@ -5,7 +5,16 @@ pub enum ConsoleCmd {
     DecisionsExport,
     Mode,
     Help,
-    Train { number: String, text: String },
+    Train {
+        number: String,
+        text: String,
+    },
+    Plan {
+        project: String,
+        goal: String,
+    },
+    /// Text that is not a command: it revises an open plan review, or earns a hint.
+    Revise(String),
     Unknown(String),
     Empty,
 }
@@ -25,10 +34,17 @@ pub fn parse_console(s: &str) -> ConsoleCmd {
         }
         return ConsoleCmd::Unknown(s.into());
     }
+    if !s.starts_with('/') {
+        return ConsoleCmd::Revise(s.into());
+    }
     let mut words = s.split_whitespace();
     let cmd = words.next().unwrap_or_default();
     let args: Vec<&str> = words.collect();
     match (cmd, args.as_slice()) {
+        ("/plan", [project, _, ..]) => ConsoleCmd::Plan {
+            project: (*project).into(),
+            goal: args[1..].join(" "),
+        },
         ("/goto", [_, ..]) => ConsoleCmd::Goto(args.join(" ")),
         ("/decisions", []) => ConsoleCmd::Decisions,
         ("/decisions", ["export"]) => ConsoleCmd::DecisionsExport,
@@ -67,6 +83,17 @@ mod tests {
         assert_eq!(parse_console("/mode"), ConsoleCmd::Mode);
         assert_eq!(parse_console("/help"), ConsoleCmd::Help);
         assert_eq!(parse_console("   "), ConsoleCmd::Empty);
+        assert_eq!(
+            parse_console("/plan proj  Ship   the parser"),
+            ConsoleCmd::Plan {
+                project: "proj".into(),
+                goal: "Ship the parser".into()
+            }
+        );
+        assert_eq!(
+            parse_console(" hello there "),
+            ConsoleCmd::Revise("hello there".into())
+        );
     }
 
     #[test]
@@ -76,7 +103,8 @@ mod tests {
             "/mode now",
             "/decisions purge",
             "@",
-            "hello",
+            "/plan",
+            "/plan proj",
             "/nope",
         ] {
             assert_eq!(parse_console(s), ConsoleCmd::Unknown(s.into()), "{s}");

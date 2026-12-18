@@ -3,14 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use pelhaim_core::{
-    Alert, AlertId, AlertKind, AlertState, Answer, Choice, LineKey, Origin, Snapshot, TrainId,
-    TrainState,
+    Alert, AlertId, AlertKind, AlertState, Answer, Choice, Command, LineKey, Origin, Snapshot,
+    TrainId, TrainState, format_train_number,
 };
 
 use crate::cards::{CardRow, Mark};
 use crate::console_cmd::{ConsoleCmd, parse_console};
 use crate::display::R;
-use crate::scene::popup::pick_projects;
+use crate::scene::popup::{self, pick_projects};
 use crate::scene::{
     AlertButton, Hit, InsetAction, Layout, Scene, TRACK_PITCH, inset, line_train_of,
 };
@@ -36,6 +36,10 @@ pub struct ViewState {
     pub frozen: Option<Arc<Snapshot>>,
     /// Alerts already auto-opened once, so a dismissed one never pops up again by itself.
     pub shown: BTreeSet<AlertId>,
+    /// The popup whose text field the console is typing into.
+    pub field: Option<AlertId>,
+    /// The inset's selected agent; `None` means its first row.
+    pub inset_agent: Option<TrainId>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -79,6 +83,8 @@ impl Default for ViewState {
             paused: false,
             frozen: None,
             shown: BTreeSet::new(),
+            field: None,
+            inset_agent: None,
         }
     }
 }
@@ -145,8 +151,10 @@ pub enum UiInput {
 
 /// F40: no `Assign` action in M1; answering the Assign alert covers it.
 /// F38: `Reveal` carries the raw cwd; the backend validates it before revealing.
+/// `Command` carries the snapshot's `now` as `at`; the backend stamps the real time.
 #[derive(Clone, PartialEq, Debug)]
 pub enum UiAction {
+    Command(Command),
     Answer(Answer),
     Dismiss(AlertId),
     Reopen(AlertId),
@@ -169,6 +177,9 @@ pub fn sync(view: &mut ViewState, snap: &Snapshot) {
     view.shown.retain(|id| present(id));
     if view.popup.as_ref().is_some_and(|p| !present(&p.alert)) {
         view.popup = None;
+    }
+    if view.popup.as_ref().map(|p| &p.alert) != view.field.as_ref() {
+        view.field = None;
     }
     if view
         .inset
@@ -250,9 +261,25 @@ fn console_key(
 ) -> Vec<UiAction> {
     let c = &mut view.console;
     match k {
-        UiKey::Esc => view.console_focused = false,
+        UiKey::Esc => {
+            view.console_focused = false;
+            view.field = None;
+        }
         UiKey::Enter => {
             let s = c.take();
+            if let Some(id) = field_alert(view, snap) {
+                // A note may start with `/` or `@`: the field takes the raw text.
+                if s.trim().is_empty() {
+                    return vec![];
+                }
+                view.field = None;
+                return vec![UiAction::Answer(Answer {
+                    alert_id: id,
+                    choice: Choice::Text(s),
+                    origin: Origin::Local,
+                })];
+            }
+            view.field = None;
             return run_command(view, snap, layout, parse_console(&s));
         }
         UiKey::Backspace => c.backspace(),
@@ -304,29 +331,93 @@ fn run_command(
             .collect(),
         ConsoleCmd::Mode => vec![
             card(Mark::Done, "observe"),
-            card(Mark::Pending, "launch (M2)"),
+            if snap.launch_enabled {
+                card(Mark::Done, "launch")
+            } else {
+                card(Mark::Pending, "launch (M2)")
+            },
             card(Mark::Pending, "direct (M3)"),
         ],
-        ConsoleCmd::Help => [
-            "/goto <line>",
-            "/decisions",
-            "/decisions export",
-            "/mode",
-            "@<train> <text>",
-        ]
-        .into_iter()
-        .map(|s| card(Mark::Plain, s))
-        .collect(),
-        ConsoleCmd::Train { .. } => vec![card(
-            Mark::Needs,
-            "observed sessions are answered in their own terminal",
-        )],
+        ConsoleCmd::Help => {
+            let mut lines = vec!["/goto <line>", "/decisions", "/decisions export", "/mode"];
+            if snap.launch_enabled {
+                lines.push("/plan <project> <goal>");
+            }
+            lines.push("@<train> <text>");
+            lines.into_iter().map(|s| card(Mark::Plain, s)).collect()
+        }
+        ConsoleCmd::Plan { project, goal } => {
+            return vec![UiAction::Command(Command::PlanGoal {
+                project,
+                goal,
+                at: snap.now,
+            })];
+        }
+        ConsoleCmd::Train { number, text } => match driven_train(snap, &number) {
+            Some(train) if !text.is_empty() => {
+                return vec![UiAction::Command(Command::SendToTrain {
+                    train,
+                    text,
+                    at: snap.now,
+                })];
+            }
+            Some(_) => vec![card(Mark::Plain, HINT)],
+            None => vec![card(
+                Mark::Needs,
+                "observed sessions are answered in their own terminal",
+            )],
+        },
+        ConsoleCmd::Revise(text) => {
+            if let Some(id) = open_review(view, snap) {
+                return vec![UiAction::Answer(Answer {
+                    alert_id: id,
+                    choice: Choice::Text(text),
+                    origin: Origin::Local,
+                })];
+            }
+            if snap.launch_enabled {
+                vec![card(Mark::Plain, HINT)]
+            } else {
+                vec![card(Mark::Failed, &format!("unknown command: {text}"))]
+            }
+        }
         ConsoleCmd::Unknown(s) => vec![card(Mark::Failed, &format!("unknown command: {s}"))],
     };
     view.radio_log.extend(cards);
     // The reply is only visible in the radio log, so a command that answers opens it.
     view.radio_log_open = true;
     vec![]
+}
+
+pub const HINT: &str = "type /plan <project> <goal>, or @<train> <text>";
+
+/// A launched train pelhaim still drives (not taken over), by its shown number.
+fn driven_train(snap: &Snapshot, number: &str) -> Option<TrainId> {
+    snap.trains
+        .values()
+        .find(|t| format_train_number(t.number) == number && inset::drives(t))
+        .map(|t| t.id)
+}
+
+/// The shown popup when it is a plan review the engine would still take an answer for.
+fn open_review(view: &ViewState, snap: &Snapshot) -> Option<AlertId> {
+    let ps = view.popup.as_ref()?;
+    let a = find(snap, &ps.alert)?;
+    let live = popup::buttons(snap, a)
+        .iter()
+        .any(|b| b.button == AlertButton::Edit && b.enabled);
+    (matches!(a.kind, AlertKind::PlanReview { .. }) && live).then(|| a.id.clone())
+}
+
+/// The shown popup's field the console is typing into, while it still takes text.
+fn field_alert(view: &ViewState, snap: &Snapshot) -> Option<AlertId> {
+    let id = view.field.as_ref()?;
+    let ps = view.popup.as_ref().filter(|p| &p.alert == id)?;
+    let a = find(snap, &ps.alert)?;
+    popup::buttons(snap, a)
+        .iter()
+        .any(|b| b.button == AlertButton::Field && b.enabled)
+        .then(|| id.clone())
 }
 
 fn goto_top(snap: &Snapshot, layout: &Layout, name: &str) -> Option<f32> {
@@ -355,6 +446,31 @@ fn board_key(
     m: Mods,
 ) -> Vec<UiAction> {
     let centre = (viewport.0 / 2.0, viewport.1 / 2.0);
+    if !m.cmd
+        && let UiKey::Char(c) = k
+        && let Some(b) = popup_letter(view, snap, c)
+    {
+        return press(view, snap, b);
+    }
+    if !m.cmd && view.popup.is_none() && view.inset.is_some() {
+        match k {
+            UiKey::Up => return select_agent(view, snap, -1),
+            UiKey::Down => return select_agent(view, snap, 1),
+            UiKey::Char(c) => {
+                let act = match c.to_ascii_lowercase() {
+                    't' => Some(InsetAction::TakeOver),
+                    's' => Some(InsetAction::Stop),
+                    'r' => Some(InsetAction::Retry),
+                    'o' => Some(InsetAction::OpenWorktree),
+                    _ => None,
+                };
+                if let Some(act) = act {
+                    return inset_act(view, snap, act, m.shift);
+                }
+            }
+            _ => {}
+        }
+    }
     match k {
         UiKey::Char('=' | '+') if m.cmd => view.zoom_at(KEY_ZOOM, centre),
         UiKey::Char('-') if m.cmd => view.zoom_at(1.0 / KEY_ZOOM, centre),
@@ -366,9 +482,11 @@ fn board_key(
         }
         UiKey::Char(c @ '1'..='9') => {
             let i = c as usize - '1' as usize;
-            if let Some(ps) = view.popup.as_mut()
-                && i < option_count(snap, ps)
-            {
+            let ok = view
+                .popup
+                .as_ref()
+                .is_some_and(|ps| option_enabled(snap, ps, i));
+            if let Some(ps) = view.popup.as_mut().filter(|_| ok) {
                 ps.highlighted = Some(i);
             }
         }
@@ -392,6 +510,7 @@ fn board_key(
                     train: t,
                     opened_s: now_s,
                 });
+                view.inset_agent = None;
             }
         }
         UiKey::Esc => {
@@ -412,8 +531,9 @@ fn find<'a>(snap: &'a Snapshot, id: &AlertId) -> Option<&'a Alert> {
     snap.alerts.iter().find(|a| &a.id == id)
 }
 
-/// Options an M1 popup can act on: an open, answerable Assign alert's targets, or the
-/// project picker. Observed questions are read-only, so digits do nothing there.
+/// Options an M1 popup can act on: an open, answerable Assign alert's targets, a launched
+/// train's question, or the project picker. Observed questions are read-only, so digits do
+/// nothing there.
 fn option_count(snap: &Snapshot, ps: &PopupState) -> usize {
     if ps.picking_project {
         return pick_projects(snap).len();
@@ -425,8 +545,42 @@ fn option_count(snap: &Snapshot, ps: &PopupState) -> usize {
             state: AlertState::Open | AlertState::Tray,
             ..
         }) => options.len(),
+        Some(Alert {
+            kind: AlertKind::Question { questions },
+            answerable: true,
+            state: AlertState::Open | AlertState::Tray,
+            ..
+        }) => questions.first().map_or(0, |q| q.options.len()),
         _ => 0,
     }
+}
+
+/// Whether option `i` of the shown popup can be answered: M1's options, or an enabled
+/// numbered M2 button.
+fn option_enabled(snap: &Snapshot, ps: &PopupState, i: usize) -> bool {
+    if i < option_count(snap, ps) {
+        return true;
+    }
+    !ps.picking_project
+        && find(snap, &ps.alert).is_some_and(|a| {
+            popup::buttons(snap, a)
+                .iter()
+                .any(|b| b.enabled && b.button == AlertButton::Option(i))
+        })
+}
+
+/// The shown popup's enabled button for a letter key (`E`, `R`, `N`, `O`).
+fn popup_letter(view: &ViewState, snap: &Snapshot, c: char) -> Option<(AlertId, AlertButton)> {
+    let ps = view.popup.as_ref().filter(|p| !p.picking_project)?;
+    let a = find(snap, &ps.alert)?;
+    popup::buttons(snap, a)
+        .into_iter()
+        .find(|b| b.enabled && !b.key.is_ascii_digit() && b.key == c.to_ascii_uppercase())
+        .map(|b| (a.id.clone(), b.button))
+}
+
+fn press(view: &mut ViewState, snap: &Snapshot, (id, b): (AlertId, AlertButton)) -> Vec<UiAction> {
+    alert_click(view, snap, id, b)
 }
 
 fn send_popup(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
@@ -444,7 +598,7 @@ fn send_popup(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
         _ => None,
     };
     match ps.highlighted.or(prefill) {
-        Some(i) if i < option_count(snap, ps) => vec![answer(&ps.alert, i)],
+        Some(i) if option_enabled(snap, ps, i) => vec![answer(&ps.alert, i)],
         _ => vec![],
     }
 }
@@ -474,6 +628,7 @@ fn close_popup(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
     let Some(ps) = view.popup.take() else {
         return vec![];
     };
+    view.field = None;
     match find(snap, &ps.alert) {
         Some(a) if a.state == AlertState::Open => vec![UiAction::Dismiss(ps.alert)],
         _ => vec![],
@@ -606,6 +761,7 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
                     train: t,
                     opened_s: now_s,
                 });
+                view.inset_agent = None;
             } else if line_train_of(snap, t)
                 .map(|lt| lt.state(snap).clone())
                 .or_else(|| snap.trains.get(&t).map(|tr| tr.state.clone()))
@@ -639,6 +795,14 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
                     .map(|t| UiAction::CopyToClipboard(inset::session_id(t).into()))
                     .into_iter()
                     .collect(),
+                InsetAction::Agent(id) => {
+                    view.inset_agent = Some(id);
+                    vec![]
+                }
+                InsetAction::TakeOver
+                | InsetAction::Stop
+                | InsetAction::Retry
+                | InsetAction::OpenWorktree => inset_act(view, snap, a, false),
             }
         }
         // A planned station is hit-testable and named, but has no action of its own yet.
@@ -656,7 +820,7 @@ fn alert_click(
         return vec![];
     };
     match button {
-        AlertButton::Option(i) if i < option_count(snap, ps) && !ps.picking_project => {
+        AlertButton::Option(i) if !ps.picking_project && option_enabled(snap, ps, i) => {
             ps.highlighted = Some(i);
             vec![answer(&id, i)]
         }
@@ -680,7 +844,41 @@ fn alert_click(
                 }]
             }
         }
-        AlertButton::Close => close_popup(view, snap),
+        AlertButton::Close | AlertButton::NotNow => close_popup(view, snap),
+        AlertButton::Edit | AlertButton::Field | AlertButton::RetryStation => {
+            let Some(a) = find(snap, &id) else {
+                return vec![];
+            };
+            if !popup::buttons(snap, a)
+                .iter()
+                .any(|b| b.enabled && b.button == button)
+            {
+                return vec![];
+            }
+            match (&a.kind, button) {
+                (AlertKind::PlanReview { plan, .. }, AlertButton::Edit) => {
+                    vec![UiAction::Command(Command::EditPlan {
+                        plan: *plan,
+                        at: snap.now,
+                    })]
+                }
+                (_, AlertButton::Field) => {
+                    view.field = Some(id);
+                    view.console_focused = true;
+                    vec![]
+                }
+                (_, AlertButton::RetryStation) => popup::failed_station(a)
+                    .map(|station| {
+                        UiAction::Command(Command::RetryStation {
+                            station,
+                            at: snap.now,
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+                _ => vec![],
+            }
+        }
         AlertButton::CopySessionId => find(snap, &id)
             .and_then(|a| a.train)
             .and_then(|t| snap.trains.get(&t))
@@ -697,4 +895,52 @@ fn decision_line<'a>(snap: &'a Snapshot, a: &'a Alert) -> &'a LineKey {
         .and_then(|t| snap.trains.get(&t))
         .and_then(|t| snap.tracks.get(&t.track))
         .map_or(&a.line, |tr| &tr.line)
+}
+
+fn select_agent(view: &mut ViewState, snap: &Snapshot, dir: i32) -> Vec<UiAction> {
+    let Some(t) = view.inset.as_ref().map(|i| i.train) else {
+        return vec![];
+    };
+    let rows = inset::agents(snap, t);
+    let Some(cur) = inset::selected_agent(snap, t, view.inset_agent) else {
+        return vec![];
+    };
+    let i = rows.iter().position(|&r| r == cur).unwrap_or(0);
+    let j = if dir < 0 {
+        i.saturating_sub(1)
+    } else {
+        (i + 1).min(rows.len() - 1)
+    };
+    view.inset_agent = Some(rows[j]);
+    vec![]
+}
+
+/// An inset action on the selected agent, only if `inset::agent_actions` offers it.
+fn inset_act(view: &ViewState, snap: &Snapshot, act: InsetAction, force: bool) -> Vec<UiAction> {
+    let Some(t) = view.inset.as_ref().map(|i| i.train) else {
+        return vec![];
+    };
+    let Some(agent) =
+        inset::selected_agent(snap, t, view.inset_agent).and_then(|id| snap.trains.get(&id))
+    else {
+        return vec![];
+    };
+    if !inset::agent_actions(snap, agent)
+        .iter()
+        .any(|(a, _)| *a == act)
+    {
+        return vec![];
+    }
+    let (train, at) = (agent.id, snap.now);
+    let c = match act {
+        InsetAction::TakeOver => Command::TakeOver { train, force, at },
+        InsetAction::Stop => Command::StopTrain { train, at },
+        InsetAction::OpenWorktree => Command::OpenWorktree { train },
+        InsetAction::Retry => match inset::agent_station(snap, agent) {
+            Some(station) => Command::RetryStation { station, at },
+            None => return vec![],
+        },
+        _ => return vec![],
+    };
+    vec![UiAction::Command(c)]
 }

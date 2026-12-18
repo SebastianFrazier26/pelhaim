@@ -86,6 +86,13 @@ pub enum AlertButton {
     Close,
     CopySessionId,
     ProjectPick(usize),
+    /// PlanReview `[E] Edit`: the plan as TOML in `$EDITOR`.
+    Edit,
+    /// The popup's text field (a note, a nudge, an override), typed in the console.
+    Field,
+    /// GitApproval `[N] Not now`: back to the tray, exactly like ✕.
+    NotNow,
+    RetryStation,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -93,6 +100,12 @@ pub enum InsetAction {
     OpenCwd,
     CopySessionId,
     Close,
+    /// Selects one of the line's agents; the actions below act on the selection.
+    Agent(TrainId),
+    TakeOver,
+    Stop,
+    Retry,
+    OpenWorktree,
 }
 
 pub fn build_scene(inp: &SceneInput) -> Scene {

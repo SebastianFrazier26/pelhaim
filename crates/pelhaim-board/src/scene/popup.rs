@@ -1,6 +1,7 @@
 use pelhaim_core::{
-    Alert, AlertId, AlertKind, AlertState, LineKey, Snapshot, Train, format_train_number,
-    truncate_chars,
+    Alert, AlertId, AlertKind, AlertState, Check, LineKey, PlanStatus, PlanView, SignoffFlag,
+    Snapshot, StationId, StationStatus, Train, Ts, estimate_secs_from_hours, format_train_number,
+    sanitize_line, title_from_prompt, truncate_chars,
 };
 
 use super::{
@@ -15,6 +16,9 @@ use crate::input::PopupState;
 use crate::palette::Palette;
 
 pub const POPUP_W: f32 = 320.0;
+/// §9.4: plan review is the larger popup.
+pub const PLAN_W: f32 = 480.0;
+pub const DERIVED_LEGEND: &str = "* added by pelhaim from the step's fields or keywords";
 pub const BAND: f32 = 8.0;
 pub const DASH: f32 = 10.0;
 pub const GAP: f32 = 6.0;
@@ -85,7 +89,219 @@ pub struct PopupPlan {
 }
 
 pub fn body_chars() -> usize {
-    ((POPUP_W - 2.0 * BAND - 2.0 * PAD) / crate::font::advance(Cut::C5x7, 1.0)) as usize
+    chars_for(POPUP_W)
+}
+
+fn chars_for(w: f32) -> usize {
+    ((w - 2.0 * BAND - 2.0 * PAD) / crate::font::advance(Cut::C5x7, 1.0)) as usize
+}
+
+pub fn popup_w(a: &Alert) -> f32 {
+    match a.kind {
+        AlertKind::PlanReview { .. } => PLAN_W,
+        _ => POPUP_W,
+    }
+}
+
+/// One of an M2 popup's buttons. Numbered ones answer with `Options([n - 1])`; the
+/// board offers only what the engine would accept, and draws the rest disabled.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PopupButton {
+    pub key: char,
+    pub label: &'static str,
+    pub button: AlertButton,
+    pub enabled: bool,
+}
+
+/// The line an alert is shown under. A plan review is raised on DISPATCH (owner A) but is
+/// about its project, so it names the project's line.
+pub fn alert_line(snap: &Snapshot, a: &Alert) -> String {
+    match &a.kind {
+        AlertKind::PlanReview { plan, .. } => snap.plans.get(plan).map_or_else(
+            || line_name(snap, &a.line),
+            |v| line_name(snap, &LineKey::Project(v.plan.project.clone())),
+        ),
+        _ => line_name(snap, &a.line),
+    }
+}
+
+/// The station a `Failure` is about: `fail_step` names it in the alert id.
+pub fn failed_station(a: &Alert) -> Option<StationId> {
+    let n = a.id.0.strip_prefix("station-failed:")?.parse().ok()?;
+    Some(StationId(n))
+}
+
+fn station_is(snap: &Snapshot, id: StationId, want: StationStatus) -> bool {
+    snap.stations.get(&id).is_some_and(|s| s.status == want)
+}
+
+/// The draft a review alert is for, while that revision is still the one under review.
+fn reviewed_plan<'a>(snap: &'a Snapshot, a: &Alert) -> Option<&'a PlanView> {
+    let AlertKind::PlanReview { plan, revision, .. } = &a.kind else {
+        return None;
+    };
+    snap.plans
+        .get(plan)
+        .filter(|v| v.plan.status == PlanStatus::Draft && v.plan.revision == *revision)
+}
+
+/// The M2 popups' buttons in display order; empty for M1 kinds and once answered.
+pub fn buttons(snap: &Snapshot, a: &Alert) -> Vec<PopupButton> {
+    if !a.is_open() {
+        return vec![];
+    }
+    let b = |key, label, button, enabled| PopupButton {
+        key,
+        label,
+        button,
+        enabled,
+    };
+    let ans = a.answerable;
+    match &a.kind {
+        AlertKind::PlanReview { errors, .. } => {
+            let live = ans && reviewed_plan(snap, a).is_some();
+            vec![
+                b(
+                    '1',
+                    "Approve & depart",
+                    AlertButton::Option(0),
+                    live && errors.is_empty(),
+                ),
+                b('E', "Edit", AlertButton::Edit, live),
+                b('2', "Discard", AlertButton::Option(1), live),
+            ]
+        }
+        AlertKind::Signoff { station, .. } => {
+            let live = ans && station_is(snap, *station, StationStatus::AwaitingSignoff);
+            vec![
+                b('1', "Sign off", AlertButton::Option(0), live),
+                b('R', "Reject with note", AlertButton::Field, live),
+            ]
+        }
+        AlertKind::GitApproval { .. } => vec![
+            b('1', "Approve", AlertButton::Option(0), ans),
+            b('N', "Not now", AlertButton::NotNow, true),
+        ],
+        AlertKind::Permission { .. } => vec![
+            b('1', "Yes", AlertButton::Option(0), ans),
+            b('2', "No", AlertButton::Option(1), ans),
+            b('3', "Always for this train", AlertButton::Option(2), ans),
+        ],
+        AlertKind::MergeConflict { station, .. } => {
+            let live = ans && station_is(snap, *station, StationStatus::Failed);
+            vec![
+                b('1', "Retry merge", AlertButton::Option(0), live),
+                b(
+                    '2',
+                    "Open worktree in terminal",
+                    AlertButton::Option(1),
+                    live,
+                ),
+            ]
+        }
+        AlertKind::Stopped { can_send, .. } => {
+            let mut out = vec![b('1', "Mark complete", AlertButton::Option(0), ans)];
+            if *can_send {
+                out.push(b('N', "Nudge…", AlertButton::Field, ans));
+            }
+            out
+        }
+        AlertKind::ParkedDefault { .. } => vec![
+            b('1', "Confirm", AlertButton::Option(0), ans),
+            b('O', "Override…", AlertButton::Field, ans),
+        ],
+        AlertKind::Failure { .. } => failed_station(a)
+            .filter(|&st| station_is(snap, st, StationStatus::Failed))
+            .map(|_| b('R', "Retry station", AlertButton::RetryStation, true))
+            .into_iter()
+            .collect(),
+        AlertKind::Question { .. }
+        | AlertKind::AssignProject { .. }
+        | AlertKind::Result { .. }
+        | AlertKind::Stalled
+        | AlertKind::RefsMoved { .. } => vec![],
+    }
+}
+
+fn hhmm(snap: &Snapshot, at: Ts) -> String {
+    chrono::FixedOffset::east_opt(snap.utc_offset_secs).map_or_else(
+        || at.format("%H:%M").to_string(),
+        |o| at.with_timezone(&o).format("%H:%M").to_string(),
+    )
+}
+
+/// `2h`, `1h30m`, `30m`: the marker's `~` units.
+fn estimate(hours: f64) -> String {
+    let secs = estimate_secs_from_hours(hours);
+    let mut out = String::new();
+    for (n, unit) in [(secs / 3600, 'h'), (secs / 60 % 60, 'm')] {
+        if n > 0 {
+            out.push_str(&format!("{n}{unit}"));
+        }
+    }
+    out
+}
+
+fn flag_word(f: SignoffFlag) -> &'static str {
+    match f {
+        SignoffFlag::Decision => "decision",
+        SignoffFlag::Merge => "merge",
+        SignoffFlag::Prod => "prod",
+        SignoffFlag::Security => "security",
+    }
+}
+
+/// F37: one read-only row per step, `☑ <id> <title>  ~<est>  ETA <HH:MM>  [flags] [checks]`.
+pub fn step_rows(snap: &Snapshot, pv: &PlanView) -> Vec<String> {
+    pv.plan
+        .steps
+        .iter()
+        .map(|s| {
+            let head = sanitize_line(&format!("{} {}", s.id, s.title));
+            if s.skip {
+                return format!("☐ {head}  skip");
+            }
+            let mut out = format!("☑ {head}");
+            if let Some(h) = s.estimate_hours {
+                out.push_str(&format!("  ~{}", estimate(h)));
+            }
+            if let Some(eta) = pv.etas.get(&s.id) {
+                out.push_str(&format!("  ETA {}", hhmm(snap, *eta)));
+            }
+            if !s.signoff.is_empty() {
+                let derived = pv.derived.get(&s.id);
+                let flags: Vec<String> = s
+                    .signoff
+                    .iter()
+                    .map(|f| {
+                        let star = derived.is_some_and(|d| d.iter().any(|(x, _)| x == f));
+                        format!("{}{}", flag_word(*f), if star { "*" } else { "" })
+                    })
+                    .collect();
+                out.push_str(&format!("  [{}]", flags.join(", ")));
+            }
+            if !s.acceptance.is_empty() {
+                let checks: Vec<String> = s
+                    .acceptance
+                    .iter()
+                    .map(|c| match c {
+                        Check::Command { argv } => sanitize_line(&argv.join(" ")),
+                        Check::Manual { text } => format!("manual: {}", sanitize_line(text)),
+                    })
+                    .collect();
+                out.push_str(&format!("  [{}]", checks.join("; ")));
+            }
+            out
+        })
+        .collect()
+}
+
+/// The `[N] label` text of a button, with the console's text when its field is being typed.
+fn button_text(b: &PopupButton, typing: Option<&str>) -> String {
+    match typing {
+        Some(t) => format!("[{}] {}: {t}", b.key, b.label.trim_end_matches('…')),
+        None => format!("[{}] {}", b.key, b.label),
+    }
 }
 
 /// The configured projects in board order; `AlertButton::ProjectPick(i)` indexes this.
@@ -128,21 +344,28 @@ fn button(text: &str, color: Rgba, b: AlertButton) -> Span {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn content(
     snap: &Snapshot,
     a: &Alert,
     train: Option<&Train>,
     ps: &PopupState,
+    typing: Option<&str>,
+    wc: usize,
     p: &Palette,
 ) -> Vec<Row> {
-    let wc = body_chars();
-    let line = line_name(snap, &a.line);
-    let title = match train {
-        Some(t) => match station_title(snap, t) {
+    let line = alert_line(snap, a);
+    let review = reviewed_plan(snap, a).or_else(|| match &a.kind {
+        AlertKind::PlanReview { plan, .. } => snap.plans.get(plan),
+        _ => None,
+    });
+    let title = match (train, review) {
+        (Some(t), _) => match station_title(snap, t) {
             Some(st) => format!("{} · {line} / {st}", format_train_number(t.number)),
             None => format!("{} · {line}", format_train_number(t.number)),
         },
-        None => line,
+        (None, Some(v)) => format!("{line} / {}", title_from_prompt(&v.plan.goal)),
+        (None, None) => line,
     };
     let mut rows = vec![Row::plain(truncate_chars(&title, wc), p.label, Flow::Fixed)];
     let answered = match &a.state {
@@ -270,15 +493,123 @@ fn content(
             }
         }
         AlertKind::Stalled => {}
-        // Task 16 draws these popups' bodies.
-        AlertKind::PlanReview { .. }
-        | AlertKind::Permission { .. }
-        | AlertKind::Signoff { .. }
-        | AlertKind::GitApproval { .. }
-        | AlertKind::MergeConflict { .. }
-        | AlertKind::Stopped { .. }
-        | AlertKind::ParkedDefault { .. }
-        | AlertKind::RefsMoved { .. } => {}
+        AlertKind::PlanReview { errors, .. } => {
+            if let Some(v) = review {
+                for r in step_rows(snap, v) {
+                    let c = if r.starts_with('☐') {
+                        p.done
+                    } else {
+                        p.label
+                    };
+                    rows.push(Row::plain(truncate_chars(&r, wc), c, Flow::List));
+                }
+                if v.derived.values().any(|d| !d.is_empty()) {
+                    rows.push(Row::plain(DERIVED_LEGEND, p.glyph, Flow::List));
+                }
+                if let Some(end) = v.etas.values().max() {
+                    let footer =
+                        format!("plan ETA {} (×{:.1} learned)", hhmm(snap, *end), v.factor);
+                    rows.push(Row::plain(
+                        truncate_chars(&footer, wc),
+                        p.glyph,
+                        Flow::Fixed,
+                    ));
+                }
+            }
+            for e in errors {
+                for l in wrap(e, wc) {
+                    rows.push(Row::plain(l, p.fail, Flow::List));
+                }
+            }
+        }
+        AlertKind::Signoff {
+            summary,
+            checks,
+            diffstat,
+            manual,
+            ..
+        } => {
+            text_rows(&mut rows, summary, wc, p.label);
+            for c in checks {
+                let (mark, color) = if c.passed {
+                    (Mark::Done, Mark::Done.color(p))
+                } else {
+                    (Mark::Failed, Mark::Failed.color(p))
+                };
+                let mut t = format!(
+                    "{} {}",
+                    mark.glyph().unwrap_or(' '),
+                    sanitize_line(&c.argv.join(" "))
+                );
+                if c.timed_out {
+                    t.push_str(" (timed out)");
+                }
+                rows.push(Row::plain(truncate_chars(&t, wc), color, Flow::List));
+            }
+            text_rows(&mut rows, diffstat, wc, p.label);
+            for m in manual {
+                let t = format!("☐ {}", sanitize_line(m));
+                rows.push(Row::plain(
+                    truncate_chars(&t, wc),
+                    Mark::Pending.color(p),
+                    Flow::List,
+                ));
+            }
+        }
+        AlertKind::GitApproval { prs } => {
+            for pr in prs {
+                let head = sanitize_line(&format!("{} -> {}", pr.branch, pr.base));
+                rows.push(Row::plain(truncate_chars(&head, wc), p.label, Flow::List));
+                for c in &pr.commits {
+                    let c = truncate_chars(&sanitize_line(c), wc);
+                    rows.push(Row::plain(c, p.label, Flow::List));
+                }
+                text_rows(&mut rows, &pr.diffstat, wc, p.glyph);
+            }
+        }
+        AlertKind::Permission {
+            tool,
+            input_summary,
+            ..
+        } => text_rows(&mut rows, &format!("{tool}: {input_summary}"), wc, p.label),
+        AlertKind::MergeConflict { files, .. } => {
+            for f in files {
+                let f = truncate_chars(&sanitize_line(f), wc);
+                rows.push(Row::plain(f, p.label, Flow::List));
+            }
+        }
+        AlertKind::Stopped { summary, .. } => text_rows(&mut rows, summary, wc, p.label),
+        AlertKind::ParkedDefault {
+            question, default, ..
+        } => {
+            text_rows(&mut rows, question, wc, p.label);
+            let d = truncate_chars(&format!("Default: {}", sanitize_line(default)), wc);
+            rows.push(Row::plain(d, p.label, Flow::Fixed));
+        }
+        AlertKind::RefsMoved { moved } => {
+            for m in moved {
+                let m = truncate_chars(&sanitize_line(m), wc);
+                rows.push(Row::plain(m, p.label, Flow::List));
+            }
+        }
+    }
+
+    if answered.is_none() {
+        for b in buttons(snap, a) {
+            let typing = (b.button == AlertButton::Field).then_some(typing).flatten();
+            let text = truncate_chars(&button_text(&b, typing), wc);
+            let highlight = b.enabled
+                && match b.button {
+                    AlertButton::Option(i) => ps.highlighted == Some(i),
+                    AlertButton::Field => typing.is_some(),
+                    _ => false,
+                };
+            rows.push(Row {
+                hit: b.enabled.then(|| b.button.clone()),
+                highlight,
+                ..Row::plain(text, if b.enabled { p.label } else { p.done }, Flow::Fixed)
+            });
+        }
     }
 
     // F36: Result alerts get no [Log decision] in M1.
@@ -316,6 +647,14 @@ fn content(
     rows
 }
 
+/// Untrusted multi-line text (an agent's summary, a diffstat): sanitised, wrapped, and cut
+/// by the height cap like a question.
+fn text_rows(rows: &mut Vec<Row>, text: &str, wc: usize, color: Rgba) {
+    for l in wrap(text, wc) {
+        rows.push(Row::plain(l, color, Flow::Text));
+    }
+}
+
 fn ends_more(row: &mut Row, wc: usize) {
     let keep = wc.saturating_sub(MORE.chars().count() + 1);
     let text: String = row.text().chars().take(keep).collect();
@@ -325,7 +664,7 @@ fn ends_more(row: &mut Row, wc: usize) {
 
 /// Cuts rows to `cap`: question text first (from its end, keeping one line), then list rows.
 /// The last line that remains before the cut ends with `MORE`.
-fn cap_rows(rows: &mut Vec<Row>, cap: usize) {
+fn cap_rows(rows: &mut Vec<Row>, cap: usize, wc: usize) {
     if rows.len() <= cap {
         return;
     }
@@ -353,7 +692,7 @@ fn cap_rows(rows: &mut Vec<Row>, cap: usize) {
             .rposition(|r| r.flow == flow)
             .or_else(|| rows.iter().rposition(|r| r.flow == Flow::Text))
     {
-        ends_more(&mut rows[i], body_chars());
+        ends_more(&mut rows[i], wc);
     }
     rows.truncate(cap.max(1));
 }
@@ -368,9 +707,13 @@ pub fn plan(inp: &SceneInput, layout: &Layout) -> Option<PopupPlan> {
     let a = snap.alerts.iter().find(|a| a.id == ps.alert)?;
     let train = a.train.and_then(|id| snap.trains.get(&id));
     let ov = Ov::new(inp);
-    let mut rows = content(snap, a, train, ps, &ov.p);
+    let w = popup_w(a);
+    let wc = chars_for(w);
+    let typing =
+        (inp.view.field.as_ref() == Some(&a.id)).then(|| sanitize_line(inp.view.console.text()));
+    let mut rows = content(snap, a, train, ps, typing.as_deref(), wc, &ov.p);
     let cap = ((ov.h * HEIGHT_CAP - chrome_h()) / ROW_H).floor().max(1.0) as usize;
-    cap_rows(&mut rows, cap);
+    cap_rows(&mut rows, cap, wc);
     let h = chrome_h() + rows.len() as f32 * ROW_H;
 
     let (left, top) = (MARGIN, MARGIN);
@@ -396,12 +739,12 @@ pub fn plan(inp: &SceneInput, layout: &Layout) -> Option<PopupPlan> {
             };
             (tr.x - 24.0, y)
         }
-        None => ((ov.w - POPUP_W) / 2.0, (bottom - h) / 2.0),
+        None => ((ov.w - w) / 2.0, (bottom - h) / 2.0),
     };
     let rect = R {
-        x: x.min(right - POPUP_W).max(left),
+        x: x.min(right - w).max(left),
         y: y.min(bottom - h).max(top),
-        w: POPUP_W,
+        w,
         h,
     };
     Some(PopupPlan {
