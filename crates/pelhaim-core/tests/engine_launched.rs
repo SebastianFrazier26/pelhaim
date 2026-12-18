@@ -483,8 +483,7 @@ fn waiting_agent_makes_line_train_waiting() {
     approve(&mut e, plan4());
     ready(&mut e, "a");
     let a = station_of(&e.snapshot(), "a");
-    // Checks and sign-off are Task 7's: settle a directly.
-    e.settle_station_for_test(a, StationStatus::Done, t("10:00:00"));
+    finish_station(&mut e, a, t("10:00:00"));
     ready(&mut e, "b");
     ready(&mut e, "c");
     let s = e.snapshot();

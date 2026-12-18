@@ -1,13 +1,15 @@
+use super::done::{ConflictAnswer, SignoffAnswer};
 use super::launched::ParkAnswer;
 use super::plans::ReviewAnswer;
 use super::{
     AlertEvent, Answer, AnswerOutcome, Choice, Command, Effect, Engine, LogError, OwnerEvent,
 };
 use crate::event::{Question, Ts};
-use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, TrainId};
+use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, StationId, TrainId};
 use crate::model::{
     Alert, AlertKind, AlertState, AnsweredBy, AssignTarget, Decision, LineKey, Origin, Who,
 };
+use crate::orch::Job;
 use crate::text::{sanitize_line, truncate_chars};
 
 pub(super) const QUESTION_TITLE_CHARS: usize = 60;
@@ -29,6 +31,10 @@ enum AfterAnswer {
     },
     MarkComplete(TrainId),
     Park(Option<TrainId>, DecisionId, ParkAnswer),
+    Signoff(StationId, SignoffAnswer),
+    /// The one place a push/PR job is emitted (§10.1).
+    ApprovePush,
+    RetryMerge(StationId),
 }
 
 fn typed(text: &str) -> String {
@@ -278,6 +284,35 @@ impl Engine {
                 Some((label, act)) => (label, AfterAnswer::Review(*plan, act)),
                 None => return AnswerOutcome::InvalidChoice,
             },
+            (
+                AlertKind::Signoff {
+                    station, attempt, ..
+                },
+                choice,
+            ) => match self.signoff_answer(*station, *attempt, choice) {
+                Some((label, act)) => (label, AfterAnswer::Signoff(*station, act)),
+                None => return AnswerOutcome::InvalidChoice,
+            },
+            (AlertKind::GitApproval { .. }, choice) => {
+                if !self.git_answer_ok(&a.alert_id, choice) {
+                    return AnswerOutcome::InvalidChoice;
+                }
+                ("Approve".into(), AfterAnswer::ApprovePush)
+            }
+            (AlertKind::MergeConflict { station, .. }, choice) => {
+                let station = *station;
+                match self.conflict_answer(station, choice) {
+                    Some((label, ConflictAnswer::RetryMerge)) => {
+                        (label, AfterAnswer::RetryMerge(station))
+                    }
+                    // Opening a terminal decides nothing: the conflict stays open.
+                    Some((_, ConflictAnswer::OpenTerminal(cwd))) => {
+                        self.effects.push(Effect::Job(Job::OpenTerminal { cwd }));
+                        return AnswerOutcome::Accepted;
+                    }
+                    None => return AnswerOutcome::InvalidChoice,
+                }
+            }
             _ => return AnswerOutcome::NotAnswerable,
         };
         let alert_id = a.alert_id.clone();
@@ -332,6 +367,13 @@ impl Engine {
                 self.step_complete(train, "Marked complete by the owner".into(), None, true);
             }
             AfterAnswer::Park(train, decision, act) => self.answer_park(train, decision, act),
+            AfterAnswer::Signoff(station, act) => {
+                self.apply_signoff(station, act, &alert_id, a.origin, now)
+            }
+            AfterAnswer::ApprovePush => self.apply_git_approval(&alert_id, a.origin, now),
+            AfterAnswer::RetryMerge(station) => {
+                self.retry_station(station, now);
+            }
         }
         AnswerOutcome::Accepted
     }

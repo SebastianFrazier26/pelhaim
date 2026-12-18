@@ -1,4 +1,5 @@
 mod alerts;
+mod done;
 pub mod eta;
 mod keep_awake;
 mod launched;

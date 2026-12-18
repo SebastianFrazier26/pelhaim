@@ -300,7 +300,7 @@ mod tests {
     fn planned_stations_and_m2_states() {
         use pelhaim_core::{
             Answer, Choice, Command, Effect, Input, Job, OrchEvent, Origin, RefSnapshot,
-            RestoredState, StationStatus,
+            RestoredState, SignoffFlag,
         };
         let mut e = Engine::new(launch_cfg(&["proj"]), RestoredState::default());
         tick(&mut e, t("09:00:00"));
@@ -314,10 +314,9 @@ mod tests {
         else {
             panic!("no plan job");
         };
-        e.apply(Input::Orch(OrchEvent::PlanDrafted {
-            req: req.id,
-            steps: plan4(),
-        }));
+        let mut steps = plan4();
+        steps[0].signoff = vec![SignoffFlag::Decision];
+        e.apply(Input::Orch(OrchEvent::PlanDrafted { req: req.id, steps }));
         let board = compact(&e.snapshot());
         let proj = board.lines.iter().find(|l| l.name == "PROJ").unwrap();
         assert!(proj.trains.is_empty());
@@ -341,7 +340,7 @@ mod tests {
             path: PathBuf::from("/wt/proj/a"),
             refs: RefSnapshot::default(),
         }));
-        e.settle_station_for_test(a, StationStatus::AwaitingSignoff, t("10:00:00"));
+        finish_station(&mut e, a, t("10:00:00"));
         let board = compact(&e.snapshot());
         let proj = board.lines.iter().find(|l| l.name == "PROJ").unwrap();
         assert_eq!(proj.trains.len(), 1);

@@ -315,8 +315,7 @@ impl Engine {
         }
     }
 
-    /// Checking begins here (§7.9); Task 7 emits the checks. False unless the
-    /// train's station is Active.
+    /// Checking begins here (§7.9). False unless the train's station is Active.
     pub(super) fn step_complete(
         &mut self,
         train: TrainId,
@@ -343,6 +342,7 @@ impl Engine {
         self.expire_where(|a| {
             a.train == Some(train) && a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })
         });
+        self.begin_checks(plan, &step);
         true
     }
 
@@ -503,7 +503,13 @@ impl Engine {
         for a in self
             .alerts
             .iter_mut()
-            .filter(|a| a.train == Some(train) && a.is_open() && a.answerable)
+            // A sign-off is about the station, not the session: it must stay answerable.
+            .filter(|a| {
+                a.train == Some(train)
+                    && a.is_open()
+                    && a.answerable
+                    && !matches!(a.kind, AlertKind::Signoff { .. })
+            })
         {
             a.answerable = false;
             updated.push(a.clone());

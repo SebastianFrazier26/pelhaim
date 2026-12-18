@@ -169,9 +169,10 @@ fn ready(e: &mut Engine, step: &str) -> Vec<Effect> {
     )
 }
 
-fn settle(e: &mut Engine, step: &str, st: StationStatus, at: Ts) -> Vec<Effect> {
+/// Declared complete at `at` and every check passes (testkit `finish_station`).
+fn finish(e: &mut Engine, step: &str, at: Ts) -> Vec<Effect> {
     let station = sid(e, step);
-    e.settle_station_for_test(station, st, at)
+    finish_station(e, station, at)
 }
 
 fn line<'a>(s: &'a Snapshot, key: &LineKey) -> &'a pelhaim_core::LineView {
@@ -506,7 +507,7 @@ fn parallel_chains_fold_into_one_line_train() {
     let mut e = eng();
     approved(&mut e, plan4());
     ready(&mut e, "a");
-    settle(&mut e, "a", StationStatus::Done, t("10:00:00"));
+    finish(&mut e, "a", t("10:00:00"));
     assert_eq!(status(&e, "b"), StationStatus::Ready);
     assert_eq!(status(&e, "c"), StationStatus::Ready);
     ready(&mut e, "b");
@@ -587,7 +588,7 @@ fn dependants_branch_off_predecessor() {
     let mut e = eng();
     approved(&mut e, plan4());
     ready(&mut e, "a");
-    let fx = settle(&mut e, "a", StationStatus::Done, t("10:00:00"));
+    let fx = finish(&mut e, "a", t("10:00:00"));
     let reqs = prepares(&fx);
     assert_eq!(reqs.len(), 2);
     let a_branch = |s: &Snapshot| {
@@ -613,9 +614,19 @@ fn dependants_branch_off_predecessor() {
         .clone();
     ready(&mut e, "b");
     ready(&mut e, "c");
-    let fx = settle(&mut e, "c", StationStatus::Done, t("11:00:00"));
+    finish(&mut e, "c", t("11:00:00"));
+    let signoff = e
+        .snapshot()
+        .alerts
+        .iter()
+        .find(|a| matches!(a.kind, AlertKind::Signoff { .. }))
+        .expect("c is a security step")
+        .id
+        .clone();
+    let (_, fx) = answer(&mut e, &signoff, Choice::Options(vec![0]));
+    assert_eq!(status(&e, "c"), StationStatus::Done);
     assert!(prepares(&fx).is_empty(), "d still waits on b");
-    let fx = settle(&mut e, "b", StationStatus::Done, t("12:00:00"));
+    let fx = finish(&mut e, "b", t("12:00:00"));
     let reqs = prepares(&fx);
     assert_eq!(reqs.len(), 1);
     assert!(reqs[0].branch.starts_with("pelhaim/proj/d-"));
@@ -641,7 +652,7 @@ fn max_concurrent_counts_ready_and_active() {
     let fx = ready(&mut e, "x");
     assert!(prepares(&fx).is_empty(), "Active holds the slot");
     assert_eq!(status(&e, "y"), StationStatus::Pending);
-    let fx = settle(&mut e, "x", StationStatus::Done, t("10:00:00"));
+    let fx = finish(&mut e, "x", t("10:00:00"));
     assert_eq!(prepares(&fx).len(), 1);
     assert_eq!(status(&e, "y"), StationStatus::Ready);
     assert_eq!(agents(&e.snapshot()).len(), 2);
@@ -650,14 +661,25 @@ fn max_concurrent_counts_ready_and_active() {
 #[test]
 fn awaiting_signoff_does_not_release_dependants() {
     let mut e = eng();
-    approved(&mut e, plan4());
+    let mut steps = plan4();
+    steps[0].signoff = vec![SignoffFlag::Decision];
+    approved(&mut e, steps);
     ready(&mut e, "a");
-    let fx = settle(&mut e, "a", StationStatus::AwaitingSignoff, t("10:00:00"));
+    let fx = finish(&mut e, "a", t("10:00:00"));
     assert!(prepares(&fx).is_empty());
     assert_eq!(status(&e, "a"), StationStatus::AwaitingSignoff);
     assert_eq!(status(&e, "b"), StationStatus::Pending);
     assert_eq!(status(&e, "c"), StationStatus::Pending);
-    let fx = settle(&mut e, "a", StationStatus::Done, t("10:10:00"));
+    let signoff = e
+        .snapshot()
+        .alerts
+        .iter()
+        .find(|a| matches!(a.kind, AlertKind::Signoff { .. }))
+        .expect("a sign-off")
+        .id
+        .clone();
+    let (out, fx) = answer(&mut e, &signoff, Choice::Options(vec![0]));
+    assert_eq!(out, AnswerOutcome::Accepted);
     assert_eq!(prepares(&fx).len(), 2);
 }
 
@@ -680,7 +702,7 @@ fn skipped_step_releases_dependants() {
     assert!(!s.plans[&plan].etas.contains_key("b"));
     assert_eq!(prepares(&fx).len(), 1);
     ready(&mut e, "a");
-    let fx = settle(&mut e, "a", StationStatus::Done, t("10:00:00"));
+    let fx = finish(&mut e, "a", t("10:00:00"));
     let reqs = prepares(&fx);
     assert_eq!(reqs.len(), 1, "c's only effective dependency is a");
     assert!(reqs[0].branch.starts_with("pelhaim/proj/c-"));
@@ -776,7 +798,7 @@ fn retry_table() {
     assert_eq!(prepares(&fx).len(), 2);
     for s in ["x", "y"] {
         ready(&mut e, s);
-        settle(&mut e, s, StationStatus::Done, t("10:00:00"));
+        finish(&mut e, s, t("10:00:00"));
     }
     let z = sid(&e, "z");
     assert_eq!(status(&e, "z"), StationStatus::Ready);
@@ -888,7 +910,7 @@ fn fold_keeps_non_done_plan_stations() {
     assert_eq!(track_len(&e), (7, 0));
     for (i, id) in ids[..2].iter().enumerate() {
         ready(&mut e, id);
-        settle(&mut e, id, StationStatus::Done, t(&format!("1{i}:00:00")));
+        finish(&mut e, id, t(&format!("1{i}:00:00")));
     }
     assert_eq!(track_len(&e), (5, 2), "only leading Done stations fold");
     let s = e.snapshot();
@@ -1136,7 +1158,7 @@ fn plan_done_when_all_stations_done() {
     steps[1].skip = true;
     let (plan, _) = approved(&mut e, steps);
     ready(&mut e, "a");
-    settle(&mut e, "a", StationStatus::Done, t("10:00:00"));
+    finish(&mut e, "a", t("10:00:00"));
     let s = e.snapshot();
     assert_eq!(s.plans[&plan].plan.status, PlanStatus::Done);
     assert_eq!(agents(&s)[0].state, TrainState::Done);

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use super::done::Approval;
 use super::eta::correction_factor;
 use super::owner::{DECISION_TITLE_CHARS, DecisionRow};
 use super::sessions::{SessionMeta, parent_of};
@@ -13,7 +14,7 @@ use crate::model::{
     StationStatus, TagResolution, Track, Train, TrainState, Who, Worktree,
 };
 use crate::number::train_number;
-use crate::orch::{Job, LaunchSpec, OrchEvent, PlanRequest, RefSnapshot, WorktreeReq};
+use crate::orch::{CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, RefSnapshot, WorktreeReq};
 use crate::plan::{
     Check, FlagReason, Plan, PlanStatus, PlanStep, SignoffFlag, apply_derived_flags,
     effective_deps, layout, projected_finish, validate,
@@ -36,29 +37,39 @@ pub(super) struct PlanState {
     errors: Vec<String>,
     /// The plan's stations, on the project line, with no train (owner A).
     track: TrackId,
-    steps: BTreeMap<String, StepState>,
+    pub(super) steps: BTreeMap<String, StepState>,
     factor: f64,
     etas: BTreeMap<String, Ts>,
+    /// F16: one entry per PR stack asked for, by its alert key.
+    pub(super) approvals: BTreeMap<String, Approval>,
 }
 
 pub(super) struct StepState {
-    status: StationStatus,
+    pub(super) status: StationStatus,
     /// `None` for a skipped step, and once the station has folded off the track.
-    station: Option<StationId>,
-    train: Option<TrainId>,
+    pub(super) station: Option<StationId>,
+    pub(super) train: Option<TrainId>,
     /// Every number an attempt used, so a retry never reuses a branch name (Review Focus 2).
     numbers: BTreeSet<u16>,
-    req: Option<WorktreeReq>,
-    worktree: Option<PathBuf>,
-    /// Task 7's VerifyRefs compares against it.
-    refs: Option<RefSnapshot>,
-    conflict: Option<PathBuf>,
+    pub(super) req: Option<WorktreeReq>,
+    pub(super) worktree: Option<PathBuf>,
+    /// VerifyRefs compares against it.
+    pub(super) refs: Option<RefSnapshot>,
+    pub(super) conflict: Option<PathBuf>,
     session: Option<SessionKey>,
     /// F31: actual time is the sum of these; Checking and sign-off time are not in it.
-    active: Vec<(Ts, Option<Ts>)>,
-    finished: Option<Ts>,
-    /// The declaration Checking began from; Task 7 reads it for sign-off and timing.
+    pub(super) active: Vec<(Ts, Option<Ts>)>,
+    pub(super) finished: Option<Ts>,
+    /// The declaration Checking began from, read for sign-off, the PR body and timing.
     pub(super) completion: Option<Completion>,
+    /// Check runs started; a result for any other attempt is stale.
+    pub(super) attempts: u32,
+    /// Failed check runs since the last launch, against `max_check_attempts`.
+    pub(super) check_failures: u32,
+    /// The command checks the current attempt runs.
+    pub(super) asked: Vec<Vec<String>>,
+    /// The passing results the station was accepted on.
+    pub(super) checks: Vec<CheckResult>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -84,6 +95,10 @@ impl StepState {
             active: Vec::new(),
             finished: None,
             completion: None,
+            attempts: 0,
+            check_failures: 0,
+            asked: Vec::new(),
+            checks: Vec::new(),
         }
     }
 
@@ -160,7 +175,7 @@ impl Engine {
                 }
                 false
             }
-            Command::RetryStation { station, at } => self.retry(station, at),
+            Command::RetryStation { station, at } => self.retry_station(station, at),
             Command::OpenWorktree { train } => {
                 if let Some(w) = self.trains.get(&train).and_then(|t| t.worktree.as_ref()) {
                     let cwd = w.path.clone();
@@ -368,13 +383,18 @@ impl Engine {
                 train,
                 session_alive,
             } => self.owner_stopped(train, session_alive),
-            // Task 7; JobFailed is the orchestrator's (Task 14).
-            OrchEvent::ChecksFinished { .. }
-            | OrchEvent::RefsChecked { .. }
-            | OrchEvent::PrsFilled { .. }
-            | OrchEvent::PrsOpened { .. }
-            | OrchEvent::PushFailed { .. }
-            | OrchEvent::JobFailed { .. } => false,
+            OrchEvent::ChecksFinished {
+                station,
+                attempt,
+                results,
+                diffstat,
+            } => self.checks_finished(station, attempt, results, diffstat),
+            OrchEvent::RefsChecked { station, moved } => self.refs_checked(station, moved),
+            OrchEvent::PrsFilled { alert_key, prs } => self.prs_filled(&alert_key, prs),
+            OrchEvent::PrsOpened { alert, urls } => self.prs_opened(&alert, urls),
+            OrchEvent::PushFailed { alert, reason } => self.push_failed(&alert, &reason),
+            // The orchestrator's (Task 14).
+            OrchEvent::JobFailed { .. } => false,
         }
     }
 
@@ -422,6 +442,7 @@ impl Engine {
                 steps: BTreeMap::new(),
                 factor: 1.0,
                 etas: BTreeMap::new(),
+                approvals: BTreeMap::new(),
             },
         );
         self.rebuild_stations(id);
@@ -480,6 +501,7 @@ impl Engine {
                 estimate_secs: s.estimate_hours.map(estimate_secs_from_hours),
                 eta: None,
                 plan: Some((id, s.id.clone())),
+                releasable: false,
             });
             steps.insert(
                 s.id.clone(),
@@ -661,7 +683,11 @@ impl Engine {
         });
     }
 
-    fn step_of_station(&self, station: StationId, want: StationStatus) -> Option<(PlanId, String)> {
+    pub(super) fn step_of_station(
+        &self,
+        station: StationId,
+        want: StationStatus,
+    ) -> Option<(PlanId, String)> {
         self.plans.iter().find_map(|(id, ps)| {
             ps.steps
                 .iter()
@@ -690,7 +716,7 @@ impl Engine {
             .expect("plan step")
     }
 
-    fn step_def(&self, plan: PlanId, step: &str) -> &PlanStep {
+    pub(super) fn step_def(&self, plan: PlanId, step: &str) -> &PlanStep {
         self.plans[&plan]
             .plan
             .steps
@@ -840,12 +866,14 @@ impl Engine {
     }
 
     /// F32: the single retry table. Only a Failed station is retried.
-    fn retry(&mut self, station: StationId, at: Ts) -> bool {
+    pub(super) fn retry_station(&mut self, station: StationId, at: Ts) -> bool {
         let Some((plan, step)) = self.step_of_station(station, StationStatus::Failed) else {
             return false;
         };
         self.expire_where(|a| a.id == failure_id(Some(station)));
         let st = self.step_mut(plan, &step);
+        st.check_failures = 0;
+        st.completion = None;
         let (conflict, worktree, session, train) = (
             st.conflict.take(),
             st.worktree.clone(),
@@ -854,7 +882,10 @@ impl Engine {
         );
         if let Some(path) = conflict {
             let req = st.req.clone().expect("worktree request");
-            self.expire_where(|a| a.id == AlertId(format!("conflict:{}", station.0)));
+            // An answered `[Retry merge]` stays answered, so a second answer is refused.
+            self.expire_where(|a| {
+                a.id == AlertId(format!("conflict:{}", station.0)) && a.is_open()
+            });
             self.set_status(plan, &step, StationStatus::Ready);
             self.set_train_state(train, TrainState::Idle);
             self.effects
@@ -910,6 +941,7 @@ impl Engine {
             return false;
         }
         let mut changed = self.schedule();
+        changed |= self.git_step();
         let ids: Vec<PlanId> = self.plans.keys().copied().collect();
         for id in ids {
             changed |= self.refresh_plan(id);
@@ -1187,12 +1219,33 @@ impl Engine {
         let track = ps.track;
         let mut order = self.tracks[&track].stations.clone();
         order.sort_by_key(order_key);
+        let releasable: Vec<(StationId, bool)> = ps
+            .steps
+            .iter()
+            .filter_map(|(step, st)| {
+                let needed = ps.steps.iter().any(|(other, o)| {
+                    matches!(
+                        o.status,
+                        StationStatus::Pending | StationStatus::Ready | StationStatus::Active
+                    ) && effective_deps(&ps.plan, other).contains(step)
+                });
+                Some((st.station?, st.status == StationStatus::Done && !needed))
+            })
+            .collect();
 
         for (sid, eta) in station_etas {
             if let Some(s) = self.stations.get_mut(&sid)
                 && s.eta != eta
             {
                 s.eta = eta;
+                changed = true;
+            }
+        }
+        for (sid, free) in releasable {
+            if let Some(s) = self.stations.get_mut(&sid)
+                && s.releasable != free
+            {
+                s.releasable = free;
                 changed = true;
             }
         }
@@ -1257,49 +1310,4 @@ fn failure_id(station: Option<StationId>) -> AlertId {
         "station-failed:{}",
         station.map_or_else(String::new, |s| s.0.to_string())
     ))
-}
-
-#[cfg(any(test, feature = "testkit"))]
-impl Engine {
-    /// Test-only stand-in for the Task 6/7 flow (step_complete → checks →
-    /// sign-off), so the scheduler can be driven before that flow exists.
-    pub fn settle_station_for_test(
-        &mut self,
-        station: StationId,
-        status: StationStatus,
-        at: Ts,
-    ) -> Vec<Effect> {
-        let found = self.plans.iter().find_map(|(id, ps)| {
-            ps.steps
-                .iter()
-                .find(|(_, st)| st.station == Some(station))
-                .map(|(step, _)| (*id, step.clone()))
-        });
-        let Some((plan, step)) = found else {
-            return Vec::new();
-        };
-        match status {
-            StationStatus::Done => {
-                let st = self.step_mut(plan, &step);
-                st.close_active(at);
-                st.finished = Some(at);
-                let train = st.train;
-                self.set_status(plan, &step, status);
-                self.set_train_state(train, TrainState::Done);
-            }
-            StationStatus::AwaitingSignoff => {
-                let st = self.step_mut(plan, &step);
-                st.close_active(at);
-                let train = st.train;
-                self.set_status(plan, &step, status);
-                let alert = AlertId(format!("signoff:{}", station.0));
-                self.set_train_state(train, TrainState::DoneAwaitingSignoff(alert));
-            }
-            StationStatus::Failed => self.fail_step(plan, &step, "failed".into(), at),
-            other => self.set_status(plan, &step, other),
-        }
-        self.plans_step();
-        self.version += 1;
-        std::mem::take(&mut self.effects)
-    }
 }

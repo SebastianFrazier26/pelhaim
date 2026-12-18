@@ -8,7 +8,7 @@ use pelhaim_board::{
 use pelhaim_core::testkit::{self, launch_cfg, plan4, ts};
 use pelhaim_core::{
     AlertId, Answer, AnswerOutcome, Choice, Command, Effect, Engine, Input, Job, LineKey,
-    OrchEvent, Origin, RefSnapshot, RestoredState, Signal, Snapshot, StationStatus, TrainState, Ts,
+    OrchEvent, Origin, RefSnapshot, RestoredState, Signal, Snapshot, TrainState, Ts,
 };
 
 fn t(hms: &str) -> Ts {
@@ -134,7 +134,7 @@ fn parallel_chains_fold_into_one_line_train() {
         .find(|s| s.title == "Lay the groundwork")
         .unwrap()
         .id;
-    e.settle_station_for_test(a, StationStatus::Done, t("10:00:00"));
+    testkit::finish_station(&mut e, a, t("10:00:00"));
     ready(&mut e, "b");
     ready(&mut e, "c");
 
@@ -174,7 +174,7 @@ fn waiting_agent_makes_line_train_waiting() {
         .find(|s| s.title == "Lay the groundwork")
         .unwrap()
         .id;
-    e.settle_station_for_test(a, StationStatus::Done, t("10:00:00"));
+    testkit::finish_station(&mut e, a, t("10:00:00"));
     ready(&mut e, "b");
     ready(&mut e, "c");
     let c = e

@@ -533,6 +533,7 @@ impl Engine {
                 estimate_secs,
                 eta,
                 plan: None,
+                releasable: false,
             },
         );
         self.tracks
@@ -573,21 +574,26 @@ impl Engine {
         let actual = (at - st.started)
             .num_seconds()
             .clamp(0, i64::from(u32::MAX));
-        if !self.timed.insert(key.clone()) {
-            return;
-        }
         let timing = StationTiming {
             key,
             project,
             estimate_secs,
             actual_secs: actual as u32,
         };
-        self.timings.push(timing.clone());
+        self.record_timing(timing, at);
+    }
+
+    /// One learned sample per key, so a catch-up replay records nothing twice (F2).
+    pub(super) fn record_timing(&mut self, t: StationTiming, at: Ts) {
+        if !self.timed.insert(t.key.clone()) {
+            return;
+        }
+        self.timings.push(t.clone());
         if self.timings.len() > super::TIMINGS_KEPT {
             self.timings.remove(0);
         }
         self.effects
-            .push(Effect::Persist(OwnerEvent::StationTimed(timing), at));
+            .push(Effect::Persist(OwnerEvent::StationTimed(t), at));
     }
 
     /// Keeps at most `max_stations`; legs and fork points shift with the drop.

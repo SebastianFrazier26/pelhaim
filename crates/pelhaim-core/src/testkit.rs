@@ -5,8 +5,9 @@ use crate::engine::{
     Effect, Engine, EngineConfig, Input, LaunchEngineCfg, ProjectCfg, ProjectLaunch, RestoredState,
 };
 use crate::event::{Event, QOption, Question, Tool, Ts};
-use crate::ids::SessionKey;
+use crate::ids::{SessionKey, StationId};
 use crate::milestone::parse_milestones;
+use crate::orch::{CheckResult, Job, OrchEvent, Signal};
 use crate::plan::{Check, PlanStep};
 use crate::snapshot::Snapshot;
 use crate::tag::parse_tag;
@@ -285,6 +286,63 @@ pub fn link(e: &mut Engine, child: &SessionKey, parent: &SessionKey, call: &str)
         tool_use_id: Some(call.into()),
         description: None,
     }));
+}
+
+/// Drives an Active planned station through the real §7.9 flow at `at`: its agent
+/// declares it complete and every check it runs passes. It ends Done, or
+/// AwaitingSignoff for a flagged step.
+pub fn finish_station(e: &mut Engine, station: StationId, at: Ts) -> Vec<Effect> {
+    let mut fx = tick(e, at);
+    let s = e.snapshot();
+    let step = s.stations[&station]
+        .plan
+        .clone()
+        .expect("a planned station")
+        .1;
+    let train = s
+        .trains
+        .values()
+        .find(|t| {
+            t.worktree
+                .as_ref()
+                .is_some_and(|w| w.branch.ends_with(&format!("/{step}-{}", t.number)))
+        })
+        .expect("the station's agent")
+        .id;
+    let done = e.apply(Input::Orch(OrchEvent::Signal {
+        train,
+        signal: Signal::StepComplete {
+            station: step,
+            summary: "Done.".into(),
+            notes: None,
+        },
+    }));
+    let run = done.iter().find_map(|f| match f {
+        Effect::Job(Job::RunChecks {
+            checks, attempt, ..
+        }) => Some((checks.clone(), *attempt)),
+        _ => None,
+    });
+    fx.extend(done);
+    if let Some((checks, attempt)) = run {
+        let results = checks
+            .into_iter()
+            .map(|argv| CheckResult {
+                argv,
+                passed: true,
+                exit: Some(0),
+                timed_out: false,
+                output_tail: String::new(),
+            })
+            .collect();
+        fx.extend(e.apply(Input::Orch(OrchEvent::ChecksFinished {
+            station,
+            attempt,
+            results,
+            diffstat: String::new(),
+        })));
+    }
+    fx
 }
 
 /// The scripted board Tasks 14–16 draw and test against (see the Task 4 brief).

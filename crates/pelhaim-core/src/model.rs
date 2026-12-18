@@ -120,6 +120,10 @@ pub struct Station {
     /// A planned station: a view of the engine's step state, never its source.
     #[serde(default)]
     pub plan: Option<(PlanId, String)>,
+    /// Done, and no dependant still waits to branch from or runs on its branch:
+    /// the orchestrator may remove its worktree.
+    #[serde(default)]
+    pub releasable: bool,
 }
 
 impl Station {
