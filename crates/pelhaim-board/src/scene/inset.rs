@@ -45,6 +45,9 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
         (t.label.clone(), p.label),
         (state_text(state, snap), block_color(p, block_state(state))),
     ];
+    if let Some(at) = arrival(snap, t, lt.as_ref()) {
+        out.push((format!("arrives {at}"), p.glyph));
+    }
     let members: Vec<&Train> = lt
         .as_ref()
         .map(|lt| {
@@ -103,9 +106,7 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
             StationStatus::Failed => ('✕', p.fail),
             StationStatus::Skipped => ('–', p.done),
         };
-        let arr = (lt.is_none() || next == Some(i))
-            .then(|| super::lines::arrival_text(snap, st))
-            .flatten();
+        let arr = super::lines::station_clock(snap, st, lt.is_none() || next == Some(i));
         let text = match arr {
             Some(arr) => format!("{mark} {} {arr}", st.title),
             None => format!("{mark} {}", st.title),
@@ -116,6 +117,20 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
         out.push((l.clone(), p.done));
     }
     out
+}
+
+/// The latest `projected_arrival` among the line's agents, in local time.
+fn arrival(snap: &Snapshot, t: &Train, lt: Option<&super::LineTrain>) -> Option<String> {
+    let at = match lt {
+        Some(lt) => lt
+            .members
+            .iter()
+            .filter_map(|id| snap.trains.get(id)?.projected_arrival)
+            .max(),
+        None => t.projected_arrival,
+    }?;
+    let offset = chrono::FixedOffset::east_opt(snap.utc_offset_secs)?;
+    Some(at.with_timezone(&offset).format("%H:%M").to_string())
 }
 
 /// Full motion tweens the zoom from the board's k to k × `ZOOM` over `TWEEN_S`.

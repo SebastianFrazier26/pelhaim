@@ -1,8 +1,10 @@
-use pelhaim_core::{LineKey, LineView, Snapshot, Station, StationStatus, TrainId};
+use pelhaim_core::{
+    AlertKind, LineKey, LineView, PlanStatus, Snapshot, Station, StationId, StationStatus, TrainId,
+};
 
-use super::fold::{LineTrain, line_trains};
+use super::fold::{LineStops, LineTrain, line_stops, line_trains};
 use super::{BLOCK_GAP, BLOCK_LENGTHS, BUNDLE_GAP, Ctx, FOLDED_H, LABEL_PX, LABEL_ROW_H, Scene};
-use super::{TRACK_THICK, TRACK_X0};
+use super::{Hit, TRACK_THICK, TRACK_X0, pad};
 use crate::color::{Rgba, oklab_mute};
 use crate::display::R;
 use crate::font::{Cut, advance, draw_text, text_width};
@@ -27,6 +29,9 @@ const FOLDED_THICK: f32 = 1.5;
 const STAR_OFFSET: f32 = 7.0;
 const STAR_HALF: f32 = 3.5;
 const STAR_WIDTH: f32 = 1.4;
+/// A draft's stations and labels, and the planned clocks, are drawn at this alpha.
+pub const PLANNED_DIM: f32 = 0.6;
+const STATION_HIT_PAD: f32 = 3.0;
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct LineBox {
@@ -36,8 +41,8 @@ pub struct LineBox {
     pub color: LineColor,
 }
 
-/// A drawn line: its path, its block chain and its one train, all in board units.
-/// Positions along the line are arc lengths `s` from its start.
+/// A drawn line: its path, its block chain, its stations and its one train, all in board
+/// units. Positions along the line are arc lengths `s` from its start.
 #[derive(Clone, PartialEq, Debug)]
 pub struct LineGeom {
     pub key: LineKey,
@@ -47,7 +52,9 @@ pub struct LineGeom {
     pub blocks: Vec<(f32, f32)>,
     pub station_s: Vec<f32>,
     pub head_s: f32,
-    pub train: LineTrain,
+    pub stops: LineStops,
+    /// `None` while the line has planned stations and no agent yet (owner A).
+    pub train: Option<LineTrain>,
 }
 
 impl LineGeom {
@@ -158,7 +165,9 @@ impl Layout {
 
     /// The line whose train folds in session train `id`.
     pub fn geom_of(&self, id: TrainId) -> Option<&LineGeom> {
-        self.geoms.iter().find(|g| g.train.has(id))
+        self.geoms
+            .iter()
+            .find(|g| g.train.as_ref().is_some_and(|t| t.has(id)))
     }
 
     pub fn line_x0(&self) -> f32 {
@@ -248,10 +257,13 @@ pub fn board_layout(snap: &Snapshot, width: f32) -> Layout {
     for (line, color) in snap.lines.iter().zip(line_colors(snap)) {
         let h = if line.key == LineKey::Dispatch {
             LABEL_ROW_H
-        } else if let Some(i) = trains.iter().position(|t| t.line == line.key)
-            && line.active
+        } else if line.active
+            && let Some(stops) = line_stops(snap, line)
         {
-            let train = trains.remove(i);
+            let train = trains
+                .iter()
+                .position(|t| t.line == line.key)
+                .map(|i| trains.remove(i));
             let pts = line_path(&line.key, x0, x1, top + BASE_Y);
             let mut g = LineGeom {
                 key: line.key.clone(),
@@ -260,15 +272,16 @@ pub fn board_layout(snap: &Snapshot, width: f32) -> Layout {
                 blocks: Vec::new(),
                 station_s: Vec::new(),
                 head_s: 0.0,
+                stops,
                 train,
             };
             let len = g.len();
-            let legs = (g.train.stations.len() + 1) as f32;
+            let legs = (g.stops.stations.len() + 1) as f32;
             g.blocks = blocks(&line.key, len);
-            g.station_s = (0..g.train.stations.len())
+            g.station_s = (0..g.stops.stations.len())
                 .map(|i| len * (i + 1) as f32 / legs)
                 .collect();
-            g.head_s = len * (g.train.at / legs).clamp(0.0, 1.0);
+            g.head_s = len * (g.stops.at / legs).clamp(0.0, 1.0);
             geoms.push(g);
             LINE_H
         } else {
@@ -298,7 +311,7 @@ pub fn board_layout(snap: &Snapshot, width: f32) -> Layout {
     let left = layout
         .geoms
         .iter()
-        .map(|g| super::tags::tag_rect_in(g).x - TRACK_X0)
+        .filter_map(|g| Some(super::tags::tag_rect_in(g, g.train.as_ref()?).x - TRACK_X0))
         .fold(0.0f32, f32::min);
     layout.content.x = left;
     layout.content.w -= left;
@@ -343,11 +356,76 @@ pub(super) fn arrival_text(snap: &Snapshot, st: &Station) -> Option<String> {
     if st.status != StationStatus::Active {
         return None;
     }
+    clock(snap, "ARR", st)
+}
+
+fn clock(snap: &Snapshot, word: &str, st: &Station) -> Option<String> {
     let offset = chrono::FixedOffset::east_opt(snap.utc_offset_secs)?;
     Some(format!(
-        "ARR {}",
+        "{word} {}",
         st.eta?.with_timezone(&offset).format("%H:%M")
     ))
+}
+
+/// How the board treats a station: observed (M1), or one of a plan's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StationKind {
+    Observed,
+    Draft,
+    Planned,
+}
+
+pub fn station_kind(snap: &Snapshot, st: &Station) -> StationKind {
+    match &st.plan {
+        None => StationKind::Observed,
+        Some((plan, _)) => match snap.plans.get(plan).map(|p| p.plan.status) {
+            Some(PlanStatus::Draft) => StationKind::Draft,
+            _ => StationKind::Planned,
+        },
+    }
+}
+
+/// The station's clock. Observed: M1's `ARR` on the station the train runs to. Planned
+/// (owner, 2026-11-24, F4 vs F6): every Active one shows `ARR`, since parallel agents
+/// each run to their own; Pending and Ready show their projected `ETA`. A draft has none.
+pub fn station_clock(snap: &Snapshot, st: &Station, is_next: bool) -> Option<String> {
+    match station_kind(snap, st) {
+        StationKind::Observed => is_next.then(|| arrival_text(snap, st)).flatten(),
+        StationKind::Draft => None,
+        StationKind::Planned => match st.status {
+            StationStatus::Active => arrival_text(snap, st),
+            StationStatus::Pending | StationStatus::Ready => clock(snap, "ETA", st),
+            _ => None,
+        },
+    }
+}
+
+/// The station's mark colour, or `None` for a skipped step, which is a gap.
+fn mark_rgba(cx: &Ctx, st: &Station, here: bool, train_state: Option<Rgba>) -> Option<Rgba> {
+    let p = &cx.paint.p;
+    let kind = station_kind(cx.snap, st);
+    if let (true, Some(c)) = (here, train_state) {
+        return Some(c);
+    }
+    if st.overdue(cx.snap.now) {
+        return Some(p.wait);
+    }
+    match (kind, st.status) {
+        (_, StationStatus::Skipped) => None,
+        (StationKind::Draft, _) => Some(p.idle.alpha(PLANNED_DIM)),
+        (_, StationStatus::Done) => Some(p.done),
+        (StationKind::Observed, _) => Some(p.idle),
+        (_, StationStatus::Active | StationStatus::Checking) => Some(p.work),
+        (_, StationStatus::AwaitingSignoff) => Some(p.wait),
+        (_, StationStatus::Failed) => Some(p.fail),
+        (_, StationStatus::Pending | StationStatus::Ready) => Some(p.idle),
+    }
+}
+
+fn conflicted(snap: &Snapshot, id: StationId) -> bool {
+    snap.alerts.iter().any(|a| {
+        a.is_open() && matches!(a.kind, AlertKind::MergeConflict { station, .. } if station == id)
+    })
 }
 
 fn draw_label(out: &mut Scene, cx: &Ctx, line: &LineView, top: f32) {
@@ -378,6 +456,9 @@ fn draw_label(out: &mut Scene, cx: &Ctx, line: &LineView, top: f32) {
     if line.format_untested {
         put("⚠", p.glyph);
     }
+    if line.policy_loosened {
+        put("!", p.fail);
+    }
 }
 
 /// Ahead of the train the line's own colour is dimmed; behind it, full. Progress only:
@@ -401,18 +482,16 @@ pub(super) fn block_rgba(g: &LineGeom, base: Rgba) -> Vec<Rgba> {
 }
 
 /// A station's label: its title cut to the room before the next station (or the line
-/// end), then the clock if it is the one the train runs to.
+/// end), then its clock (`station_clock`).
 pub fn station_label(snap: &Snapshot, g: &LineGeom, i: usize) -> Option<(String, Option<String>)> {
-    let st = snap.stations.get(&g.train.stations[i])?;
+    let st = snap.stations.get(&g.stops.stations[i])?;
     let adv = advance(Cut::C5x7, LABEL_PX);
     let (sx, _) = g.station_xy(i);
     let room_end = match g.station_s.get(i + 1) {
         Some(_) => g.station_xy(i + 1).0 - MARKER / 2.0,
         None => g.x1() + STAR_OFFSET + STAR_HALF,
     };
-    let arr = (g.train.next == Some(i))
-        .then(|| arrival_text(snap, st))
-        .flatten();
+    let arr = station_clock(snap, st, g.stops.next == Some(i));
     let arr_w = arr
         .as_ref()
         .map_or(0.0, |a| text_width(a, Cut::C5x7, LABEL_PX) + adv);
@@ -435,7 +514,7 @@ pub fn station_label_at(snap: &Snapshot, g: &LineGeom, i: usize) -> Option<(f32,
 }
 
 pub fn earlier_label(g: &LineGeom) -> Option<(String, f32, f32, f32)> {
-    let n = g.train.folded;
+    let n = g.stops.folded;
     if n == 0 {
         return None;
     }
@@ -444,6 +523,25 @@ pub fn earlier_label(g: &LineGeom) -> Option<(String, f32, f32, f32)> {
     let w = text_width(&s, Cut::C5x7, LABEL_PX);
     let y = g.min_y(x, x + w) - STATION_LABEL_UP;
     Some((s, x, y, w))
+}
+
+/// The line-end X, centred on `(x, y)`: also the conflict mark on a station.
+fn cross(out: &mut Scene, cx: &Ctx, (x, y): (f32, f32), color: Rgba) {
+    let h = STAR_HALF;
+    cx.seg(
+        &mut out.list,
+        (x - h, y - h),
+        (x + h, y + h),
+        STAR_WIDTH,
+        color,
+    );
+    cx.seg(
+        &mut out.list,
+        (x - h, y + h),
+        (x + h, y - h),
+        STAR_WIDTH,
+        color,
+    );
 }
 
 fn draw_line(out: &mut Scene, cx: &Ctx, g: &LineGeom, base: Rgba) {
@@ -482,20 +580,10 @@ fn draw_line(out: &mut Scene, cx: &Ctx, g: &LineGeom, base: Rgba) {
         }
     }
 
-    let (ex, ey) = (g.x1() + STAR_OFFSET, g.pts[g.pts.len() - 1].1);
-    let h = STAR_HALF;
-    cx.seg(
-        &mut out.list,
-        (ex - h, ey - h),
-        (ex + h, ey + h),
-        STAR_WIDTH,
-        p.glyph,
-    );
-    cx.seg(
-        &mut out.list,
-        (ex - h, ey + h),
-        (ex + h, ey - h),
-        STAR_WIDTH,
+    cross(
+        out,
+        cx,
+        (g.x1() + STAR_OFFSET, g.pts[g.pts.len() - 1].1),
         p.glyph,
     );
 
@@ -503,42 +591,58 @@ fn draw_line(out: &mut Scene, cx: &Ctx, g: &LineGeom, base: Rgba) {
         draw_text(&mut out.list, cx.v, &s, x, y, Cut::C5x7, LABEL_PX, p.glyph);
     }
     let adv = advance(Cut::C5x7, LABEL_PX);
-    let state = cx.paint.state(g.train.state(cx.snap));
+    let state = g.train.as_ref().map(|lt| cx.paint.state(lt.state(cx.snap)));
     let last = g.station_s.len().checked_sub(1);
     for i in 0..g.station_s.len() {
-        let Some(st) = cx.snap.stations.get(&g.train.stations[i]) else {
+        let Some(st) = cx.snap.stations.get(&g.stops.stations[i]) else {
             continue;
         };
+        let kind = station_kind(cx.snap, st);
         let (sx, sy) = g.station_xy(i);
-        let here = g.train.berthed && (g.train.next.or(last) == Some(i));
-        let ring = if here {
-            state
-        } else if st.overdue(cx.snap.now) {
-            p.wait
-        } else if st.status == StationStatus::Done {
-            p.done
-        } else {
-            p.idle
-        };
+        let here = g.stops.berthed && (g.stops.next.or(last) == Some(i));
         let m = R {
             x: sx - MARKER / 2.0,
             y: sy - MARKER / 2.0,
             w: MARKER,
             h: MARKER,
         };
-        cx.rect(&mut out.list, m, ring);
-        if !here {
-            let d = (MARKER - MARKER_HOLE) / 2.0;
-            cx.rect(
-                &mut out.list,
-                R {
-                    x: m.x + d,
-                    y: m.y + d,
-                    w: MARKER_HOLE,
-                    h: MARKER_HOLE,
-                },
-                p.bg,
-            );
+        match mark_rgba(cx, st, here, state) {
+            Some(ring) => {
+                cx.rect(&mut out.list, m, ring);
+                if !(here && state.is_some()) {
+                    let d = (MARKER - MARKER_HOLE) / 2.0;
+                    cx.rect(
+                        &mut out.list,
+                        R {
+                            x: m.x + d,
+                            y: m.y + d,
+                            w: MARKER_HOLE,
+                            h: MARKER_HOLE,
+                        },
+                        p.bg,
+                    );
+                }
+            }
+            None => {
+                let w = text_width("–", Cut::C5x7, LABEL_PX);
+                draw_text(
+                    &mut out.list,
+                    cx.v,
+                    "–",
+                    sx - w / 2.0,
+                    sy - 3.5 * LABEL_PX,
+                    Cut::C5x7,
+                    LABEL_PX,
+                    p.label.alpha(PLANNED_DIM),
+                );
+            }
+        }
+        if kind != StationKind::Observed && conflicted(cx.snap, st.id) {
+            cross(out, cx, (sx, sy), p.fail);
+        }
+        if kind != StationKind::Observed {
+            out.hits
+                .push((cx.v.rect(pad(m, STATION_HIT_PAD)), Hit::Station(st.id)));
         }
 
         let (Some((title, arr)), Some((lx, ly, _))) = (
@@ -546,6 +650,11 @@ fn draw_line(out: &mut Scene, cx: &Ctx, g: &LineGeom, base: Rgba) {
             station_label_at(cx.snap, g, i),
         ) else {
             continue;
+        };
+        let title_c = if kind == StationKind::Draft {
+            p.label.alpha(PLANNED_DIM)
+        } else {
+            p.label
         };
         draw_text(
             &mut out.list,
@@ -555,10 +664,12 @@ fn draw_line(out: &mut Scene, cx: &Ctx, g: &LineGeom, base: Rgba) {
             ly,
             Cut::C5x7,
             LABEL_PX,
-            p.label,
+            title_c,
         );
         if let Some(arr) = arr {
-            let c = if st.overdue(cx.snap.now) {
+            let c = if st.status != StationStatus::Active {
+                p.label.alpha(PLANNED_DIM)
+            } else if st.overdue(cx.snap.now) {
                 p.wait
             } else {
                 p.glyph

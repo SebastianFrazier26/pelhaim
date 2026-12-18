@@ -59,4 +59,7 @@ pub struct LineView {
     /// `[[project]].color`, unparsed: the board owns the line palette.
     #[serde(default)]
     pub color: Option<String>,
+    /// F35: the project's `[project_overrides]` loosen the default approval policy.
+    #[serde(default)]
+    pub policy_loosened: bool,
 }

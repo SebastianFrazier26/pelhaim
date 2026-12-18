@@ -49,7 +49,7 @@ fn role(r: A11yRole) -> Role {
     match r {
         A11yRole::Window => Role::Window,
         A11yRole::Group => Role::List,
-        A11yRole::Train => Role::ListItem,
+        A11yRole::Train | A11yRole::Station => Role::ListItem,
         A11yRole::Dialog => Role::Dialog,
         A11yRole::Checkbox => Role::CheckBox,
         A11yRole::Button => Role::Button,

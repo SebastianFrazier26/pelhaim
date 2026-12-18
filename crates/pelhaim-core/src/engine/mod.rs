@@ -635,9 +635,16 @@ impl Engine {
         // Owner A: a plan's stations sit on a track of their own, with no train.
         let mut ids: Vec<TrackId> = tracks.iter().map(|(tr, _)| tr.id).collect();
         ids.extend(self.plan_tracks_on(&key));
-        let open_decisions = match &key {
-            LineKey::Project(slug) => self.open_counts.get(slug).copied().unwrap_or(0),
-            _ => 0,
+        let (open_decisions, policy_loosened) = match &key {
+            LineKey::Project(slug) => (
+                self.open_counts.get(slug).copied().unwrap_or(0),
+                self.cfg
+                    .launch
+                    .as_ref()
+                    .and_then(|l| l.projects.get(slug))
+                    .is_some_and(|p| !p.policy_loosened.is_empty()),
+            ),
+            _ => (0, false),
         };
         LineView {
             has_open_alert: self
@@ -652,6 +659,7 @@ impl Engine {
             key,
             name,
             color: None,
+            policy_loosened,
         }
     }
 

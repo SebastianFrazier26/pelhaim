@@ -1,9 +1,14 @@
-use pelhaim_core::{AlertKind, AlertState, Snapshot, TagResolution, Train, format_train_number};
+use pelhaim_core::{
+    AlertKind, AlertState, Snapshot, Station, StationStatus, TagResolution, Train, TrainState,
+    format_train_number,
+};
 
 use crate::input::ViewState;
+use crate::scene::lines::{StationKind, station_clock, station_kind};
 use crate::scene::popup::pick_projects;
 use crate::scene::{
-    LineTrain, agents_words, line_name, line_trains, state_text, state_words, train_line,
+    LineTrain, agents_words, line_name, line_stops, line_trains, state_text, state_words,
+    train_line,
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -19,6 +24,8 @@ pub enum A11yRole {
     Window,
     Group,
     Train,
+    /// A planned station on a line.
+    Station,
     Dialog,
     Checkbox,
     Button,
@@ -80,6 +87,38 @@ pub fn line_train_name(snap: &Snapshot, lt: &LineTrain) -> String {
             s.push_str(&format!(", tag: {slug} (unknown project)"));
         }
     }
+    // The tag's `✓`, when the shown state does not already say so.
+    if lt.checking && lt.state(snap) != &TrainState::Checking {
+        s.push_str(", checking");
+    }
+    s
+}
+
+/// A planned station: its title, its status in words, its clock, and an open conflict.
+pub fn station_name(snap: &Snapshot, st: &Station, is_next: bool) -> String {
+    let status = match (station_kind(snap, st), st.status) {
+        (StationKind::Draft, _) => "draft",
+        (_, StationStatus::Pending) => "pending",
+        (_, StationStatus::Ready) => "ready",
+        (_, StationStatus::Active) if st.overdue(snap.now) => "active, overdue",
+        (_, StationStatus::Active) => "active",
+        (_, StationStatus::Checking) => "checking",
+        (_, StationStatus::AwaitingSignoff) => "waiting for your sign-off",
+        (_, StationStatus::Done) => "done",
+        (_, StationStatus::Failed) => "failed",
+        (_, StationStatus::Skipped) => "skipped",
+    };
+    let mut s = format!("Station {}, {status}", st.title);
+    if let Some(clock) = station_clock(snap, st, is_next) {
+        s.push_str(&format!(", {clock}"));
+    }
+    let conflict = snap.alerts.iter().any(|a| {
+        a.is_open()
+            && matches!(a.kind, AlertKind::MergeConflict { station, .. } if station == st.id)
+    });
+    if conflict {
+        s.push_str(", merge conflict");
+    }
     s
 }
 
@@ -111,6 +150,24 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
                 line_train_name(snap, lt),
                 vec![],
             ));
+        }
+        // Observed stations stay out, so an observe-only tree is M1's.
+        if line.active
+            && let Some(stops) = line_stops(snap, line)
+        {
+            for (i, sid) in stops.stations.iter().enumerate() {
+                let Some(st) = snap.stations.get(sid).filter(|s| s.plan.is_some()) else {
+                    continue;
+                };
+                let nid = format!("station:{}", sid.0);
+                kids.push(nid.clone());
+                out.push(node(
+                    nid,
+                    A11yRole::Station,
+                    station_name(snap, st, stops.next == Some(i)),
+                    vec![],
+                ));
+            }
         }
         top.push(id.clone());
         out.push(node(id, A11yRole::Group, line.name.clone(), kids));

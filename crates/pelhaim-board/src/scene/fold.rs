@@ -3,7 +3,8 @@
 //! each frame, so nothing about the fold is stored.
 
 use pelhaim_core::{
-    LEG_BLOCKS, LineKey, Snapshot, StationId, StationStatus, Train, TrainId, TrainState,
+    LEG_BLOCKS, LineKey, LineView, RuntimeRef, Snapshot, StationId, StationStatus, TrackId, Train,
+    TrainId, TrainState,
 };
 
 #[derive(Clone, PartialEq, Debug)]
@@ -17,13 +18,30 @@ pub struct LineTrain {
     pub members: Vec<TrainId>,
     /// The member whose state the train shows, by `state_rank`.
     pub shown: TrainId,
-    /// Every member's stations in start order, the oldest folded past `max_stations`.
+    /// Every member's stations and the line's planned ones, the oldest folded past
+    /// `max_stations`.
     pub stations: Vec<StationId>,
     /// Stations folded here plus those the engine already folded per track.
     pub folded: u32,
     /// The station the train runs to: the oldest still active one.
     pub next: Option<usize>,
     /// The head in legs: station `i` sits at `i + 1`, the line ends at `stations.len() + 1`.
+    pub at: f32,
+    pub berthed: bool,
+    /// Launched agents in flight. Observed sessions are not counted, so an observe-only
+    /// tag stays M1's.
+    pub running: u32,
+    /// Some member is Checking: the tag carries a `✓`.
+    pub checking: bool,
+}
+
+/// A line's stations as drawn, with or without a train: an approved plan shows its
+/// stations before any agent runs, and a draft never has one (owner A).
+#[derive(Clone, PartialEq, Debug)]
+pub struct LineStops {
+    pub stations: Vec<StationId>,
+    pub folded: u32,
+    pub next: Option<usize>,
     pub at: f32,
     pub berthed: bool,
 }
@@ -72,45 +90,116 @@ pub fn line_train_of(snap: &Snapshot, id: TrainId) -> Option<LineTrain> {
     line_trains(snap).into_iter().find(|lt| lt.has(id))
 }
 
-fn fold_line(
-    snap: &Snapshot,
-    key: &LineKey,
-    tracks: &[pelhaim_core::TrackId],
-) -> Option<LineTrain> {
+/// The line's stations, or `None` when it has neither a session nor a planned station.
+pub fn line_stops(snap: &Snapshot, line: &LineView) -> Option<LineStops> {
+    if line.key == LineKey::Dispatch {
+        return None;
+    }
+    let members = members(snap, &line.tracks);
+    let planned = plan_tracks(snap, &line.tracks);
+    let stops = fold_stops(snap, &members, &planned);
+    (!members.is_empty() || !stops.stations.is_empty()).then_some(stops)
+}
+
+fn members<'a>(snap: &'a Snapshot, tracks: &[TrackId]) -> Vec<&'a Train> {
     let mut members: Vec<&Train> = snap
         .trains
         .values()
         .filter(|t| tracks.contains(&t.track))
         .collect();
-    if members.is_empty() {
-        return None;
-    }
     members.sort_by_key(|t| (t.counters.started, t.id));
-    let lead = members
+    members
+}
+
+/// The line's tracks no session runs on: the engine's plan tracks (owner A).
+fn plan_tracks(snap: &Snapshot, tracks: &[TrackId]) -> Vec<TrackId> {
+    tracks
+        .iter()
+        .copied()
+        .filter(|tr| !snap.trains.values().any(|t| t.track == *tr))
+        .collect()
+}
+
+fn lead_of(members: &[&Train]) -> TrainId {
+    members
         .iter()
         .find(|t| t.state != TrainState::Done)
         .unwrap_or(&members[0])
-        .id;
-    let shown = members
-        .iter()
-        .min_by_key(|t| (state_rank(&t.state), t.counters.started, t.id))
-        .expect("non-empty")
-        .id;
+        .id
+}
 
-    let mut stations: Vec<StationId> = members
+fn launched(t: &Train) -> bool {
+    matches!(
+        t.runtime,
+        RuntimeRef::LaunchedClaude { .. } | RuntimeRef::LaunchedCodex { .. }
+    )
+}
+
+fn in_flight(s: &TrainState) -> bool {
+    !matches!(
+        s,
+        TrainState::Idle | TrainState::Done | TrainState::Failed(_) | TrainState::Detached
+    )
+}
+
+/// A planned station that has not started yet: it waits at the far end of the line.
+fn unstarted(snap: &Snapshot, s: StationId) -> bool {
+    let st = &snap.stations[&s];
+    st.plan.is_some()
+        && matches!(
+            st.status,
+            StationStatus::Pending | StationStatus::Ready | StationStatus::Skipped
+        )
+}
+
+fn fold_stops(snap: &Snapshot, members: &[&Train], planned: &[TrackId]) -> LineStops {
+    let mut observed: Vec<StationId> = members
         .iter()
         .filter_map(|t| snap.tracks.get(&t.track))
         .flat_map(|tr| tr.stations.iter().copied())
         .filter(|s| snap.stations.contains_key(s))
         .collect();
-    stations.sort_by_key(|s| (snap.stations[s].started, *s));
+    observed.sort_by_key(|s| (snap.stations[s].started, *s));
+    // Each plan track is already in the engine's order (by ETA); merging, rather than
+    // sorting, keeps that order while a started step slots in among the observed
+    // stations by its start time.
+    let plan: Vec<StationId> = planned
+        .iter()
+        .filter_map(|tr| snap.tracks.get(tr))
+        .flat_map(|tr| tr.stations.iter().copied())
+        .filter(|s| snap.stations.contains_key(s))
+        .collect();
+    let key = |s: StationId| (unstarted(snap, s), snap.stations[&s].started, s);
+    let mut stations = Vec::with_capacity(observed.len() + plan.len());
+    let (mut o, mut p) = (observed.into_iter().peekable(), plan.into_iter().peekable());
+    loop {
+        let take_plan = match (o.peek(), p.peek()) {
+            (Some(&a), Some(&b)) => key(b) < key(a),
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => break,
+        };
+        stations.extend(if take_plan { p.next() } else { o.next() });
+    }
+
+    // F7: a planned station that still has work left never folds into "+N earlier".
     let cap = snap.max_stations.max(1) as usize;
-    let over = stations.len().saturating_sub(cap);
-    stations.drain(..over);
-    let folded = over as u32
+    let mut over = stations.len().saturating_sub(cap);
+    let mut dropped = 0u32;
+    stations.retain(|s| {
+        let st = &snap.stations[s];
+        let keep = over == 0 || (st.plan.is_some() && st.status != StationStatus::Done);
+        if !keep {
+            over -= 1;
+            dropped += 1;
+        }
+        keep
+    });
+    let folded = dropped
         + members
             .iter()
             .filter_map(|t| snap.tracks.get(&t.track))
+            .chain(planned.iter().filter_map(|tr| snap.tracks.get(tr)))
             .map(|tr| tr.folded)
             .sum::<u32>();
 
@@ -135,12 +224,49 @@ fn fold_line(
                 _ => (j as f32, false),
             }
         }
-        None if !stations.is_empty() => (stations.len() as f32, true),
-        None => {
-            let t = members.iter().find(|t| t.id == lead).expect("lead");
-            ((f32::from(t.position.block) / last_block).min(1.0), false)
-        }
+        // Nothing running: the train waits short of the first planned station left to do.
+        None => match stations.iter().position(|s| {
+            !matches!(
+                snap.stations[s].status,
+                StationStatus::Done | StationStatus::Skipped
+            )
+        }) {
+            Some(j) => (j as f32, false),
+            None if !stations.is_empty() => (stations.len() as f32, true),
+            None if members.is_empty() => (0.0, false),
+            None => {
+                let lead = lead_of(members);
+                let t = members.iter().find(|t| t.id == lead).expect("lead");
+                ((f32::from(t.position.block) / last_block).min(1.0), false)
+            }
+        },
     };
+    LineStops {
+        stations,
+        folded,
+        next,
+        at,
+        berthed,
+    }
+}
+
+fn fold_line(snap: &Snapshot, key: &LineKey, tracks: &[TrackId]) -> Option<LineTrain> {
+    let members = members(snap, tracks);
+    if members.is_empty() {
+        return None;
+    }
+    let lead = lead_of(&members);
+    let shown = members
+        .iter()
+        .min_by_key(|t| (state_rank(&t.state), t.counters.started, t.id))
+        .expect("non-empty")
+        .id;
+    let stops = fold_stops(snap, &members, &plan_tracks(snap, tracks));
+    let running = members
+        .iter()
+        .filter(|t| launched(t) && in_flight(&t.state))
+        .count() as u32;
+    let checking = members.iter().any(|t| t.state == TrainState::Checking);
 
     let number = snap.trains[&lead].number;
     let mut ordered: Vec<TrainId> = vec![lead];
@@ -151,10 +277,12 @@ fn fold_line(
         number,
         members: ordered,
         shown,
-        stations,
-        folded,
-        next,
-        at,
-        berthed,
+        stations: stops.stations,
+        folded: stops.folded,
+        next: stops.next,
+        at: stops.at,
+        berthed: stops.berthed,
+        running,
+        checking,
     })
 }

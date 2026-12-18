@@ -537,7 +537,11 @@ fn step(
 
 /// Drawn line trains in board order, by lead.
 fn layout_order(layout: &Layout) -> Vec<TrainId> {
-    layout.geoms.iter().map(|g| g.train.lead).collect()
+    layout
+        .geoms
+        .iter()
+        .filter_map(|g| g.train.as_ref().map(|t| t.lead))
+        .collect()
 }
 
 fn step_selection(view: &mut ViewState, layout: &Layout, dir: i32) {
@@ -545,7 +549,7 @@ fn step_selection(view: &mut ViewState, layout: &Layout, dir: i32) {
     let current = view
         .selected
         .and_then(|id| layout.geom_of(id))
-        .map(|g| g.train.lead);
+        .and_then(|g| g.train.as_ref().map(|t| t.lead));
     if let Some(i) = step(order.iter().copied(), current, dir < 0) {
         view.selected = Some(order[i]);
     }
@@ -637,7 +641,8 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
                     .collect(),
             }
         }
-        Hit::Blocker => vec![],
+        // A planned station is hit-testable and named, but has no action of its own yet.
+        Hit::Blocker | Hit::Station(_) => vec![],
     }
 }
 
