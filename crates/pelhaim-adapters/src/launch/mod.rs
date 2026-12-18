@@ -1,4 +1,5 @@
 mod claude;
+mod codex;
 mod signal;
 
 use std::path::PathBuf;
@@ -8,7 +9,16 @@ use std::time::Duration;
 use pelhaim_core::SessionKey;
 
 pub use claude::{ClaudeStreamParser, claude_argv, spawn_claude, write_mcp_config};
+pub use codex::{CodexStreamParser, codex_argv, codex_resume_argv, spawn_codex};
 pub use signal::{SIGNAL_SCHEMA, parse_signal};
+
+pub struct CodexLaunch {
+    pub bin: PathBuf,
+    /// Where `spawn_codex` writes `SIGNAL_SCHEMA` for `--output-schema`.
+    pub schema_dir: PathBuf,
+    /// From `policy::codex_permission_args`, never assembled anywhere else.
+    pub permission_args: Vec<String>,
+}
 
 pub struct ClaudeLaunch {
     pub bin: PathBuf,
@@ -55,36 +65,45 @@ pub struct TrainHandle {
     inner: Inner,
 }
 
-// F34: Task 13 adds `Codex(..)`, a resume-process variant, behind the same public API.
+// F34: one public API over a long-lived Claude process and Codex's process per turn.
 enum Inner {
     Claude(claude::ClaudeHandle),
+    Codex(codex::CodexHandle),
 }
 
 impl TrainHandle {
+    /// Codex: runs `exec resume` with `text`, queued behind a running exec or resume.
     pub async fn send(&self, text: &str) -> std::io::Result<()> {
         match &self.inner {
             Inner::Claude(h) => h.send(text).await,
+            Inner::Codex(h) => h.send(text).await,
         }
     }
 
+    /// Codex: a no-op, `codex exec --json` emits no approval requests (S13); the caller logs it.
     pub async fn reply_permission(&self, request_id: &str, allow: bool) -> std::io::Result<()> {
         match &self.inner {
             Inner::Claude(h) => h.reply_permission(request_id, allow).await,
+            Inner::Codex(_) => Ok(()),
         }
     }
 
-    /// Closes stdin; Claude then exits 0 once its turn is over.
+    /// Closes stdin; Claude then exits 0 once its turn is over. Codex: drops queued sends
+    /// and refuses new ones; a running process finishes its turn.
     pub async fn close(&self) {
         match &self.inner {
             Inner::Claude(h) => h.close().await,
+            Inner::Codex(h) => h.close().await,
         }
     }
 
     /// S9: reports exactly one `OrchEvent::Stopped` for the aborted turn, never `TurnEnded`.
-    /// A second call while one is pending is a no-op.
+    /// A second call while one is pending is a no-op. Codex has no in-band interrupt: a
+    /// running process gets SIGINT and queued sends are dropped.
     pub async fn interrupt(&self) {
         match &self.inner {
             Inner::Claude(h) => h.interrupt().await,
+            Inner::Codex(h) => h.interrupt().await,
         }
     }
 
@@ -93,6 +112,7 @@ impl TrainHandle {
     pub async fn shutdown(&self, force: bool) -> std::io::Result<Option<i32>> {
         match &self.inner {
             Inner::Claude(h) => h.shutdown(force).await,
+            Inner::Codex(h) => h.shutdown(force).await,
         }
     }
 
@@ -100,24 +120,28 @@ impl TrainHandle {
     pub fn mark_closing_for_takeover(&self) {
         match &self.inner {
             Inner::Claude(h) => h.set_takeover(true),
+            Inner::Codex(h) => h.set_takeover(true),
         }
     }
 
     pub fn clear_closing_for_takeover(&self) {
         match &self.inner {
             Inner::Claude(h) => h.set_takeover(false),
+            Inner::Codex(h) => h.set_takeover(false),
         }
     }
 
     pub fn session(&self) -> Option<SessionKey> {
         match &self.inner {
             Inner::Claude(h) => Some(h.session()),
+            Inner::Codex(h) => h.session(),
         }
     }
 
     pub fn set_grace(&self, grace: Grace) {
         match &self.inner {
             Inner::Claude(h) => h.set_grace(grace),
+            Inner::Codex(h) => h.set_grace(grace),
         }
     }
 
@@ -127,6 +151,7 @@ impl TrainHandle {
     pub fn fail_next_shutdown(&self) {
         match &self.inner {
             Inner::Claude(h) => h.fail_next_shutdown(),
+            Inner::Codex(h) => h.fail_next_shutdown(),
         }
     }
 }

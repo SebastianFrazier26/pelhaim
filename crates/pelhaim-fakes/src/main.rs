@@ -9,23 +9,30 @@
 //! - Otherwise the step title comes from the `pelhaim-milestone:` line (estimate stripped):
 //!   from the first stdin message for `claude`, from the prompt argument for `codex`. The
 //!   fake plays `<dir>/scripts/<title, lowercased, non-alphanumerics as '-'>.json`.
+//! - `codex exec resume` whose text has no marker plays `scripts/resume-<text, same rule>.json`.
+//! - `codex` notes `stdin null` or `stdin not null`, then reads stdin to EOF as `codex exec`
+//!   does when stdin is not a TTY (S15), noting `stdin <n> bytes`.
 //!
 //! A script is a JSON list of steps:
 //! - `{"emit": v}`: one stdout line, `v` itself when it is a string, else its JSON.
 //! - `{"await_stdin": "<type>"}`: reads stdin until a JSON line of that `type` arrives.
 //! - `{"run": [argv…], "background": bool}`: runs a command, waiting unless `background`.
 //! - `{"sleep_ms": n}`, `{"exit": n}`.
+//! - `{"await_file": "<name>"}`: waits until `<dir>/<name>` exists, so a test can hold a
+//!   process in mid-turn and release it.
 //! - `{"on_interrupt": "ack" | "ignore" | "result-then-ack" | "ack-only"}`: how an in-band
 //!   interrupt control request is answered (default `ack`, as Claude 2.1.332 does).
 //! - `{"ignore": ["stdin_eof", "sigint"]}`: survive those, to reach later shutdown rungs.
 //!
 //! After the last step the fake idles like Claude between turns: stdin EOF exits 0.
-//! A SIGINT that is not ignored emits Claude's aborted `result` and exits 0 (S9).
+//! A SIGINT that is not ignored emits Claude's aborted `result` and exits 0 (S9); as `codex`
+//! it exits 130 with no output (Codex's own SIGINT output was not recorded in the spike).
 //! Every stdin line goes to `stdin-<name>.log` as `{"pid","line"}`; lifecycle notes
 //! (`eof`, `sigint`, `acked`, …) go to `events-<name>.log`.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -171,6 +178,9 @@ impl Player<'_> {
             return;
         }
         self.fake.note("sigint");
+        if self.fake.name == "codex" {
+            finish(130);
+        }
         self.fake.emit(&self.fake.aborted_result());
         self.fake.note("result after sigint");
         finish(0);
@@ -193,6 +203,15 @@ impl Player<'_> {
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_millis(ms)) => {}
                         _ = self.sigint.recv() => self.on_sigint(),
+                    }
+                }
+                "await_file" => {
+                    let path = self.fake.dir.join(arg.as_str().unwrap_or("release"));
+                    while !path.exists() {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                            _ = self.sigint.recv() => self.on_sigint(),
+                        }
                     }
                 }
                 "exit" => finish(i32::try_from(arg.as_i64().unwrap_or(0)).unwrap_or(1)),
@@ -315,6 +334,16 @@ async fn agent(fake: &Fake, args: &[String]) {
             let _ = tx.send(None);
         });
     } else {
+        // A pipe the parent closes at once reads the same as /dev/null, so compare devices.
+        let null = |p: &str| fs::metadata(p).map(|m| (m.file_type().is_char_device(), m.rdev()));
+        if null("/dev/stdin").ok() == null("/dev/null").ok() {
+            fake.note("stdin null");
+        } else {
+            fake.note("stdin not null");
+        }
+        let mut piped = Vec::new();
+        let n = std::io::stdin().read_to_end(&mut piped).unwrap_or(0);
+        fake.note(&format!("stdin {n} bytes"));
         let _ = tx.send(None);
     }
     let mut player = Player {
@@ -348,11 +377,19 @@ async fn agent(fake: &Fake, args: &[String]) {
                 .cloned()
                 .unwrap_or_default()
         };
-        let Some(title) = title_in(&text) else {
-            eprintln!("pelhaim-fake-cli: no pelhaim-milestone line in the prompt");
-            finish(NO_TITLE);
-        };
-        script_name(&title)
+        let resume =
+            fake.name == "codex" && args.get(..2) == Some(&["exec".into(), "resume".into()]);
+        match title_in(&text) {
+            Some(title) => script_name(&title),
+            None if resume => {
+                let text = args.last().cloned().unwrap_or_default();
+                format!("resume-{}", script_name(&text))
+            }
+            None => {
+                eprintln!("pelhaim-fake-cli: no pelhaim-milestone line in the prompt");
+                finish(NO_TITLE);
+            }
+        }
     };
     let steps = fake.script(&script);
     player.play(&steps).await;
