@@ -7,6 +7,7 @@ pub mod engine_task;
 pub mod env;
 pub mod git;
 pub mod keep_awake;
+pub mod mcp_step;
 pub mod plan_file;
 pub mod policy;
 pub mod run;

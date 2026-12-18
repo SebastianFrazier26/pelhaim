@@ -1,4 +1,5 @@
 mod adapter;
+pub mod launch;
 pub mod observe;
 mod tail;
 mod watch;

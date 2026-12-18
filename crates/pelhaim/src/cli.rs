@@ -31,6 +31,14 @@ pub enum Cmd {
         #[arg(long)]
         open: bool,
     },
+    /// Serve the `step_complete` MCP tool over stdio for one launched train (spawned by pelhaim).
+    #[command(hide = true)]
+    McpStep {
+        #[arg(long)]
+        station: String,
+        #[arg(long)]
+        park: bool,
+    },
 }
 
 #[cfg(test)]
@@ -50,5 +58,14 @@ mod tests {
         assert!(Cli::try_parse_from(["pelhaim", "--dump-scene", "o.json"]).is_err());
         assert!(Cli::try_parse_from(["pelhaim", "--headless"]).is_err());
         assert!(Cli::try_parse_from(["pelhaim", "launch"]).is_err());
+        let c = Cli::try_parse_from(["pelhaim", "mcp-step", "--station", "s1", "--park"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Cmd::McpStep {
+                station: "s1".into(),
+                park: true
+            })
+        );
+        assert!(Cli::try_parse_from(["pelhaim", "mcp-step"]).is_err());
     }
 }
