@@ -33,7 +33,7 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
 }
 
 /// §7.10: one event per marker line, read from assistant text and real prompts only.
-fn milestones(key: &SessionKey, text: &str, at: Ts) -> impl Iterator<Item = Event> {
+pub(crate) fn milestones(key: &SessionKey, text: &str, at: Ts) -> impl Iterator<Item = Event> {
     let key = key.clone();
     parse_milestones(text)
         .into_iter()
@@ -45,7 +45,7 @@ fn milestones(key: &SessionKey, text: &str, at: Ts) -> impl Iterator<Item = Even
         })
 }
 
-fn transcript_tail(key: &SessionKey, text: &str) -> Vec<Event> {
+pub(crate) fn transcript_tail(key: &SessionKey, text: &str) -> Vec<Event> {
     text.lines()
         .map(sanitize_line)
         .filter(|l| !l.is_empty())

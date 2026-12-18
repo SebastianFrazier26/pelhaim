@@ -1,3 +1,161 @@
+mod claude;
 mod signal;
 
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use pelhaim_core::SessionKey;
+
+pub use claude::{ClaudeStreamParser, claude_argv, spawn_claude, write_mcp_config};
 pub use signal::{SIGNAL_SCHEMA, parse_signal};
+
+pub struct ClaudeLaunch {
+    pub bin: PathBuf,
+    /// pelhaim's own executable, run by Claude as the `mcp-step` server.
+    pub exe: PathBuf,
+    pub mcp_dir: PathBuf,
+    /// From `policy::claude_permission_args`, never assembled anywhere else.
+    pub permission_args: Vec<String>,
+    pub max_budget_usd: Option<f64>,
+}
+
+pub const CLOSE_GRACE: Duration = Duration::from_secs(10);
+pub const SIGINT_GRACE: Duration = Duration::from_secs(5);
+pub const INTERRUPT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long each stop and shutdown rung waits (rulings 2026-11-25). Only tests change it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grace {
+    /// After stdin is closed, before SIGINT.
+    pub close: Duration,
+    /// After SIGINT, before SIGKILL to the process group.
+    pub sigint: Duration,
+    /// For the interrupt's ack and the aborted turn's `result`, before the SIGINT fallback.
+    pub interrupt_ack: Duration,
+    /// After the process exits, for stdout lines still in the pipe; a grandchild that
+    /// inherited stdout could otherwise hold the exit report back forever.
+    pub drain: Duration,
+}
+
+impl Default for Grace {
+    fn default() -> Self {
+        Self {
+            close: CLOSE_GRACE,
+            sigint: SIGINT_GRACE,
+            interrupt_ack: INTERRUPT_ACK_TIMEOUT,
+            drain: DRAIN_GRACE,
+        }
+    }
+}
+
+/// A launched agent process. Dropping it kills the process group.
+pub struct TrainHandle {
+    inner: Inner,
+}
+
+// F34: Task 13 adds `Codex(..)`, a resume-process variant, behind the same public API.
+enum Inner {
+    Claude(claude::ClaudeHandle),
+}
+
+impl TrainHandle {
+    pub async fn send(&self, text: &str) -> std::io::Result<()> {
+        match &self.inner {
+            Inner::Claude(h) => h.send(text).await,
+        }
+    }
+
+    pub async fn reply_permission(&self, request_id: &str, allow: bool) -> std::io::Result<()> {
+        match &self.inner {
+            Inner::Claude(h) => h.reply_permission(request_id, allow).await,
+        }
+    }
+
+    /// Closes stdin; Claude then exits 0 once its turn is over.
+    pub async fn close(&self) {
+        match &self.inner {
+            Inner::Claude(h) => h.close().await,
+        }
+    }
+
+    /// S9: reports exactly one `OrchEvent::Stopped` for the aborted turn, never `TurnEnded`.
+    /// A second call while one is pending is a no-op.
+    pub async fn interrupt(&self) {
+        match &self.inner {
+            Inner::Claude(h) => h.interrupt().await,
+        }
+    }
+
+    /// Closes stdin (unless `force`), then SIGINT, then SIGKILL to the process group, each
+    /// rung after its [`Grace`]; returns only once the process has been reaped.
+    pub async fn shutdown(&self, force: bool) -> std::io::Result<Option<i32>> {
+        match &self.inner {
+            Inner::Claude(h) => h.shutdown(force).await,
+        }
+    }
+
+    /// The exit is then reported by the orchestrator as `TakenOver`, not `Exited` (F12).
+    pub fn mark_closing_for_takeover(&self) {
+        match &self.inner {
+            Inner::Claude(h) => h.set_takeover(true),
+        }
+    }
+
+    pub fn clear_closing_for_takeover(&self) {
+        match &self.inner {
+            Inner::Claude(h) => h.set_takeover(false),
+        }
+    }
+
+    pub fn session(&self) -> Option<SessionKey> {
+        match &self.inner {
+            Inner::Claude(h) => Some(h.session()),
+        }
+    }
+
+    pub fn set_grace(&self, grace: Grace) {
+        match &self.inner {
+            Inner::Claude(h) => h.set_grace(grace),
+        }
+    }
+
+    /// Test hook (rulings 2026-11-25): the next `shutdown` fails without touching the
+    /// process, so the orchestrator's clear-the-mark path can be exercised.
+    #[doc(hidden)]
+    pub fn fail_next_shutdown(&self) {
+        match &self.inner {
+            Inner::Claude(h) => h.fail_next_shutdown(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Sig {
+    Int,
+    Kill,
+}
+
+/// Signals `pid`, or with `group` the process group it leads. Callers hold the child
+/// unreaped, so the pid (and the group id it gave its group) cannot have been reused.
+/// `/bin/kill` because this crate has no signal API without `unsafe` or a new dependency.
+fn send_signal(pid: u32, sig: Sig, group: bool) {
+    let name = match sig {
+        Sig::Int => "INT",
+        Sig::Kill => "KILL",
+    };
+    let target = if group {
+        format!("-{pid}")
+    } else {
+        pid.to_string()
+    };
+    let mut cmd = Command::new("/bin/kill");
+    cmd.args(["-s", name, "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let _ = cmd.status();
+}
