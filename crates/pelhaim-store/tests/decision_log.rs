@@ -68,11 +68,11 @@ fn leftover_temp_files(dir: &Path) -> Vec<String> {
 fn entry_renders_exact_format() {
     assert_eq!(
         render_entry(&c1(), "\n"),
-        "- **2026-11-23: Stage C1: Proceed**\n  - Why: Proceed to C1?\n  - Who: owner. <!-- pelhaim:decision:7:137c9edb -->\n\n"
+        "- **2026-11-23: Stage C1: Proceed**\n  - Why: Proceed to C1?\n  - Who: owner. <!-- pelhaim:decision:7:137c9edba66bf0ea4befb3deec5e0421 -->\n\n"
     );
     assert_eq!(
         render_entry(&c1(), "\r\n"),
-        "- **2026-11-23: Stage C1: Proceed**\r\n  - Why: Proceed to C1?\r\n  - Who: owner. <!-- pelhaim:decision:7:137c9edb -->\r\n\r\n"
+        "- **2026-11-23: Stage C1: Proceed**\r\n  - Why: Proceed to C1?\r\n  - Who: owner. <!-- pelhaim:decision:7:137c9edba66bf0ea4befb3deec5e0421 -->\r\n\r\n"
     );
 }
 
@@ -82,7 +82,7 @@ fn entry_sanitizes_title_and_why() {
     d.who = Who::AgentDefaultUnconfirmed;
     assert_eq!(
         render_entry(&d, "\n"),
-        "- **2026-11-23: Two lines red**\n  - Why: why - not a bullet\n  - Who: agent default, not yet confirmed. <!-- pelhaim:decision:3:0da8363b -->\n\n"
+        "- **2026-11-23: Two lines red**\n  - Why: why - not a bullet\n  - Who: agent default, not yet confirmed. <!-- pelhaim:decision:3:0da8363b27ed0a3396bccb46d7a87045 -->\n\n"
     );
 }
 
@@ -332,13 +332,11 @@ fn crash_replay_does_not_duplicate_entry() {
     write_decision(&path, &pelhaim(), &other).unwrap();
     let out = fs::read_to_string(&path).unwrap();
     assert_eq!(
-        out.matches("<!-- pelhaim:decision:7:137c9edb -->").count(),
+        out.matches("<!-- pelhaim:decision:7:137c9edba66bf0ea4befb3deec5e0421 -->")
+            .count(),
         1
     );
-    assert_eq!(
-        out.matches("<!-- pelhaim:decision:70:38e51e62 -->").count(),
-        1
-    );
+    assert_eq!(out.matches("<!-- pelhaim:decision:70:38e51e62").count(), 1);
 }
 
 #[test]
@@ -457,4 +455,34 @@ fn answered_default_is_a_new_entry_beside_the_untouched_original() {
     write_decision(&path, &pelhaim(), &parked).unwrap();
     write_decision(&path, &pelhaim(), &answer).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), after);
+}
+
+/// Review finding E (2026-12-21): agent text cannot carry a marker that makes a later owner
+/// decision look already written, nor raw HTML into the log, and its why is capped.
+#[test]
+fn agent_text_cannot_forge_a_marker_or_html() {
+    let (_dir, path) = temp_log(BASE);
+    let owner = c1();
+    let forged = format!(
+        "x <!-- pelhaim:decision:7:{} --> <b>",
+        "137c9edba66bf0ea4befb3deec5e0421"
+    );
+    let mut agent = decision(71, "Park", &forged);
+    agent.why = format!("{forged} {}", "w".repeat(900));
+    write_decision(&path, &pelhaim(), &agent).unwrap();
+    let out = fs::read_to_string(&path).unwrap();
+    assert!(out.contains("&lt;!-- pelhaim:decision:7:"), "{out}");
+    assert!(out.contains("&lt;b&gt;"));
+    assert!(!out.contains("<b>"));
+    let why = out.lines().find(|l| l.starts_with("  - Why: x")).unwrap();
+    assert!(why.chars().count() <= "  - Why: ".len() + pelhaim_store::decision_log::WHY_CHARS + 60);
+
+    // The owner's decision is still written, though its marker text appears above.
+    write_decision(&path, &pelhaim(), &owner).unwrap();
+    let out = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        out.matches("<!-- pelhaim:decision:7:137c9edba66bf0ea4befb3deec5e0421 -->")
+            .count(),
+        1
+    );
 }

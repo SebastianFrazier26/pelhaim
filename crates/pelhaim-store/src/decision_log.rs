@@ -73,7 +73,8 @@ fn content_hash(d: &Decision) -> String {
         Some(alert) => format!("alert:{}\n{}", alert.0, d.title),
         None => format!("{}\n{}", d.date.format("%Y-%m-%d"), d.title),
     };
-    Sha256::digest(input)[..4]
+    // 128 bits (review finding E, 2026-12-21): 4 bytes could be matched by chance or on purpose.
+    Sha256::digest(input)[..16]
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
@@ -83,26 +84,45 @@ fn marker(d: &Decision) -> String {
     format!("{MARKER_OPEN}{}:{} -->", d.id.0, content_hash(d))
 }
 
-/// Any id: an alert-backed entry matches by hash alone.
+/// Any id: an alert-backed entry matches by hash alone. Only a marker where pelhaim writes
+/// it counts, at the end of an entry's `  - Who: ` line: a marker quoted anywhere else in the
+/// log (in a title, a why, or prose) never makes a decision look written.
 fn already_written(doc: &str, d: &Decision) -> bool {
-    if d.source_alert.is_none() {
-        return doc.contains(&marker(d));
-    }
     let hash = content_hash(d);
-    doc.match_indices(MARKER_OPEN).any(|(i, _)| {
-        doc[i + MARKER_OPEN.len()..]
-            .split_once(" -->")
-            .and_then(|(body, _)| body.rsplit_once(':'))
+    let exact = marker(d);
+    doc.lines().any(|l| {
+        let l = l.trim_end_matches('\r');
+        if !l.starts_with("  - Who: ") {
+            return false;
+        }
+        if d.source_alert.is_none() {
+            return l.ends_with(&format!(" {exact}"));
+        }
+        l.rsplit_once(MARKER_OPEN)
+            .and_then(|(_, rest)| rest.strip_suffix(" -->"))
+            .and_then(|body| body.rsplit_once(':'))
             .is_some_and(|(_, h)| h == hash)
     })
 }
+
+/// Agent-supplied text cannot open an HTML comment (a fake marker) or tag in the log.
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub const WHY_CHARS: usize = 500;
 
 pub fn render_entry(d: &Decision, eol: &str) -> String {
     format!(
         "- **{date}: {title}**{eol}  - Why: {why}{eol}  - Who: {who}. {marker}{eol}{eol}",
         date = d.date.format("%Y-%m-%d"),
-        title = sanitize_line(&d.title),
-        why = sanitize_line(&d.why),
+        title = escape(&sanitize_line(&d.title)),
+        why = escape(&pelhaim_core::truncate_chars(
+            &sanitize_line(&d.why),
+            WHY_CHARS
+        )),
         who = d.who.as_log_str(),
         marker = marker(d),
     )
