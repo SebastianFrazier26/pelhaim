@@ -1,5 +1,6 @@
 pub mod a11y;
 pub mod cards;
+pub mod cmdpal;
 pub mod color;
 pub mod console_cmd;
 pub mod display;

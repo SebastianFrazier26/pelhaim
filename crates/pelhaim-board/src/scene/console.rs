@@ -14,6 +14,14 @@ pub const PROMPT: &str = "DISPATCH ▸ ";
 
 /// `TO 1148 ▸` or `REDIRECT 1148 ▸` while the console is addressed to a train.
 pub fn prompt(snap: &Snapshot, view: &ViewState) -> String {
+    if let Some(slug) = &view.plan_for {
+        let name = snap
+            .lines
+            .iter()
+            .find(|l| l.key == pelhaim_core::LineKey::Project(slug.clone()))
+            .map_or(slug.as_str(), |l| l.name.as_str());
+        return format!("PLAN {name} ▸ ");
+    }
     let Some(c) = view.compose else {
         return PROMPT.into();
     };

@@ -174,6 +174,37 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
         out.push(node(id, A11yRole::Group, line.name.clone(), kids));
     }
 
+    if let Some(st) = &view.cmd_palette {
+        let id = "palette".to_string();
+        let mut kids = Vec::new();
+        for (i, e) in crate::cmdpal::entries(snap, st).iter().enumerate() {
+            let cid = format!("palette:{i}");
+            let mark = if i == st.highlighted {
+                ", selected"
+            } else {
+                ""
+            };
+            kids.push(cid.clone());
+            out.push(node(
+                cid,
+                A11yRole::Button,
+                format!("{}{mark}", e.label),
+                vec![],
+            ));
+        }
+        top.push(id.clone());
+        out.push(node(
+            id,
+            A11yRole::Dialog,
+            format!(
+                "Command palette: {}, filter {}",
+                crate::cmdpal::title(&st.stage),
+                st.filter
+            ),
+            kids,
+        ));
+    }
+
     if let Some(ps) = &view.popup
         && let Some(a) = snap.alerts.iter().find(|a| a.id == ps.alert)
     {

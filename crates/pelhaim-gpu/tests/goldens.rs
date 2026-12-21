@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pelhaim_board::cmdpal::{PaletteState, Stage, TrainAct};
 use pelhaim_board::{
     CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
     ViewState, build_scene, palette,
@@ -267,4 +268,47 @@ fn reply_log_golden() {
     });
     let px = render_scene(&snap, &view, 0.0);
     check_golden("reply_log", &px);
+}
+
+/// M3a: the command palette's train picker, filtered.
+#[test]
+fn palette_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    snap.launch_enabled = true;
+    for id in [TrainId(7), TrainId(8)] {
+        if let Some(t) = snap.trains.get_mut(&id) {
+            t.runtime = RuntimeRef::LaunchedClaude {
+                session_id: format!("S{}", id.0),
+            };
+            t.state = TrainState::Working;
+        }
+    }
+    let view = ViewState {
+        cmd_palette: Some(PaletteState {
+            stage: Stage::Train(TrainAct::Message),
+            filter: "14".into(),
+            highlighted: 0,
+        }),
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("palette", &px);
+}
+
+/// M3a: the palette's first page of actions, in launch mode.
+#[test]
+fn palette_actions_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    snap.launch_enabled = true;
+    let view = ViewState {
+        cmd_palette: Some(PaletteState {
+            highlighted: 1,
+            ..PaletteState::default()
+        }),
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("palette_actions", &px);
 }

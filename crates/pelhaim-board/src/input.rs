@@ -46,6 +46,9 @@ pub struct ViewState {
     pub inset_agent: Option<TrainId>,
     /// The console is addressed to one train, so its number is never typed.
     pub compose: Option<Compose>,
+    /// The console takes a goal for this project, picked in the palette.
+    pub plan_for: Option<String>,
+    pub cmd_palette: Option<crate::cmdpal::PaletteState>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -100,6 +103,8 @@ impl Default for ViewState {
             field: None,
             inset_agent: None,
             compose: None,
+            plan_for: None,
+            cmd_palette: None,
         }
     }
 }
@@ -293,6 +298,11 @@ pub fn on_input(
     ev: UiInput,
 ) -> Vec<UiAction> {
     match ev {
+        UiInput::Key(k, m) if view.cmd_palette.is_some() => palette_key(view, snap, layout, k, m),
+        UiInput::Key(UiKey::Char('k' | 'K'), m) if m.cmd => {
+            open_palette(view);
+            vec![]
+        }
         UiInput::Key(k, m) if view.console_focused => console_key(view, snap, layout, k, m),
         UiInput::Key(k, m) => board_key(view, snap, layout, viewport, now_s, k, m),
         UiInput::Text(s) => {
@@ -309,7 +319,7 @@ pub fn on_input(
             vec![]
         }
         UiInput::Click { x, y, double } => match scene.hit_at(x, y).cloned() {
-            Some(h) => click(view, snap, now_s, h, double),
+            Some(h) => click(view, snap, layout, now_s, h, double),
             None => vec![],
         },
         UiInput::Move { x, y } => {
@@ -350,8 +360,29 @@ fn console_key(
             view.console_focused = false;
             view.field = None;
             view.compose = None;
+            view.plan_for = None;
         }
         UiKey::Enter => {
+            if let Some(project) = view.plan_for.clone() {
+                if c.text().trim().is_empty() {
+                    return vec![];
+                }
+                let goal = c.take().trim().to_string();
+                view.plan_for = None;
+                log_push(
+                    view,
+                    [CardRow {
+                        mark: Mark::Plain,
+                        text: format!("▸ plan {project}: {}", pelhaim_core::sanitize_line(&goal)),
+                    }],
+                );
+                view.radio_log_back = 0;
+                return vec![UiAction::Command(Command::PlanGoal {
+                    project,
+                    goal,
+                    at: snap.now,
+                })];
+            }
             if let Some(to) = view.compose {
                 if c.text().trim().is_empty() {
                     return vec![];
@@ -494,6 +525,7 @@ pub fn start_compose(view: &mut ViewState, snap: &Snapshot, train: TrainId, redi
         return;
     }
     view.compose = Some(Compose { train, redirect });
+    view.plan_for = None;
     view.field = None;
     view.console_focused = true;
 }
@@ -596,6 +628,133 @@ fn field_alert(view: &ViewState, snap: &Snapshot) -> Option<AlertId> {
         .iter()
         .any(|b| b.button == AlertButton::Field && b.enabled)
         .then(|| id.clone())
+}
+
+fn open_palette(view: &mut ViewState) {
+    view.cmd_palette = Some(crate::cmdpal::PaletteState::default());
+    view.console_focused = false;
+}
+
+fn palette_key(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    layout: &Layout,
+    k: UiKey,
+    m: Mods,
+) -> Vec<UiAction> {
+    use crate::cmdpal::{Stage, entries};
+    let Some(st) = view.cmd_palette.as_mut() else {
+        return vec![];
+    };
+    let n = entries(snap, st).len();
+    match k {
+        UiKey::Char('k' | 'K') if m.cmd => view.cmd_palette = None,
+        _ if m.cmd => {}
+        UiKey::Esc if st.stage == Stage::Actions => view.cmd_palette = None,
+        UiKey::Esc => *st = crate::cmdpal::PaletteState::default(),
+        UiKey::Up => st.highlighted = st.highlighted.saturating_sub(1),
+        UiKey::Down => st.highlighted = (st.highlighted + 1).min(n.saturating_sub(1)),
+        UiKey::Backspace => {
+            st.filter.pop();
+            st.highlighted = 0;
+        }
+        UiKey::Space => {
+            st.filter.push(' ');
+            st.highlighted = 0;
+        }
+        UiKey::Char(c) => {
+            st.filter.push(c);
+            st.highlighted = 0;
+        }
+        UiKey::Enter => {
+            let i = st.highlighted;
+            return palette_pick(view, snap, layout, i);
+        }
+        _ => {}
+    }
+    vec![]
+}
+
+fn palette_pick(view: &mut ViewState, snap: &Snapshot, layout: &Layout, i: usize) -> Vec<UiAction> {
+    use crate::cmdpal::{Action, Pick, Stage, TrainAct, entries};
+    let Some(st) = view.cmd_palette.as_mut() else {
+        return vec![];
+    };
+    let Some(e) = entries(snap, st).into_iter().nth(i) else {
+        return vec![];
+    };
+    let next = |stage| crate::cmdpal::PaletteState {
+        stage,
+        ..Default::default()
+    };
+    let cmd = match e.pick {
+        Pick::Action(Action::PlanGoal) => {
+            *st = next(Stage::Project);
+            return vec![];
+        }
+        Pick::Action(Action::Train(a)) => {
+            *st = next(Stage::Train(a));
+            return vec![];
+        }
+        Pick::Action(Action::CancelQueued) => {
+            *st = next(Stage::Queued);
+            return vec![];
+        }
+        Pick::Action(Action::GotoLine) => {
+            *st = next(Stage::Line);
+            return vec![];
+        }
+        Pick::Action(Action::Decisions) => Some(ConsoleCmd::Decisions),
+        Pick::Action(Action::ExportDecisions) => Some(ConsoleCmd::DecisionsExport),
+        Pick::Action(Action::Mode) => Some(ConsoleCmd::Mode),
+        Pick::Action(Action::Help) => Some(ConsoleCmd::Help),
+        _ => None,
+    };
+    view.cmd_palette = None;
+    if let Some(c) = cmd {
+        return run_command(view, snap, layout, c);
+    }
+    let note = |view: &mut ViewState, text: String| {
+        log_push(
+            view,
+            [CardRow {
+                mark: Mark::Plain,
+                text,
+            }],
+        );
+        view.radio_log_back = 0;
+    };
+    match e.pick {
+        Pick::Project(slug) => {
+            view.plan_for = Some(slug);
+            view.compose = None;
+            view.field = None;
+            view.console_focused = true;
+            vec![]
+        }
+        Pick::Train(TrainAct::Stop, train) => {
+            note(view, format!("▸ stop {}", e.label));
+            vec![UiAction::Command(Command::StopTrain {
+                train,
+                at: snap.now,
+            })]
+        }
+        Pick::Train(act, train) => {
+            start_compose(view, snap, train, act == TrainAct::Redirect);
+            vec![]
+        }
+        Pick::Queued(train, id) => {
+            note(view, format!("▸ cancelled {}", e.label));
+            vec![UiAction::Command(Command::CancelQueued { train, id })]
+        }
+        Pick::Line(key) => {
+            if let Some(b) = layout.lines.iter().find(|b| b.key == key) {
+                view.oy = -b.top * view.k;
+            }
+            vec![]
+        }
+        Pick::Action(_) => vec![],
+    }
 }
 
 fn goto_top(snap: &Snapshot, layout: &Layout, name: &str) -> Option<f32> {
@@ -947,7 +1106,14 @@ fn train_alert(snap: &Snapshot, t: TrainId) -> Option<AlertId> {
         .map(|a| a.id.clone())
 }
 
-fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool) -> Vec<UiAction> {
+fn click(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    layout: &Layout,
+    now_s: f64,
+    h: Hit,
+    double: bool,
+) -> Vec<UiAction> {
     match h {
         Hit::Train(t) => {
             view.selected = Some(t);
@@ -974,6 +1140,7 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
             vec![]
         }
         Hit::RadioLog => vec![],
+        Hit::PaletteRow(i) => palette_pick(view, snap, layout, i),
         Hit::Lamp => vec![UiAction::PauseKeepAwake],
         Hit::InsetAction(a) => {
             let train = view.inset.as_ref().and_then(|i| snap.trains.get(&i.train));
