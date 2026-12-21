@@ -513,6 +513,7 @@ fn station(step: &str, status: StationStatus) -> RestoredStation {
             root_status: String::new(),
         }),
         conflict: false,
+        taken_over: false,
     }
 }
 
@@ -529,6 +530,7 @@ fn changed(plan: u32, s: &RestoredStation) -> OwnerEvent {
         train_number: s.train_number,
         refs: s.refs.clone(),
         conflict: s.conflict,
+        taken_over: s.taken_over,
     }
 }
 
@@ -664,6 +666,7 @@ fn plans_and_stations_round_trip() {
     b.train_number = None;
     b.refs = None;
     b.conflict = true;
+    b.taken_over = true;
     s.append(&changed(3, &b), t(5)).unwrap();
     s.append(&OwnerEvent::PlanSaved(saved(1, PlanStatus::Done)), t(6))
         .unwrap();

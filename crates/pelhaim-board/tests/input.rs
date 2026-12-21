@@ -1544,6 +1544,69 @@ fn inset_lists_agents_and_acts_on_selected() {
     );
     assert!(key(&mut view, &snap2, UiKey::Char('t')).is_empty());
     assert!(key(&mut view, &snap2, UiKey::Char('s')).is_empty());
+
+    // A taken-over agent whose station is still Active offers Retry too; the engine asks
+    // the owner to confirm before it runs anything.
+    snap2.stations.get_mut(&ys).unwrap().status = pelhaim_core::StationStatus::Active;
+    let mut view = inset_on(x.id);
+    key(&mut view, &snap2, UiKey::Down);
+    assert_eq!(
+        key(&mut view, &snap2, UiKey::Char('r')),
+        [UiAction::Command(Command::RetryStation {
+            station: ys,
+            at: now
+        })]
+    );
+}
+
+#[test]
+fn confirm_retry_popup_retries_on_one_and_closes_on_not_now() {
+    let (e, _) = m2::plan4_draft();
+    let mut snap = e.snapshot();
+    let a = m2::station(&snap, "a");
+    snap.stations.get_mut(&a).unwrap().status = pelhaim_core::StationStatus::Active;
+    let id = alert_with(
+        &mut snap,
+        "confirm-retry:1",
+        AlertKind::ConfirmRetry {
+            station: a,
+            summary: "Train 941 was taken over in a terminal.".into(),
+        },
+        None,
+    );
+    let mut view = open_popup(&id);
+    key(&mut view, &snap, UiKey::Char('1'));
+    assert_eq!(
+        key(&mut view, &snap, UiKey::Enter),
+        [local(&id, Choice::Options(vec![0]))]
+    );
+    let mut view = open_popup(&id);
+    assert_eq!(
+        key(&mut view, &snap, UiKey::Char('n')),
+        [UiAction::Dismiss(id.clone())]
+    );
+
+    let tree = a11y_tree(&snap, &open_popup(&id));
+    let dialog = tree.iter().find(|n| n.role == A11yRole::Dialog).unwrap();
+    let got: Vec<(A11yRole, String)> = std::iter::once((dialog.role, dialog.name.clone()))
+        .chain(dialog.children.iter().map(|c| {
+            let n = tree.iter().find(|n| &n.id == c).unwrap();
+            (n.role, n.name.clone())
+        }))
+        .collect();
+    assert!(got[0].1.starts_with("Retry alert"), "{got:#?}");
+    assert!(got[0].1.contains("taken over in a terminal"), "{got:#?}");
+    assert!(
+        got.contains(&(A11yRole::Checkbox, "1 Retry".into())),
+        "{got:#?}"
+    );
+    assert!(got.contains(&(A11yRole::Button, "Not now".into())));
+
+    // Once the station has moved on (e.g. marked complete), Retry is disabled.
+    snap.stations.get_mut(&a).unwrap().status = pelhaim_core::StationStatus::Checking;
+    let mut view = open_popup(&id);
+    key(&mut view, &snap, UiKey::Char('1'));
+    assert!(key(&mut view, &snap, UiKey::Enter).is_empty());
 }
 
 #[test]

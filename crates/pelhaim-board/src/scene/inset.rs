@@ -112,10 +112,13 @@ pub fn agent_actions(snap: &Snapshot, a: &Train) -> Vec<(InsetAction, &'static s
         out.push((InsetAction::TakeOver, "[T] Take over"));
         out.push((InsetAction::Stop, "[S] Stop"));
     }
-    let failed = agent_station(snap, a)
-        .and_then(|s| snap.stations.get(&s))
-        .is_some_and(|s| s.status == StationStatus::Failed);
-    if failed {
+    let station = agent_station(snap, a).and_then(|s| snap.stations.get(&s));
+    // A taken-over agent's Retry asks the owner to confirm first (the engine's ConfirmRetry).
+    let retryable = station.is_some_and(|s| {
+        s.status == StationStatus::Failed
+            || (a.state == TrainState::Detached && s.status == StationStatus::Active)
+    });
+    if retryable {
         out.push((InsetAction::Retry, "[R] Retry"));
     }
     if a.worktree.is_some() {

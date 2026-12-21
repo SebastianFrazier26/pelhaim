@@ -64,7 +64,8 @@ pub fn rows(snap: &Snapshot, view: &ViewState) -> Vec<TrayRow> {
                         | AlertKind::Permission { .. }
                         | AlertKind::Signoff { .. }
                         | AlertKind::GitApproval { .. }
-                        | AlertKind::ParkedDefault { .. } => '?',
+                        | AlertKind::ParkedDefault { .. }
+                        | AlertKind::ConfirmRetry { .. } => '?',
                         AlertKind::Result { .. } | AlertKind::Stopped { .. } => '✓',
                         AlertKind::Stalled
                         | AlertKind::Failure { .. }

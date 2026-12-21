@@ -29,6 +29,8 @@ pub(super) struct Agent {
     asks: u32,
     /// Restored after a restart: no process exists until pelhaim launches one.
     dormant: bool,
+    /// Taken over: observe saw the owner's session start a turn and not yet end it.
+    owner_turn: bool,
 }
 
 /// The owner's answer to a parked default.
@@ -156,6 +158,25 @@ impl Engine {
 
     pub(super) fn agent_restored(&mut self, train: TrainId) {
         self.agent(train).dormant = true;
+    }
+
+    pub(super) fn agent_reclaimed(&mut self, train: TrainId) {
+        self.agent(train).owner_turn = false;
+    }
+
+    /// Owner 2026-12-21: a taken-over train shows Detached whatever its session does, so
+    /// keep-awake follows the session through this instead of the train's state.
+    pub(super) fn note_owner_turn(&mut self, train: TrainId, unpinned: &TrainState) {
+        let working = match unpinned {
+            TrainState::Working | TrainState::ProbablyWaiting => true,
+            TrainState::Detached => return,
+            _ => false,
+        };
+        self.agent(train).owner_turn = working;
+    }
+
+    pub(super) fn owner_working(&self, train: TrainId) -> bool {
+        self.agents.get(&train).is_some_and(|a| a.owner_turn)
     }
 
     /// A launch (first or retried) starts a fresh turn.
@@ -556,6 +577,9 @@ impl Engine {
             };
         }
         t.state = TrainState::Detached;
+        if let Some((plan, step)) = self.step_of_train(train) {
+            self.step_mut(plan, &step).taken_over = true;
+        }
         let mut updated = Vec::new();
         for a in self
             .alerts
@@ -632,6 +656,10 @@ impl Engine {
             .get(&id)
             .is_some_and(|t| t.state == TrainState::Detached)
         {
+            // Only the latest turn's: a restart's catch-up replays every turn of the session.
+            self.expire_where(|a| {
+                a.train == Some(id) && a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })
+            });
             self.raise_stopped(id, false);
         }
     }

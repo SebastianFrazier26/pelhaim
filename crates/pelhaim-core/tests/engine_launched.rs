@@ -1380,3 +1380,43 @@ fn send_to_failed_train_is_refused_until_retry() {
     );
     assert_eq!(sends(&fx), [(train, "and this".to_string())]);
 }
+
+fn awake(e: &Engine) -> (bool, u32) {
+    let k = e.snapshot().keep_awake;
+    (k.held, k.count)
+}
+
+/// Owner 2026-12-21: a taken-over train stays Detached but holds keep-awake while observe
+/// sees its session working; a turn left open by a closed terminal ages out.
+#[test]
+fn taken_over_train_holds_keep_awake_while_its_session_works() {
+    let (mut e, train) = running();
+    let k = SessionKey::claude("S");
+    assert_eq!(awake(&e), (true, 1));
+    take_over(&mut e, train);
+    assert_eq!(awake(&e).1, 0, "nothing seen working yet");
+
+    prompt(&mut e, &k, "carry on", t("09:21:00"));
+    assert_eq!(e.snapshot().trains[&train].state, TrainState::Detached);
+    assert_eq!(awake(&e), (true, 1));
+    tool_open(&mut e, &k, "c1", "Edit", t("09:22:00"));
+    tool_close(&mut e, &k, "c1", t("09:22:05"));
+    assert_eq!(awake(&e).1, 1);
+    assert_eq!(e.snapshot().trains[&train].state, TrainState::Detached);
+
+    turn_end(&mut e, &k, None, t("09:23:00"));
+    assert_eq!(awake(&e).1, 0);
+    assert_eq!(e.snapshot().trains[&train].state, TrainState::Detached);
+    tick(&mut e, t("09:23:30"));
+    let fx = tick(&mut e, t("09:24:01"));
+    assert!(fx.contains(&Effect::KeepAwake(pelhaim_core::KeepAwakeAction::Release)));
+
+    let fx = prompt(&mut e, &k, "more", t("09:25:00"));
+    assert!(fx.contains(&Effect::KeepAwake(pelhaim_core::KeepAwakeAction::Hold)));
+    // No write for the stall timeout (10 min): the turn no longer holds.
+    tick(&mut e, t("09:34:59"));
+    assert_eq!(awake(&e).1, 1);
+    tick(&mut e, t("09:35:00"));
+    assert_eq!(awake(&e).1, 0);
+    assert_eq!(e.snapshot().trains[&train].state, TrainState::Detached);
+}

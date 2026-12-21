@@ -266,6 +266,12 @@ pub enum AlertKind {
     RefsMoved {
         moved: Vec<String>,
     },
+    /// Retry on a station taken over in a terminal: the owner may still have that session
+    /// open, and Retry would resume it here too.
+    ConfirmRetry {
+        station: StationId,
+        summary: String,
+    },
 }
 
 impl AlertKind {
@@ -284,6 +290,7 @@ impl AlertKind {
             AlertKind::Stopped { .. } => "Result",
             AlertKind::ParkedDefault { .. } => "Default",
             AlertKind::RefsMoved { .. } => "Violation",
+            AlertKind::ConfirmRetry { .. } => "Retry",
         }
     }
 
@@ -302,7 +309,8 @@ impl AlertKind {
             | AlertKind::PlanReview { .. }
             | AlertKind::GitApproval { .. }
             | AlertKind::MergeConflict { .. }
-            | AlertKind::RefsMoved { .. } => false,
+            | AlertKind::RefsMoved { .. }
+            | AlertKind::ConfirmRetry { .. } => false,
         }
     }
 }

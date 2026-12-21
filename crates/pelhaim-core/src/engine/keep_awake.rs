@@ -35,13 +35,29 @@ impl Engine {
             TrainState::Working => self.cfg.include_observed || launched(t),
             TrainState::Checking => true,
             TrainState::Waiting(_) | TrainState::ProbablyWaiting => self.cfg.remote_enabled,
-            // A taken-over train keeps Detached while pelhaim checks its step.
-            TrainState::Detached => self.step_of_train(t.id).is_some_and(|(plan, step)| {
-                self.step_status(plan, &step) == Some(StationStatus::Checking)
-            }),
+            // A taken-over train keeps Detached while pelhaim checks its step, and while
+            // the owner's session works: a turn left open by a closed terminal ages out
+            // with the stall heuristic's timeout.
+            TrainState::Detached => {
+                self.step_of_train(t.id).is_some_and(|(plan, step)| {
+                    self.step_status(plan, &step) == Some(StationStatus::Checking)
+                }) || (self.owner_working(t.id) && self.fresh(t))
+            }
             _ => false,
         };
         self.trains.values().filter(|t| holds(t)).count() as u32
+    }
+
+    fn fresh(&self, t: &Train) -> bool {
+        let Some(after) = self
+            .cfg
+            .stall_after
+            .and_then(|d| chrono::TimeDelta::from_std(d).ok())
+        else {
+            return true;
+        };
+        self.effective_last_write(t.id)
+            .is_some_and(|last| self.now - last < after)
     }
 
     /// Runs after every input. Holds as soon as the count rises; releases and

@@ -282,6 +282,8 @@ pub enum OwnerEvent {
         refs: Option<RefSnapshot>,
         #[serde(default)]
         conflict: bool,
+        #[serde(default)]
+        taken_over: bool,
     },
 }
 
@@ -336,6 +338,9 @@ pub struct RestoredStation {
     /// Failed on a merge conflict: Retry re-runs the merge in `worktree`.
     #[serde(default)]
     pub conflict: bool,
+    /// Taken over in a terminal: it comes back Detached, and Retry asks first.
+    #[serde(default)]
+    pub taken_over: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]

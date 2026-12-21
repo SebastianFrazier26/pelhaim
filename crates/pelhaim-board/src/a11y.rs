@@ -350,7 +350,9 @@ fn m2_name(snap: &Snapshot, a: &Alert) -> String {
         AlertKind::MergeConflict { files, .. } => {
             format!(": merge conflict in {}", plural(files.len(), "file"))
         }
-        AlertKind::Stopped { summary, .. } => format!(": {}", bounded(summary)),
+        AlertKind::Stopped { summary, .. } | AlertKind::ConfirmRetry { summary, .. } => {
+            format!(": {}", bounded(summary))
+        }
         AlertKind::ParkedDefault {
             question, default, ..
         } => format!(": {}", bounded(&format!("{question}, default: {default}"))),

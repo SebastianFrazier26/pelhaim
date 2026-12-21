@@ -35,6 +35,7 @@ enum AfterAnswer {
     /// The one place a push/PR job is emitted (§10.1).
     ApprovePush,
     DeclinePush,
+    ConfirmRetry(StationId),
     RetryMerge(StationId),
 }
 
@@ -302,6 +303,12 @@ impl Engine {
                 Some(GitAnswer::Decline) => ("Decline".into(), AfterAnswer::DeclinePush),
                 None => return AnswerOutcome::InvalidChoice,
             },
+            (AlertKind::ConfirmRetry { station, .. }, Choice::Options(o))
+                if o.as_slice() == [0] && self.retryable(*station).is_some() =>
+            {
+                ("Retry".into(), AfterAnswer::ConfirmRetry(*station))
+            }
+            (AlertKind::ConfirmRetry { .. }, _) => return AnswerOutcome::InvalidChoice,
             (AlertKind::MergeConflict { station, .. }, choice) => {
                 let station = *station;
                 match self.conflict_answer(station, choice) {
@@ -377,6 +384,9 @@ impl Engine {
             }
             AfterAnswer::ApprovePush => self.apply_git_approval(&alert_id, a.origin, now),
             AfterAnswer::DeclinePush => self.apply_git_decline(&alert_id, a.origin, now),
+            AfterAnswer::ConfirmRetry(station) => {
+                self.confirm_retry(station, now);
+            }
             AfterAnswer::RetryMerge(station) => {
                 self.retry_station(station, now);
             }

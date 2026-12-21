@@ -310,6 +310,11 @@ impl Engine {
             Event::SessionGone { .. } => self.remove(id, &key),
             _ => {}
         }
+        if pin == Some(TrainState::Detached)
+            && let Some(unpinned) = self.trains.get(&id).map(|t| t.state.clone())
+        {
+            self.note_owner_turn(id, &unpinned);
+        }
         if let Some(state) = pin
             && let Some(t) = self.trains.get_mut(&id)
         {

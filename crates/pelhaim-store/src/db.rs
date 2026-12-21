@@ -338,6 +338,7 @@ fn project(tx: &Transaction<'_>, ev: &OwnerEvent, at: Ts) -> Result<(), StoreErr
             train_number,
             refs,
             conflict,
+            taken_over,
         } => {
             let row = RestoredStation {
                 step: step.clone(),
@@ -350,6 +351,7 @@ fn project(tx: &Transaction<'_>, ev: &OwnerEvent, at: Ts) -> Result<(), StoreErr
                 train_number: *train_number,
                 refs: refs.clone(),
                 conflict: *conflict,
+                taken_over: *taken_over,
             };
             tx.execute(
                 "INSERT INTO stations(plan_id, step, json) VALUES (?1, ?2, ?3)

@@ -75,6 +75,8 @@ pub(super) struct StepState {
     pub(super) checks: Vec<CheckResult>,
     /// Restored mid-flight: its Active time before the restart is unknown, so it records no timing.
     pub(super) untimed: bool,
+    /// Taken over in a terminal and not retried since.
+    pub(super) taken_over: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -105,6 +107,7 @@ impl StepState {
             asked: Vec::new(),
             checks: Vec::new(),
             untimed: false,
+            taken_over: false,
         }
     }
 
@@ -919,16 +922,95 @@ impl Engine {
         }
     }
 
-    /// F32: the single retry table. Only a Failed station is retried.
+    /// F32: the single retry table. A Failed station is retried at once; one taken over in a
+    /// terminal (Failed, or Active and still the owner's) only once the owner confirms.
     pub(super) fn retry_station(&mut self, station: StationId, at: Ts) -> bool {
-        let Some((plan, step)) = self.step_of_station(station, StationStatus::Failed) else {
+        let Some((plan, step)) = self.retryable(station) else {
             return false;
         };
+        if self.plans[&plan].steps[&step].taken_over {
+            self.ask_retry(plan, &step, station, at);
+            return true;
+        }
+        self.retry_step(plan, &step, station, at)
+    }
+
+    pub(super) fn retryable(&self, station: StationId) -> Option<(PlanId, String)> {
+        self.step_of_station(station, StationStatus::Failed)
+            .or_else(|| {
+                self.step_of_station(station, StationStatus::Active)
+                    .filter(|(p, s)| self.plans[p].steps[s].taken_over)
+            })
+    }
+
+    fn ask_retry(&mut self, plan: PlanId, step: &str, station: StationId, at: Ts) {
+        let train = self.plans[&plan].steps[step].train;
+        let number = train
+            .and_then(|t| self.trains.get(&t))
+            .map_or_else(String::new, |t| format_train_number(t.number));
+        let id = AlertId(format!("confirm-retry:{}", station.0));
+        self.expire_where(|a| a.id == id);
+        let summary = format!(
+            "Train {number} was taken over in a terminal. Retry resumes its session here: \
+             close that terminal session first, or two processes will drive it."
+        );
+        self.raise(Alert {
+            id,
+            train,
+            line: LineKey::Project(self.plans[&plan].plan.project.clone()),
+            kind: AlertKind::ConfirmRetry { station, summary },
+            created: at,
+            state: AlertState::Open,
+            answerable: true,
+            decision: None,
+        });
+    }
+
+    /// The owner confirmed: pelhaim drives the train again, resuming its session.
+    pub(super) fn confirm_retry(&mut self, station: StationId, at: Ts) -> bool {
+        let Some((plan, step)) = self.retryable(station) else {
+            return false;
+        };
+        self.reclaim(plan, &step);
+        self.retry_step(plan, &step, station, at)
+    }
+
+    fn reclaim(&mut self, plan: PlanId, step: &str) {
+        let st = self.step_mut(plan, step);
+        st.taken_over = false;
+        let (train, session) = (st.train, st.session.clone());
+        let Some(train) = train else { return };
+        self.expire_where(|a| {
+            a.train == Some(train) && a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })
+        });
+        self.agent_reclaimed(train);
+        let Some(key) = session else { return };
+        let id = key.session_id().to_string();
+        let t = self.train_mut(train);
+        t.runtime = match t.runtime {
+            RuntimeRef::ObservedCodex { .. } | RuntimeRef::LaunchedCodex { .. } => {
+                RuntimeRef::LaunchedCodex {
+                    thread_id: Some(id),
+                }
+            }
+            _ => RuntimeRef::LaunchedClaude { session_id: id },
+        };
+        if t.state == TrainState::Detached {
+            t.state = TrainState::Idle;
+        }
+        self.launched.retain(|_, t| *t != train);
+        self.launched.insert(key, train);
+    }
+
+    fn retry_step(&mut self, plan: PlanId, step: &str, station: StationId, at: Ts) -> bool {
+        let step = step.to_string();
         let train = self.plans[&plan].steps[&step].train;
         self.expire_where(|a| {
             a.id == failure_id(Some(station)) || train.is_some_and(|t| a.id == send_refused_id(t))
         });
         let st = self.step_mut(plan, &step);
+        // A taken-over station retried while Active still has its interval open.
+        st.close_active(at);
         st.check_failures = 0;
         st.completion = None;
         let (conflict, worktree, session, train) = (
@@ -1342,6 +1424,7 @@ impl StepState {
             && saved.train_number == number
             && saved.refs == self.refs
             && saved.conflict == self.conflict.is_some()
+            && saved.taken_over == self.taken_over
     }
 
     fn row(&self, step: &str, number: Option<u16>) -> RestoredStation {
@@ -1356,6 +1439,7 @@ impl StepState {
             train_number: number,
             refs: self.refs.clone(),
             conflict: self.conflict.is_some(),
+            taken_over: self.taken_over,
         }
     }
 }
@@ -1501,6 +1585,7 @@ impl Engine {
                 train_number: row.train_number,
                 refs: row.refs,
                 conflict: row.conflict,
+                taken_over: row.taken_over,
             };
             self.effects.push(Effect::Persist(ev, now));
         }
@@ -1616,6 +1701,7 @@ impl Engine {
         st.worktree = row.worktree.clone();
         st.session = row.session.clone();
         st.untimed = row.status != StationStatus::Pending;
+        st.taken_over = row.taken_over;
         if row.conflict {
             st.conflict = row.worktree.clone();
         }
@@ -1671,7 +1757,7 @@ impl Engine {
                 ),
             };
             let train = self.new_agent(&slug, &pstep, number, key.clone(), real);
-            if real {
+            if real && !row.taken_over {
                 // F24: observe finding this session again only feeds the train its path.
                 self.launched.insert(key, train);
             }
@@ -1687,6 +1773,23 @@ impl Engine {
             self.step_mut(plan, step).train = Some(train);
         }
         let now = self.now;
+        let in_flight = matches!(
+            row.status,
+            StationStatus::Ready
+                | StationStatus::Active
+                | StationStatus::Checking
+                | StationStatus::AwaitingSignoff
+        );
+        if row.taken_over && in_flight {
+            // Owner 2026-12-21: the owner's terminal session may still be running; observe
+            // follows it, and the station stays the owner's until Mark complete or Retry.
+            let train = self.plans[&plan].steps[step].train;
+            self.set_train_state(train, TrainState::Detached);
+            if row.status != StationStatus::AwaitingSignoff {
+                self.set_status(plan, step, StationStatus::Active);
+                return;
+            }
+        }
         match row.status {
             StationStatus::Pending | StationStatus::Skipped => {}
             StationStatus::Done => {

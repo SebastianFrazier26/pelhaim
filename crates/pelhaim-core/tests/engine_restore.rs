@@ -100,6 +100,7 @@ impl Run {
                     train_number,
                     refs,
                     conflict,
+                    taken_over,
                 } => {
                     let row = RestoredStation {
                         step: step.clone(),
@@ -112,6 +113,7 @@ impl Run {
                         train_number,
                         refs,
                         conflict,
+                        taken_over,
                     };
                     let stations = &mut plans.get_mut(&plan).expect("plan saved first").stations;
                     match stations.iter_mut().find(|s| s.step == step) {
@@ -710,4 +712,115 @@ fn declined_prs_are_not_asked_again_after_restart() {
     let mut again = r.restart();
     let fx = again.tick(t("10:00:00"));
     assert!(!jobs(&fx).iter().any(|j| matches!(j, Job::FillPrs { .. })));
+}
+
+fn taken_over_run() -> Run {
+    let mut r = Run::new(RestoredState::default());
+    approve(&mut r, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    ready(&mut r, "a");
+    launched(&mut r, "a", SessionKey::claude("S"));
+    let train = agent_of(&r.e.snapshot(), "a").id;
+    r.cmd(Command::TakeOver {
+        train,
+        force: false,
+        at: t("09:20:00"),
+    });
+    r.orch(OrchEvent::TakenOver { train });
+    r.tick(t("09:21:00"));
+    r
+}
+
+/// Owner 2026-12-21: a station taken over before a restart comes back Detached, not
+/// Failed, and observe follows its session; Retry asks for confirmation first.
+#[test]
+fn taken_over_station_comes_back_detached_and_retry_asks_first() {
+    let before = taken_over_run();
+    let rows = &before.persisted().plans[0].stations;
+    assert!(rows.iter().any(|r| r.step == "a" && r.taken_over));
+
+    let mut r = before.restart();
+    let s = r.e.snapshot();
+    let a = agent_by_session(&s, &SessionKey::claude("S"));
+    assert_eq!(a.state, TrainState::Detached);
+    assert_eq!(status(&r.e, "a"), StationStatus::Active);
+    let station = station_of(&s, "a");
+    assert!(failure_text(&s, station).is_none());
+
+    // Observe follows the session into the same train, which stays Detached.
+    let k = SessionKey::claude("S");
+    let trains = s.trains.len();
+    r.apply(Input::Event(Event::PromptStarted {
+        key: k.clone(),
+        title: "go on".into(),
+        at: t("10:00:00"),
+    }));
+    let s = r.e.snapshot();
+    assert_eq!(s.trains.len(), trains);
+    assert_eq!(s.trains[&a.id].state, TrainState::Detached);
+    assert_eq!(s.keep_awake.count, 1);
+    assert_eq!(r.e.deduped_events(), 0);
+
+    // Retry raises a confirmation and runs nothing yet.
+    let fx = r.cmd(Command::RetryStation {
+        station,
+        at: t("10:01:00"),
+    });
+    assert!(jobs(&fx).is_empty(), "{:?}", jobs(&fx));
+    let s = r.e.snapshot();
+    let confirm = s
+        .alerts
+        .iter()
+        .find(|al| al.is_open() && matches!(al.kind, AlertKind::ConfirmRetry { .. }))
+        .expect("a confirmation")
+        .clone();
+    assert_eq!(confirm.train, Some(a.id));
+    assert!(!confirm.kind.remote_answerable());
+    assert_eq!(
+        r.answer(&confirm.id, Choice::Options(vec![1]), t("10:01:30")),
+        AnswerOutcome::InvalidChoice
+    );
+    let n = r.fx.len();
+    assert_eq!(
+        r.answer(&confirm.id, Choice::Options(vec![0]), t("10:02:00")),
+        AnswerOutcome::Accepted
+    );
+    let js = jobs(&r.fx[n..]);
+    let [Job::Launch(spec)] = js.as_slice() else {
+        panic!("{js:?}")
+    };
+    assert_eq!(spec.resume, Some(k.clone()));
+    assert_eq!(spec.train, a.id);
+    let s = r.e.snapshot();
+    assert_eq!(s.trains[&a.id].state, TrainState::Working);
+    assert_eq!(status(&r.e, "a"), StationStatus::Active);
+    assert!(r.fx[n..].iter().any(|f| matches!(
+        f,
+        Effect::Persist(OwnerEvent::StationChanged { step, taken_over: false, .. }, _)
+            if step == "a"
+    )));
+
+    // Driven again: observe input for its session is deduped once more.
+    r.apply(Input::Event(Event::Activity {
+        key: k,
+        at: t("10:03:00"),
+    }));
+    assert_eq!(r.e.deduped_events(), 1);
+}
+
+#[test]
+fn a_plain_failed_station_retries_without_asking() {
+    let before = mid_run();
+    let mut r = before.restart();
+    let station = station_of(&r.e.snapshot(), "a");
+    let fx = r.cmd(Command::RetryStation {
+        station,
+        at: t("10:01:00"),
+    });
+    assert!(jobs(&fx).iter().any(|j| matches!(j, Job::Launch(_))));
+    assert!(
+        !r.e.snapshot()
+            .alerts
+            .iter()
+            .any(|a| matches!(a.kind, AlertKind::ConfirmRetry { .. }))
+    );
 }

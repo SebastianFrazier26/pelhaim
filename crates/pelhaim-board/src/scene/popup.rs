@@ -211,6 +211,15 @@ pub fn buttons(snap: &Snapshot, a: &Alert) -> Vec<PopupButton> {
             b('1', "Confirm", AlertButton::Option(0), ans),
             b('O', "Override…", AlertButton::Field, ans),
         ],
+        AlertKind::ConfirmRetry { station, .. } => {
+            let live = ans
+                && (station_is(snap, *station, StationStatus::Failed)
+                    || station_is(snap, *station, StationStatus::Active));
+            vec![
+                b('1', "Retry", AlertButton::Option(0), live),
+                b('N', "Not now", AlertButton::NotNow, true),
+            ]
+        }
         AlertKind::Failure { .. } => failed_station(a)
             .filter(|&st| station_is(snap, st, StationStatus::Failed))
             .map(|_| b('R', "Retry station", AlertButton::RetryStation, true))
@@ -385,7 +394,8 @@ fn content(
             | AlertKind::Signoff { .. }
             | AlertKind::GitApproval { .. }
             | AlertKind::Stopped { .. }
-            | AlertKind::ParkedDefault { .. },
+            | AlertKind::ParkedDefault { .. }
+            | AlertKind::ConfirmRetry { .. },
             None,
         ) => {
             rows.push(status("STATUS: WAITING ON YOU", p.wait));
@@ -579,7 +589,9 @@ fn content(
                 rows.push(Row::plain(f, p.label, Flow::List));
             }
         }
-        AlertKind::Stopped { summary, .. } => text_rows(&mut rows, summary, wc, p.label),
+        AlertKind::Stopped { summary, .. } | AlertKind::ConfirmRetry { summary, .. } => {
+            text_rows(&mut rows, summary, wc, p.label);
+        }
         AlertKind::ParkedDefault {
             question, default, ..
         } => {
