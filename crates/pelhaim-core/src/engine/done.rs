@@ -339,6 +339,7 @@ impl Engine {
         let train = st.train;
         self.set_status(plan, step, StationStatus::Done);
         self.set_agent_state(train, TrainState::Done);
+        self.end_process(train);
         if let (Some(h), false) = (estimate, by_owner) {
             let timing = StationTiming {
                 key: format!("plan:{}/{step}", plan.0),

@@ -94,6 +94,10 @@ pub enum Job {
     Stop {
         train: TrainId,
     },
+    /// The train's station is Done: its process is shut down (stdin closed, then signals).
+    EndProcess {
+        train: TrainId,
+    },
     OpenTerminal {
         cwd: PathBuf,
     },
@@ -197,6 +201,10 @@ pub enum OrchEvent {
     Stopped {
         train: TrainId,
         session_alive: bool,
+    },
+    /// After `EndProcess`: pelhaim runs no process for the train any more.
+    ProcessEnded {
+        train: TrainId,
     },
     /// A job the orchestrator could not carry out. `train` is set only when the failure
     /// leaves that train unable to run its turn, so its Active station fails.

@@ -240,7 +240,8 @@ fn train_of(job: &Job) -> Option<TrainId> {
         Job::Send { train, .. }
         | Job::ReplyPermission { train, .. }
         | Job::TakeOver { train, .. }
-        | Job::Stop { train } => Some(*train),
+        | Job::Stop { train }
+        | Job::EndProcess { train } => Some(*train),
         Job::Plan(_)
         | Job::EditPlan(_)
         | Job::PrepareWorktree(_)
@@ -368,6 +369,7 @@ async fn train_job(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, job: Job) {
             Some((h, ..)) => h.interrupt().await,
         },
         Job::TakeOver { train, force } => take_over(sh, ev, train, force).await,
+        Job::EndProcess { train } => end_process(sh, ev, train).await,
         other => other_job(sh.clone(), ev.clone(), other).await,
     }
 }
@@ -451,6 +453,19 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
         }
         Err(e) => job_failed(ev, "launch", Some(train), e.to_string()).await,
     }
+}
+
+/// The staged shutdown: stdin closed (Claude exits after its turn, Codex runs no more
+/// resumes), then SIGINT, then SIGKILL to the group. Its exit is reported as usual; the
+/// engine ignores it for a Done station.
+async fn end_process(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, train: TrainId) {
+    if let Some((handle, ..)) = sh.live(train) {
+        if let Err(e) = handle.shutdown(false).await {
+            return job_failed(ev, "stop the finished agent", None, e.to_string()).await;
+        }
+        lock(&sh.live).remove(&train);
+    }
+    send(ev, OrchEvent::ProcessEnded { train }).await;
 }
 
 /// Rulings 2026-11-25: the terminal opens only once the process is reaped, so two
@@ -622,7 +637,8 @@ async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
         | Job::Send { .. }
         | Job::ReplyPermission { .. }
         | Job::TakeOver { .. }
-        | Job::Stop { .. } => unreachable!("train jobs run on the train's lane"),
+        | Job::Stop { .. }
+        | Job::EndProcess { .. } => unreachable!("train jobs run on the train's lane"),
     }
 }
 

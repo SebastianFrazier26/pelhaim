@@ -1366,3 +1366,58 @@ fn declined_pull_request_pushes_nothing_and_is_logged() {
     let fx = tick(&mut e, t("10:05:00"));
     assert!(jobs(&fx).is_empty(), "never asked again: {:?}", jobs(&fx));
 }
+
+fn ends(fx: &[Effect]) -> Vec<TrainId> {
+    jobs(fx)
+        .into_iter()
+        .filter_map(|j| match j {
+            Job::EndProcess { train } => Some(train),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Owner 2026-12-21: once its station is Done (signed off where a sign-off is needed), the
+/// agent's process is stopped, once.
+#[test]
+fn done_station_stops_its_agent_process() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    assert_eq!(status(&e, "a"), StationStatus::Done);
+    assert_eq!(ends(&fx), [train]);
+    let v = e.version();
+    assert!(jobs(&orch(&mut e, OrchEvent::ProcessEnded { train })).is_empty());
+    assert!(e.version() > v);
+    assert!(ends(&tick(&mut e, t("10:01:00"))).is_empty());
+
+    let mut e = one(flagged(
+        "a",
+        "Lay the groundwork",
+        &[],
+        SignoffFlag::Decision,
+    ));
+    let train = agent(&e, "a");
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    assert_eq!(status(&e, "a"), StationStatus::AwaitingSignoff);
+    assert!(ends(&fx).is_empty(), "not before the sign-off");
+    let id = signoff(&e).id;
+    let (out, fx) = answer(&mut e, &id, Choice::Options(vec![0]));
+    assert_eq!(out, AnswerOutcome::Accepted);
+    assert_eq!(ends(&fx), [train]);
+}
+
+#[test]
+fn rejected_signoff_keeps_the_process() {
+    let mut e = one(flagged(
+        "a",
+        "Lay the groundwork",
+        &[],
+        SignoffFlag::Decision,
+    ));
+    finish(&mut e, "a", t("10:00:00"));
+    let id = signoff(&e).id;
+    let (_, fx) = answer(&mut e, &id, Choice::Text("add a test".into()));
+    assert!(ends(&fx).is_empty());
+    assert_eq!(sends(&fx).len(), 1);
+}

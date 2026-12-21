@@ -1353,3 +1353,50 @@ fn relaunch_stops_the_old_process_without_reporting_it() {
     assert_eq!(args[..2], ["exec", "resume"]);
     assert_eq!(args.last().map(String::as_str), Some("Try again"));
 }
+
+/// Owner 2026-12-21: a Done station's agent is shut down through the staged shutdown
+/// (stdin closed first), and the engine hears `ProcessEnded` once it is gone.
+#[test]
+fn end_process_closes_stdin_and_reports_process_ended() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": init("x")},
+            {"emit": text("done")},
+            {"emit": result("done")},
+        ]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(&rt, &mut rx, is_turn_ended);
+    let pid = launched_pid(&rig, "claude", 0);
+    assert!(alive(pid), "Claude idles between turns");
+
+    o.run(Job::EndProcess { train: TrainId(1) });
+    let events = until(&rt, &mut rx, |e| {
+        matches!(e, OrchEvent::ProcessEnded { .. })
+    });
+    assert_eq!(
+        events.last(),
+        Some(&OrchEvent::ProcessEnded { train: TrainId(1) })
+    );
+    assert!(
+        events.contains(&OrchEvent::Exited {
+            train: TrainId(1),
+            code: Some(0)
+        }),
+        "a clean exit on stdin EOF: {events:?}"
+    );
+    assert!(!alive(pid));
+    assert!(rig.fake_events("claude").iter().any(|e| e.contains("eof")));
+    assert!(o.handle(TrainId(1)).is_none());
+
+    // No process left: still reported, so the engine is never left waiting.
+    o.run(Job::EndProcess { train: TrainId(1) });
+    assert_eq!(
+        next(&rt, &mut rx),
+        OrchEvent::ProcessEnded { train: TrainId(1) }
+    );
+}

@@ -420,6 +420,7 @@ impl Engine {
                 train,
                 session_alive,
             } => self.owner_stopped(train, session_alive),
+            OrchEvent::ProcessEnded { train } => self.process_ended(train),
             OrchEvent::ChecksFinished {
                 station,
                 attempt,

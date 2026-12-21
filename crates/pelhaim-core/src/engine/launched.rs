@@ -31,6 +31,8 @@ pub(super) struct Agent {
     dormant: bool,
     /// Taken over: observe saw the owner's session start a turn and not yet end it.
     owner_turn: bool,
+    /// Its station is Done and the orchestrator reported its process gone.
+    ended: bool,
 }
 
 /// The owner's answer to a parked default.
@@ -160,6 +162,27 @@ impl Engine {
         self.agent(train).dormant = true;
     }
 
+    /// Owner 2026-12-21: a Done station's agent is stopped rather than left running until
+    /// pelhaim quits. A restored train never had a process here, and a taken-over one's
+    /// was shut down at take-over.
+    pub(super) fn end_process(&mut self, train: Option<TrainId>) {
+        let Some(t) = train.filter(|&t| self.drives(t)) else {
+            return;
+        };
+        if self.agents.get(&t).is_some_and(|a| a.dormant || a.ended) {
+            return;
+        }
+        self.effects.push(Effect::Job(Job::EndProcess { train: t }));
+    }
+
+    pub(super) fn process_ended(&mut self, train: TrainId) -> bool {
+        if !self.trains.contains_key(&train) {
+            return false;
+        }
+        self.agent(train).ended = true;
+        true
+    }
+
     pub(super) fn agent_reclaimed(&mut self, train: TrainId) {
         self.agent(train).owner_turn = false;
     }
@@ -185,6 +208,7 @@ impl Engine {
         a.in_turn = true;
         a.signalled = false;
         a.dormant = false;
+        a.ended = false;
         if let Some(label) = a.paused.take() {
             self.train_mut(train).label = label;
         }

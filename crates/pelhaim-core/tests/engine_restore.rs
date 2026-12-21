@@ -824,3 +824,38 @@ fn a_plain_failed_station_retries_without_asking() {
             .any(|a| matches!(a.kind, AlertKind::ConfirmRetry { .. }))
     );
 }
+
+/// A restored train has no process: signing off its station stops nothing.
+#[test]
+fn restored_signoff_stops_no_process() {
+    let mut r = Run::new(RestoredState::default());
+    let mut a = step("a", "Lay the groundwork", &[], 1.0);
+    a.signoff = vec![SignoffFlag::Decision];
+    approve(&mut r, vec![a]);
+    ready(&mut r, "a");
+    launched(&mut r, "a", SessionKey::claude("A"));
+    let station = station_of(&r.e.snapshot(), "a");
+    r.finish(station, t("09:40:00"));
+    assert_eq!(status(&r.e, "a"), StationStatus::AwaitingSignoff);
+
+    let mut r = r.restart();
+    let s = r.e.snapshot();
+    let alert = s
+        .alerts
+        .iter()
+        .find(|a| a.is_open() && matches!(a.kind, AlertKind::Signoff { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let n = r.fx.len();
+    assert_eq!(
+        r.answer(&alert, Choice::Options(vec![0]), t("10:00:00")),
+        AnswerOutcome::Accepted
+    );
+    assert_eq!(status(&r.e, "a"), StationStatus::Done);
+    assert!(
+        !jobs(&r.fx[n..])
+            .iter()
+            .any(|j| matches!(j, Job::EndProcess { .. }))
+    );
+}
