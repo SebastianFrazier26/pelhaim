@@ -141,6 +141,7 @@ impl Rig {
             exe: PathBuf::from("/nonexistent/pelhaim"),
             mcp_dir: self.mcp_dir.clone(),
             permission_args: auto_permission_args(),
+            env: Vec::new(),
             max_budget_usd: None,
         }
     }
@@ -292,6 +293,7 @@ fn claude_argv_exact() {
         exe: "/x/pelhaim".into(),
         mcp_dir: "/tmp/mcp".into(),
         permission_args: auto_permission_args(),
+        env: Vec::new(),
         max_budget_usd: None,
     };
     let mut sp = spec(Path::new("/w"));
@@ -346,6 +348,7 @@ fn claude_argv_resume_replaces_session_id() {
         exe: "/x/pelhaim".into(),
         mcp_dir: "/tmp/mcp".into(),
         permission_args: auto_permission_args(),
+        env: Vec::new(),
         max_budget_usd: None,
     };
     let mut sp = spec(Path::new("/w"));

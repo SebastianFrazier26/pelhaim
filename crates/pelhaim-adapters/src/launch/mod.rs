@@ -17,6 +17,20 @@ pub struct CodexLaunch {
     pub schema_dir: PathBuf,
     /// From `policy::codex_permission_args`, never assembled anywhere else.
     pub permission_args: Vec<String>,
+    /// Set (`Some`) or removed (`None`) on top of pelhaim's environment: the owner's
+    /// 2026-12-21 push block (`pelhaim::train_env`).
+    pub env: TrainEnv,
+}
+
+pub type TrainEnv = Vec<(String, Option<std::ffi::OsString>)>;
+
+pub(crate) fn apply_env(cmd: &mut tokio::process::Command, env: &TrainEnv) {
+    for (k, v) in env {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
 }
 
 pub struct ClaudeLaunch {
@@ -27,6 +41,7 @@ pub struct ClaudeLaunch {
     /// From `policy::claude_permission_args`, never assembled anywhere else.
     pub permission_args: Vec<String>,
     pub max_budget_usd: Option<f64>,
+    pub env: TrainEnv,
 }
 
 pub const CLOSE_GRACE: Duration = Duration::from_secs(10);

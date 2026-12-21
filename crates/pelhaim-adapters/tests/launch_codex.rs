@@ -134,6 +134,7 @@ impl Rig {
             bin: self.bin_dir.join("codex"),
             schema_dir: self.schema_dir.clone(),
             permission_args: self.permission_args.clone(),
+            env: Vec::new(),
         }
     }
 

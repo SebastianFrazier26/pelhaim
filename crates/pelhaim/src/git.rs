@@ -274,6 +274,23 @@ impl Git {
         })
     }
 
+    /// The repository's explicit `remote.<name>.pushurl` values (none when unset).
+    pub async fn push_urls(&self) -> Vec<String> {
+        self.git_ok(
+            &self.root,
+            ["config", "--get-regexp", r"^remote\..*\.pushurl$"],
+            "git config",
+        )
+        .await
+        .map(|out| {
+            out.lines()
+                .filter_map(|l| l.split_once(' ').map(|(_, v)| v.trim().to_string()))
+                .filter(|v| !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     async fn head_of(&self, branch: &str) -> io::Result<String> {
         let full = format!("refs/heads/{branch}^{{commit}}");
         let out = self

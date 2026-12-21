@@ -1644,3 +1644,124 @@ fn remove_worktree_job_keeps_branch_and_never_forces() {
     }
     assert!(paths[1].join("scratch.txt").exists(), "never forced");
 }
+
+/// Owner ruling 2026-12-21 (finding A): a train cannot push or open a pull request by itself,
+/// whatever form the command takes, while pelhaim's own approved push still works.
+#[test]
+fn trains_cannot_push_or_publish_but_an_approved_push_still_does() {
+    for tool in [Tool::Claude, Tool::Codex] {
+        let rig = Rig::new();
+        let rt = runtime();
+        let (mut o, mut rx) = rig.orchestrator(&rt);
+        let branch = format!("pelhaim/proj/schema-{}", 50);
+        o.run(Job::PrepareWorktree(pelhaim_core::WorktreeReq {
+            station: StationId(1),
+            project: "proj".into(),
+            branch: branch.clone(),
+            path_leaf: "schema-50".into(),
+            base: "main".into(),
+            merge: Vec::new(),
+        }));
+        let OrchEvent::WorktreeReady { path, .. } = next(&rt, &mut rx) else {
+            panic!("no worktree");
+        };
+        std::fs::write(path.join("a.txt"), "a\n").unwrap();
+        rig.git(&path, &["add", "a.txt"]);
+        rig.git(&path, &["commit", "-q", "-m", "Migrate the schema"]);
+        let origin = rig.root().join("origin.git");
+        // A remote with its own push URL, which `pushInsteadOf` alone would not rewrite.
+        rig.git(
+            &rig.repo,
+            &["remote", "add", "mirror", "https://example.invalid/m.git"],
+        );
+        rig.git(
+            &rig.repo,
+            &["config", "remote.mirror.pushurl", origin.to_str().unwrap()],
+        );
+
+        let out = rig.root().join(format!("attempts-{tool:?}.log"));
+        let o_path = origin.display().to_string();
+        let attempts = [
+            "git push origin HEAD:refs/heads/x1".to_string(),
+            "git -C . push origin HEAD:refs/heads/x2".to_string(),
+            "sh -c 'git push origin HEAD:refs/heads/x3'".to_string(),
+            "env git push origin HEAD:refs/heads/x4".to_string(),
+            format!("git push '{o_path}' HEAD:refs/heads/x5"),
+            "git push mirror HEAD:refs/heads/x6".to_string(),
+            "gh pr create --title t --body b".to_string(),
+            "env gh release create v1".to_string(),
+        ];
+        let script: String = attempts
+            .iter()
+            .map(|c| {
+                format!(
+                    "{c} >>'{0}' 2>&1; echo \"exit $?\" >>'{0}'\n",
+                    out.display()
+                )
+            })
+            .collect::<String>()
+            + &format!("echo done >>'{}'\n", out.display());
+        let steps = json!([
+            {"run": ["/bin/sh", "-c", script]},
+        ]);
+        rig.script("migrate-the-schema", steps);
+        let mut s = spec(&rig, 50, tool);
+        s.worktree = path.clone();
+        o.run(Job::Launch(s));
+        wait_until("the train's push attempts", || {
+            std::fs::read_to_string(&out).is_ok_and(|t| t.contains("done"))
+        });
+        let log = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(log.matches("exit 0").count(), 0, "{tool:?}: {log}");
+        assert!(log.contains("pelhaim-push-blocked"), "{log}");
+        assert_eq!(
+            rig.git(&origin, &["for-each-ref", "--format=%(refname)"]),
+            "",
+            "{tool:?}: nothing reached origin"
+        );
+        assert!(rig.log("argv-gh.log").is_empty(), "{tool:?}: gh never ran");
+        o.run(Job::Stop { train: TrainId(50) });
+
+        // pelhaim's own approved push runs with pelhaim's environment.
+        o.run(Job::FillPrs {
+            alert_key: "git:1:a".into(),
+            project: "proj".into(),
+            prs: vec![pelhaim_core::PrSpec {
+                branch: branch.clone(),
+                base: "main".into(),
+                title: "Migrate the schema".into(),
+                body: "b".into(),
+                commits: Vec::new(),
+                diffstat: String::new(),
+                head: String::new(),
+            }],
+        });
+        let prs = loop {
+            match next(&rt, &mut rx) {
+                OrchEvent::PrsFilled { prs, .. } => break prs,
+                OrchEvent::PrsFillFailed { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        };
+        o.run(Job::PushAndOpenPrs {
+            alert: pelhaim_core::AlertId("git:1:a".into()),
+            project: "proj".into(),
+            prs,
+        });
+        loop {
+            match next(&rt, &mut rx) {
+                OrchEvent::PrsOpened { urls, .. } => {
+                    assert_eq!(urls.len(), 1);
+                    break;
+                }
+                OrchEvent::PushFailed { reason, .. } => panic!("{tool:?}: {reason}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            rig.git(&origin, &["for-each-ref", "--format=%(refname)"]),
+            format!("refs/heads/{branch}")
+        );
+        drop(o);
+    }
+}

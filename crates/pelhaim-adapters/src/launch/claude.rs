@@ -623,6 +623,7 @@ pub async fn spawn_claude(
     write_mcp_config(&l.mcp_dir, &l.exe, station, spec.park_allowed)?;
 
     let mut cmd = Command::new(&l.bin);
+    super::apply_env(&mut cmd, &l.env);
     cmd.args(&argv)
         .current_dir(&spec.worktree)
         .stdin(Stdio::piped())

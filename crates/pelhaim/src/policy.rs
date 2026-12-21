@@ -1,11 +1,15 @@
 use crate::config::{ApprovalCfg, Config, Rule};
 
 /// Hard denies on every launched Claude, whatever the policy says: push, PRs and
-/// merges go only through pelhaim's own owner-approved flow (§7.8).
+/// merges go only through pelhaim's own owner-approved flow (§7.8). A second layer since
+/// 2026-12-21: the train's environment (`train_env`) is what actually stops a push, since a
+/// pattern misses forms such as `sh -c 'git push'`. Every `gh` command is denied: inside a
+/// train it has no credentials anyway.
 pub const CLAUDE_DISALLOWED: &[&str] = &[
     "Bash(git push *)",
-    "Bash(gh pr *)",
-    "Bash(gh api *)",
+    "Bash(git -C * push *)",
+    "Bash(env git push *)",
+    "Bash(gh *)",
     "Bash(git merge *)",
 ];
 
