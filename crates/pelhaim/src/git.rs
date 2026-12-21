@@ -17,6 +17,8 @@ const ERROR_LINE_MAX: usize = 200;
 /// The name `moved` reports when the root's `git status --porcelain` changed.
 pub const ROOT_WORKING_TREE: &str = "working tree";
 
+const REMOTES: &str = "refs/remotes/";
+
 pub struct Git {
     pub root: PathBuf,
     pub base_branch: String,
@@ -163,17 +165,14 @@ impl Git {
         }
     }
 
+    /// Remote-tracking refs are left out (owner, 2026-12-21): an approved push moves them
+    /// while another station runs, which is no violation.
     pub async fn snapshot(&self) -> io::Result<RefSnapshot> {
         let base = format!("refs/heads/{}", self.base_branch);
         let listed = self
             .git_ok(
                 &self.root,
-                [
-                    "for-each-ref",
-                    "--format=%(refname) %(objectname)",
-                    &base,
-                    "refs/remotes",
-                ],
+                ["for-each-ref", "--format=%(refname) %(objectname)", &base],
                 "git for-each-ref",
             )
             .await
@@ -181,7 +180,7 @@ impl Git {
         let refs = listed
             .lines()
             .filter_map(|l| l.split_once(' '))
-            .filter(|(name, _)| *name == base || name.starts_with("refs/remotes/"))
+            .filter(|(name, _)| *name == base)
             .map(|(name, sha)| (name.to_string(), sha.to_string()))
             .collect();
         // `--no-optional-locks`: a status refresh must not take the index lock from
@@ -203,7 +202,13 @@ impl Git {
 
     pub async fn moved(&self, before: &RefSnapshot) -> io::Result<Vec<String>> {
         let now = self.snapshot().await?;
-        let names: BTreeSet<&String> = before.refs.keys().chain(now.refs.keys()).collect();
+        // A snapshot stored before 2026-12-21 still lists remote-tracking refs.
+        let names: BTreeSet<&String> = before
+            .refs
+            .keys()
+            .chain(now.refs.keys())
+            .filter(|n| !n.starts_with(REMOTES))
+            .collect();
         let mut moved: Vec<String> = names
             .into_iter()
             .filter(|n| before.refs.get(*n) != now.refs.get(*n))

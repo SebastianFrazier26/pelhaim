@@ -489,14 +489,54 @@ async fn moved_detects_commit_on_base_and_dirty_root() {
     let before = git.snapshot().await.unwrap();
     std::fs::write(root.join("stray.txt"), "dirty\n").unwrap();
     assert_eq!(git.moved(&before).await.unwrap(), ["working tree"]);
+}
 
-    let before = git.snapshot().await.unwrap();
+/// Owner, 2026-12-21: an approved push while another station runs moves remote-tracking
+/// refs only, and must not raise a "refs moved" violation.
+#[tokio::test]
+async fn remote_tracking_refs_never_count_as_moved() {
+    let s = Sandbox::new();
+    let root = s.repo("proj", "main");
+    let origin = s.path().join("origin.git");
+    s.git(
+        s.path(),
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    s.git(
+        &root,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    s.git(&root, &["push", "-q", "origin", "main"]);
+    let git = s.git_for(&root, "main");
+    let (_, before) = ready(git.prepare(&req("s1-1", "main", &[]), &s.wt_root()).await);
+    assert_eq!(before.refs.keys().collect::<Vec<_>>(), ["refs/heads/main"]);
+
+    let (other, _) = ready(git.prepare(&req("s2-2", "main", &[]), &s.wt_root()).await);
+    s.commit(&other, "b.txt", "b\n", "the other station's work");
+    s.git(&root, &["push", "-q", "-u", "origin", "pelhaim/demo/s2-2"]);
     let head = s.rev(&root, "HEAD");
     s.git(&root, &["update-ref", "refs/remotes/origin/main", &head]);
-    assert_eq!(
-        git.moved(&before).await.unwrap(),
-        ["refs/remotes/origin/main"]
-    );
+    let tracking = [
+        "show-ref",
+        "--verify",
+        "--quiet",
+        "refs/remotes/origin/pelhaim/demo/s2-2",
+    ];
+    assert!(s.run(&root, &tracking).status.success());
+    assert_eq!(git.moved(&before).await.unwrap(), Vec::<String>::new());
+
+    // A snapshot stored before remote-tracking refs were left out.
+    let mut stored = before.clone();
+    stored
+        .refs
+        .insert("refs/remotes/origin/main".into(), "0".repeat(40));
+    stored
+        .refs
+        .insert("refs/remotes/origin/gone".into(), "0".repeat(40));
+    assert_eq!(git.moved(&stored).await.unwrap(), Vec::<String>::new());
+
+    s.commit(&root, "base.txt", "b\n", "someone committed on main");
+    assert_eq!(git.moved(&stored).await.unwrap(), ["refs/heads/main"]);
 }
 
 #[tokio::test]
