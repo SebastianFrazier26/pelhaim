@@ -120,7 +120,6 @@ pub enum FlagReason {
 pub const DESIGN_KEYWORDS: &[&str] = &[
     "architecture",
     "design",
-    "library",
     "framework",
     "approach",
     "data model",
@@ -149,6 +148,11 @@ pub const SECURITY_KEYWORDS: &[&str] = &[
 ];
 pub const MERGE_KEYWORDS: &[&str] = &["push", "merge", "pull request", "pr"];
 pub const PROD_KEYWORDS: &[&str] = &["deploy", "release", "prod", "production"];
+/// A design, merge or prod keyword is ignored when one of these is among the `NEGATION_REACH`
+/// words before it in the same clause ("no push", "do not deploy or push"); `n't` reads as
+/// `not`. Security keywords ignore negation: "without auth" is itself a security choice.
+pub const NEGATIONS: &[&str] = &["no", "not", "never", "without", "nor"];
+pub const NEGATION_REACH: usize = 3;
 
 fn valid_step_id(id: &str) -> bool {
     !id.is_empty()
@@ -285,27 +289,38 @@ pub fn derive_flags(step: &PlanStep) -> Vec<(SignoffFlag, FlagReason)> {
         found.push((SignoffFlag::Security, FlagReason::SecurityField));
     }
     if !step.keyword_override {
-        let words = words(&format!("{} {}", step.title, step.detail));
+        let clauses = clauses(&format!("{}\n{}", step.title, step.detail));
         let groups: [KeywordGroup; 4] = [
             (
                 DESIGN_KEYWORDS,
                 SignoffFlag::Decision,
                 FlagReason::DesignKeyword,
+                true,
             ),
             (
                 SECURITY_KEYWORDS,
                 SignoffFlag::Security,
                 FlagReason::SecurityKeyword,
+                false,
             ),
             (
                 MERGE_KEYWORDS,
                 SignoffFlag::Merge,
                 FlagReason::ActionKeyword,
+                true,
             ),
-            (PROD_KEYWORDS, SignoffFlag::Prod, FlagReason::ActionKeyword),
+            (
+                PROD_KEYWORDS,
+                SignoffFlag::Prod,
+                FlagReason::ActionKeyword,
+                true,
+            ),
         ];
-        for (keywords, flag, reason) in groups {
-            if let Some(k) = keywords.iter().find(|k| contains_phrase(&words, k)) {
+        for (keywords, flag, reason, negatable) in groups {
+            if let Some(k) = keywords
+                .iter()
+                .find(|k| clauses.iter().any(|c| contains_phrase(c, k, negatable)))
+            {
                 found.push((flag, reason((*k).to_string())));
             }
         }
@@ -323,7 +338,20 @@ type KeywordGroup = (
     &'static [&'static str],
     SignoffFlag,
     fn(String) -> FlagReason,
+    bool,
 );
+
+/// Clauses end at sentence and list punctuation, so "No tests. Deploy" still flags `deploy`.
+fn clauses(text: &str) -> Vec<Vec<String>> {
+    let text = text
+        .to_ascii_lowercase()
+        .replace("n't", " not")
+        .replace("n\u{2019}t", " not");
+    text.split(['.', ',', ';', ':', '!', '?', '(', ')', '\n'])
+        .map(words)
+        .filter(|w| !w.is_empty())
+        .collect()
+}
 
 fn words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_ascii_alphanumeric())
@@ -332,11 +360,15 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn contains_phrase(words: &[String], phrase: &str) -> bool {
+fn contains_phrase(words: &[String], phrase: &str, negatable: bool) -> bool {
     let want: Vec<&str> = phrase.split(' ').collect();
-    words
-        .windows(want.len())
-        .any(|w| w.iter().zip(&want).all(|(a, b)| a == b))
+    words.windows(want.len()).enumerate().any(|(i, w)| {
+        w.iter().zip(&want).all(|(a, b)| a == b)
+            && !(negatable
+                && words[i.saturating_sub(NEGATION_REACH)..i]
+                    .iter()
+                    .any(|p| NEGATIONS.contains(&p.as_str())))
+    })
 }
 
 pub fn apply_derived_flags(plan: &mut Plan) -> BTreeMap<String, Vec<(SignoffFlag, FlagReason)>> {

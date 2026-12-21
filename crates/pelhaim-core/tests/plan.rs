@@ -424,3 +424,58 @@ proptest! {
         prop_assert_eq!(seen, live);
     }
 }
+
+#[test]
+fn library_is_not_a_design_keyword() {
+    assert!(derive_flags(&titled("Add the library crate")).is_empty());
+}
+
+#[test]
+fn negated_keywords_do_not_flag() {
+    for title in [
+        "Fix the parser, no push",
+        "Refactor without merge",
+        "Refactor without merging",
+        "Do not deploy",
+        "Don't deploy or push yet",
+        "DON\u{2019}T PUSH",
+        "Never release this",
+        "No new dependency",
+    ] {
+        assert!(derive_flags(&titled(title)).is_empty(), "{title}");
+    }
+}
+
+#[test]
+fn negation_stops_at_clause_end_and_reach() {
+    assert_eq!(
+        derive_flags(&titled("No tests. Deploy to production")),
+        vec![(
+            SignoffFlag::Prod,
+            FlagReason::ActionKeyword("deploy".into())
+        )]
+    );
+    assert_eq!(
+        derive_flags(&titled("No changes to the docs and then push")),
+        vec![(SignoffFlag::Merge, FlagReason::ActionKeyword("push".into()))]
+    );
+    let s = PlanStep {
+        detail: "do not push".into(),
+        ..titled("Open PR")
+    };
+    assert_eq!(
+        derive_flags(&s),
+        vec![(SignoffFlag::Merge, FlagReason::ActionKeyword("pr".into()))]
+    );
+}
+
+#[test]
+fn negation_never_hides_a_security_keyword() {
+    assert_eq!(
+        derive_flags(&titled("Serve the endpoint without auth")),
+        vec![(
+            SignoffFlag::Security,
+            FlagReason::SecurityKeyword("auth".into())
+        )]
+    );
+}
