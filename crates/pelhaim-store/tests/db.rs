@@ -752,3 +752,100 @@ fn data_folder_and_database_are_private() {
     Store::open(&db).unwrap();
     assert_eq!(mode(&db), 0o600, "an existing database is narrowed");
 }
+
+fn v2_file(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(V1_SQL).unwrap();
+    conn.execute_batch(V2_SQL).unwrap();
+    seed_v1_rows(&conn);
+}
+
+/// Review finding C (2026-12-21): the file as it was is kept before an upgrade, and an
+/// existing backup is never overwritten.
+#[test]
+fn upgrade_keeps_a_backup_of_the_old_schema_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v2_file(&path);
+    let bak = pelhaim_store::backup_path(&path, 2);
+    assert_eq!(bak, dir.path().join("pelhaim.db.schema2.bak"));
+    Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 3);
+    assert_eq!(user_version(&bak), 2, "the backup is the old schema");
+    let n: i64 = Connection::open(&bak)
+        .unwrap()
+        .query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "with the old rows");
+
+    // A second v2 file upgraded beside it leaves the first backup alone.
+    std::fs::remove_file(&path).unwrap();
+    for s in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", path.display()));
+    }
+    std::fs::write(&bak, b"kept").unwrap();
+    v2_file(&path);
+    Store::open(&path).unwrap();
+    assert_eq!(std::fs::read(&bak).unwrap(), b"kept");
+}
+
+#[test]
+fn a_fresh_database_makes_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    Store::open(&path).unwrap();
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
+            .count(),
+        0
+    );
+}
+
+/// Review finding C (2026-12-21): read-only commands never upgrade the store.
+#[test]
+fn read_only_open_reports_needs_upgrade_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v2_file(&path);
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_read_only(&path).err().expect("refused");
+    assert!(
+        matches!(err, pelhaim_store::StoreError::NeedsUpgrade(2)),
+        "{err}"
+    );
+    assert!(err.to_string().contains("needs an upgrade"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!pelhaim_store::backup_path(&path, 2).exists());
+
+    Store::open(&path).unwrap();
+    let s = Store::open_read_only(&path).unwrap();
+    assert_eq!(s.load().unwrap().decisions.len(), 1);
+    assert!(Store::open_read_only(&dir.path().join("missing.db")).is_err());
+}
+
+/// Review finding C (2026-12-21): one pelhaim per data folder; a crash's leftover lock file
+/// does not block the next start.
+#[test]
+fn data_folder_lock_is_exclusive_and_stale_files_are_taken_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let lock = pelhaim_store::lock_data_dir(&data).unwrap();
+    let pid = std::process::id().to_string();
+    assert_eq!(std::fs::read_to_string(lock.path()).unwrap(), pid);
+    let err = pelhaim_store::lock_data_dir(&data).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("another pelhaim") && msg.contains(&format!("pid {pid}")),
+        "{msg}"
+    );
+    drop(lock);
+    let again = pelhaim_store::lock_data_dir(&data).unwrap();
+    drop(again);
+
+    std::fs::write(data.join(pelhaim_store::lock::LOCK_FILE), "999999").unwrap();
+    let taken = pelhaim_store::lock_data_dir(&data).unwrap();
+    assert_eq!(std::fs::read_to_string(taken.path()).unwrap(), pid);
+}
