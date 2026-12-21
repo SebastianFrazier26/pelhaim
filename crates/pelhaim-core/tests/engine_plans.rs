@@ -1166,3 +1166,56 @@ fn plan_done_when_all_stations_done() {
     assert_eq!(s.plans[&plan].plan.status, PlanStatus::Done);
     assert_eq!(agents(&s)[0].state, TrainState::Done);
 }
+
+fn invalid_edit(e: &mut Engine, plan: PlanId) {
+    orch(
+        e,
+        OrchEvent::PlanEditInvalid {
+            plan,
+            errors: vec![(Some(3), "estimate_hours must be a number".into())],
+        },
+    );
+    assert_eq!(failures(&e.snapshot()).len(), 1);
+}
+
+/// Live run 2026-12-21: a valid save after an invalid one left "Plan edit not applied"
+/// open. A valid save, an approval or a discard closes it.
+#[test]
+fn plan_edit_failure_closes_on_valid_save_approve_or_discard() {
+    let mut e = eng();
+    let (plan, _) = draft(&mut e, plan4());
+    invalid_edit(&mut e, plan);
+    orch(
+        &mut e,
+        OrchEvent::PlanEdited {
+            plan,
+            revision: 1,
+            steps: plan4(),
+        },
+    );
+    assert!(failures(&e.snapshot()).is_empty(), "a valid save closes it");
+
+    invalid_edit(&mut e, plan);
+    let alert = e
+        .snapshot()
+        .alerts
+        .iter()
+        .find(|a| a.is_open() && matches!(a.kind, AlertKind::PlanReview { .. }))
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        answer(&mut e, &alert, Choice::Options(vec![0])).0,
+        AnswerOutcome::Accepted
+    );
+    assert!(failures(&e.snapshot()).is_empty(), "approving closes it");
+
+    let mut e = eng();
+    let (plan, alert) = draft(&mut e, plan4());
+    invalid_edit(&mut e, plan);
+    assert_eq!(
+        answer(&mut e, &alert, Choice::Options(vec![1])).0,
+        AnswerOutcome::Accepted
+    );
+    assert!(failures(&e.snapshot()).is_empty(), "discarding closes it");
+}

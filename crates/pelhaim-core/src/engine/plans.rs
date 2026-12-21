@@ -385,7 +385,7 @@ impl Engine {
                     })
                     .collect();
                 self.raise_failure(
-                    AlertId(format!("plan-edit:{}", plan.0)),
+                    edit_failure_id(plan),
                     None,
                     LineKey::Dispatch,
                     format!("Plan edit not applied:\n{}", lines.join("\n")),
@@ -537,8 +537,11 @@ impl Engine {
         ps.derived = derived;
         ps.errors = plan_errors(&ps.plan);
         self.rebuild_stations(id);
+        let failure = edit_failure_id(id);
         self.expire_where(|a| {
-            a.is_open() && matches!(a.kind, AlertKind::PlanReview { plan, .. } if plan == id)
+            a.is_open()
+                && (a.id == failure
+                    || matches!(a.kind, AlertKind::PlanReview { plan, .. } if plan == id))
         });
         self.raise_review(id);
     }
@@ -643,6 +646,10 @@ impl Engine {
         origin: Origin,
         at: Ts,
     ) {
+        if matches!(act, ReviewAnswer::Approve | ReviewAnswer::Discard) {
+            let failure = edit_failure_id(id);
+            self.expire_where(|a| a.id == failure && a.is_open());
+        }
         match act {
             ReviewAnswer::Approve => {
                 let ps = self.plans.get_mut(&id).expect("plan");
@@ -1938,6 +1945,10 @@ fn plan_errors(plan: &Plan) -> Vec<String> {
         .iter()
         .map(ToString::to_string)
         .collect()
+}
+
+fn edit_failure_id(plan: PlanId) -> AlertId {
+    AlertId(format!("plan-edit:{}", plan.0))
 }
 
 fn send_refused_id(train: TrainId) -> AlertId {
