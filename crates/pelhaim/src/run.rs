@@ -96,10 +96,10 @@ pub fn app_options(cfg: &Config) -> AppOptions {
 
 pub fn init_tracing(env: &dyn Env) -> anyhow::Result<()> {
     let dir = Config::data_dir(env).join("logs");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    pelhaim_store::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("pelhaim.log");
+    pelhaim_store::private_file(&path).with_context(|| format!("opening {}", path.display()))?;
     let file = std::fs::OpenOptions::new()
-        .create(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;

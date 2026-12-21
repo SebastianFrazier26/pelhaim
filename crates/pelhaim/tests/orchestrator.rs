@@ -148,6 +148,25 @@ impl Rig {
             &repo,
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
+        // `gh pr create --repo` comes from this URL; git's `insteadOf` sends pushes to the
+        // local bare repo.
+        rig_git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/demo/proj.git",
+            ],
+        );
+        rig_git(
+            &repo,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                "https://github.com/demo/proj.git",
+            ],
+        );
 
         let data = root.join("data");
         let mut cfg = Config::default();
@@ -1331,7 +1350,11 @@ fn git_jobs_prepare_fill_and_push_only_the_train_branch() {
     let gh = rig.log("argv-gh.log");
     assert_eq!(gh.len(), 1);
     let args: Vec<String> = serde_json::from_value(gh[0]["argv"].clone()).unwrap();
-    assert!(args.windows(2).any(|w| w == ["--base", "main"]), "{args:?}");
+    assert!(args.iter().any(|a| a == "--base=main"), "{args:?}");
+    assert!(
+        args.iter().any(|a| a == "--repo=github.com/demo/proj"),
+        "{args:?}"
+    );
     assert!(!args.iter().any(|a| a == "merge"), "{args:?}");
 
     // A push of the base branch itself is refused, and reported, never attempted.

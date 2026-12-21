@@ -95,6 +95,35 @@ impl From<chrono::ParseError> for StoreError {
 
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Review finding G (2026-12-21): the data folder holds decisions, alert text and plans, so
+/// folders pelhaim creates are the owner's only (0700). An existing folder is left as it is.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Creates `path` 0600 if missing, and narrows it to 0600 if it exists.
+pub fn private_file(path: &Path) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?;
+    restrict(path)
+}
+
+fn restrict(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// Owner events plus their projections. Observe-derived state is never
 /// stored; it is rebuilt from the session files on disk.
 pub struct Store {
@@ -104,14 +133,20 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            private_dir(parent)?;
         }
+        private_file(path)?;
         let mut conn = Connection::open(path)?;
         // WAL lets `pelhaim decisions` or `--headless` read while the board writes;
         // the timeout is set explicitly because rusqlite's 5 s default may change.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         migrate(&mut conn)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            restrict(Path::new(&p))?;
+        }
         Ok(Store { conn })
     }
 

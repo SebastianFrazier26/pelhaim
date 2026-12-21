@@ -720,3 +720,35 @@ fn rebuild_projections_includes_plans() {
     s.rebuild_projections().unwrap();
     assert_eq!(s.load().unwrap(), before);
 }
+
+/// Review finding G (2026-12-21): a new data folder is 0700 and the database files 0600; an
+/// existing database is narrowed to 0600.
+#[cfg(unix)]
+#[test]
+fn data_folder_and_database_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let db = data.join("pelhaim.db");
+    let mut s = Store::open(&db).unwrap();
+    s.append(
+        &OwnerEvent::Dismissed {
+            alert: AlertId("a".into()),
+        },
+        t(1),
+    )
+    .unwrap();
+    assert_eq!(mode(&data), 0o700);
+    assert_eq!(mode(&db), 0o600);
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        if p.exists() {
+            assert_eq!(mode(&p), 0o600, "{suffix}");
+        }
+    }
+    drop(s);
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    Store::open(&db).unwrap();
+    assert_eq!(mode(&db), 0o600, "an existing database is narrowed");
+}
