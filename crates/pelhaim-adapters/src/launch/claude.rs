@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use pelhaim_core::{
-    Event, LaunchSpec, OrchEvent, SessionKey, Signal, TrainId, Ts, format_train_number,
-    sanitize_line, truncate_chars,
+    Event, LaunchSpec, OrchEvent, PUSH_BLOCKED_MARK, SessionKey, Signal, TrainId, Ts,
+    format_train_number, sanitize_line,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,7 +21,10 @@ use crate::observe::{milestones, transcript_tail};
 
 const STEP_COMPLETE: &str = "mcp__pelhaim__step_complete";
 const PARK_DECISION: &str = "mcp__pelhaim__park_decision";
-const SUMMARY_MAX: usize = 120;
+const REQUEST_PUSH: &str = "mcp__pelhaim__request_push";
+/// Review finding F (2026-12-21): the owner sees the whole command before allowing it. Past
+/// this the alert says how much is hidden, so a cut is never silent.
+pub const SUMMARY_MAX: usize = 20_000;
 const DENY_MESSAGE: &str = "The owner denied this in pelhaim.";
 
 /// S1/S5/S9 and the 2026-11-25 rulings. Only flags confirmed in the spike appear here; the
@@ -58,6 +61,7 @@ pub fn claude_argv(
         "--strict-mcp-config".into(),
         "--allowedTools".into(),
         STEP_COMPLETE.into(),
+        REQUEST_PUSH.into(),
     ]);
     if spec.park_allowed {
         argv.push(PARK_DECISION.into());
@@ -325,12 +329,23 @@ impl ClaudeStreamParser {
                 default: string("default")?,
                 why: string("why")?,
             }),
+            REQUEST_PUSH => Some(Signal::RequestPush {
+                reason: string("reason")?,
+            }),
             _ => None,
         }
     }
 
     fn user(&mut self, record: &Value, now: Ts) -> Vec<OrchEvent> {
-        record
+        let blocked = record
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|b| str_of(b, "type") == Some("tool_result"))
+            .any(|b| result_text(b).contains(PUSH_BLOCKED_MARK));
+        let mut out: Vec<OrchEvent> = record
             .get("message")
             .and_then(|m| m.get("content"))
             .and_then(Value::as_array)
@@ -346,7 +361,11 @@ impl ClaudeStreamParser {
                     at: now,
                 })
             })
-            .collect()
+            .collect();
+        if blocked {
+            out.push(OrchEvent::PushBlocked { train: self.train });
+        }
+        out
     }
 
     fn result(&mut self, record: &Value) -> Vec<OrchEvent> {
@@ -397,8 +416,9 @@ impl ClaudeStreamParser {
     }
 }
 
-/// One line for the alert: the field that says what the tool will touch, never a whole
-/// input (a `Write` carries file contents).
+/// The field that says what the tool will touch, never a whole input (a `Write` carries file
+/// contents). Line breaks are kept, each line sanitised, so a multi-line command reads as it
+/// will run.
 fn summarize(input: &Value) -> String {
     let picked = ["command", "file_path", "path", "url", "pattern", "query"]
         .iter()
@@ -410,7 +430,34 @@ fn summarize(input: &Value) -> String {
                 .and_then(|q| str_of(q, "question"))
         })
         .unwrap_or_default();
-    truncate_chars(&sanitize_line(picked), SUMMARY_MAX)
+    let clean: String = picked
+        .lines()
+        .map(sanitize_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let n = clean.chars().count();
+    if n <= SUMMARY_MAX {
+        return clean;
+    }
+    let mut out: String = clean.chars().take(SUMMARY_MAX).collect();
+    out.push_str(&format!(
+        "\n[{} more characters not shown: answer No if you need to see them]",
+        n - SUMMARY_MAX
+    ));
+    out
+}
+
+/// A tool result's text: a string, or the text blocks of a list.
+fn result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| str_of(p, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -606,6 +653,7 @@ pub async fn spawn_claude(
     write_mcp_config(&l.mcp_dir, &l.exe, station, spec.park_allowed)?;
 
     let mut cmd = Command::new(&l.bin);
+    super::apply_env(&mut cmd, &l.env);
     cmd.args(&argv)
         .current_dir(&spec.worktree)
         .stdin(Stdio::piped())

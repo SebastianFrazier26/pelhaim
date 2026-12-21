@@ -134,6 +134,7 @@ impl Rig {
             bin: self.bin_dir.join("codex"),
             schema_dir: self.schema_dir.clone(),
             permission_args: self.permission_args.clone(),
+            env: Vec::new(),
         }
     }
 
@@ -994,4 +995,26 @@ async fn cleared_closing_mark_restores_codex_exit_reporting() {
             code: Some(0)
         })
     );
+}
+
+/// Owner ruling 2026-12-21: a command whose output carries the block's mark is reported.
+#[test]
+fn parser_reports_a_blocked_push() {
+    let done = |id: &str, out: &str| {
+        json!({"type":"item.completed","item":{"id":id,"type":"command_execution",
+            "command":"git push","aggregated_output":out,"exit_code":128,"status":"failed"}})
+        .to_string()
+    };
+    let events = parse(&[
+        done(
+            "item_1",
+            "fatal: '/dev/null/pelhaim-push-blocked/x' does not appear",
+        ),
+        done("item_2", "Everything up-to-date"),
+    ]);
+    let blocked: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, OrchEvent::PushBlocked { train } if *train == TrainId(9)))
+        .collect();
+    assert_eq!(blocked.len(), 1, "{events:?}");
 }

@@ -241,7 +241,24 @@ fn signal_schema_is_valid_json() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["step_complete", "ask", "park"]);
+    assert_eq!(kinds, ["step_complete", "ask", "park", "request_push"]);
     let notes = &schema["properties"]["notes"]["type"];
     assert_eq!(notes, &serde_json::json!(["string", "null"]));
+}
+
+/// Owner ruling 2026-12-21: a Codex train asks for a push with its final message.
+#[test]
+fn request_push_signal_parses_and_needs_its_reason() {
+    assert_eq!(
+        parse_signal(r#"{"pelhaim":"request_push","reason":"reviewer asked"}"#),
+        Some(Signal::RequestPush {
+            reason: "reviewer asked".into()
+        })
+    );
+    assert_eq!(parse_signal(r#"{"pelhaim":"request_push"}"#), None);
+    assert_eq!(
+        parse_signal(r#"{"pelhaim":"request_push","reason":"x","summary":"y"}"#),
+        None,
+        "no fields of other kinds"
+    );
 }

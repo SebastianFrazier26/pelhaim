@@ -176,6 +176,25 @@ impl Base {
             &repo,
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
+        // `gh pr create --repo` comes from this URL; git's `insteadOf` sends pushes to the
+        // local bare repo.
+        self.git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/demo/proj.git",
+            ],
+        );
+        self.git(
+            &repo,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                "https://github.com/demo/proj.git",
+            ],
+        );
         self.git(&repo, &["push", "-q", "origin", "main"]);
         (repo, origin)
     }
@@ -1199,7 +1218,13 @@ fn m2_done_when_with_fakes() {
     let bases: Vec<(String, String)> = gh
         .iter()
         .map(|a| {
-            let at = |f: &str| a[a.iter().position(|x| x == f).unwrap() + 1].clone();
+            let at = |f: &str| {
+                a.iter()
+                    .find_map(|x| x.strip_prefix(&format!("{f}=")))
+                    .unwrap()
+                    .to_string()
+            };
+            assert_eq!(at("--repo"), "github.com/demo/proj");
             (at("--head"), at("--base"))
         })
         .collect();

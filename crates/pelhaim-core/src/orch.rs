@@ -210,6 +210,11 @@ pub enum OrchEvent {
         alert: AlertId,
         reason: String,
     },
+    /// A train's own push or `gh` attempt hit the 2026-12-21 block (its tool output carried
+    /// `PUSH_BLOCKED_MARK`).
+    PushBlocked {
+        train: TrainId,
+    },
     TakenOver {
         train: TrainId,
     },
@@ -272,6 +277,9 @@ impl RetryableJob {
     }
 }
 
+/// In every refusal the train push block produces (`pelhaim::train_env`).
+pub const PUSH_BLOCKED_MARK: &str = "pelhaim-push-blocked";
+
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Signal {
     StepComplete {
@@ -286,6 +294,11 @@ pub enum Signal {
         question: String,
         default: String,
         why: String,
+    },
+    /// Owner ruling 2026-12-21: the only way a train gets its branch pushed or a pull request
+    /// opened outside the end-of-plan flow. It raises the same Approve / Decline popup.
+    RequestPush {
+        reason: String,
     },
 }
 
@@ -312,6 +325,10 @@ pub struct PrSpec {
     pub body: String,
     pub commits: Vec<String>,
     pub diffstat: String,
+    /// The branch's commit when the details were filled: what the owner reviews, and the
+    /// only thing an approved push sends (review finding D, 2026-12-21).
+    #[serde(default)]
+    pub head: String,
 }
 
 #[cfg(test)]

@@ -141,6 +141,7 @@ impl Rig {
             exe: PathBuf::from("/nonexistent/pelhaim"),
             mcp_dir: self.mcp_dir.clone(),
             permission_args: auto_permission_args(),
+            env: Vec::new(),
             max_budget_usd: None,
         }
     }
@@ -292,6 +293,7 @@ fn claude_argv_exact() {
         exe: "/x/pelhaim".into(),
         mcp_dir: "/tmp/mcp".into(),
         permission_args: auto_permission_args(),
+        env: Vec::new(),
         max_budget_usd: None,
     };
     let mut sp = spec(Path::new("/w"));
@@ -312,6 +314,7 @@ fn claude_argv_exact() {
         "--strict-mcp-config",
         "--allowedTools",
         "mcp__pelhaim__step_complete",
+        "mcp__pelhaim__request_push",
     ]);
     let mut want = head.clone();
     want.extend(auto_permission_args());
@@ -346,6 +349,7 @@ fn claude_argv_resume_replaces_session_id() {
         exe: "/x/pelhaim".into(),
         mcp_dir: "/tmp/mcp".into(),
         permission_args: auto_permission_args(),
+        env: Vec::new(),
         max_budget_usd: None,
     };
     let mut sp = spec(Path::new("/w"));
@@ -1193,4 +1197,85 @@ fn mcp_config_file_shape() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names.len(), 2, "no temp files left behind: {names:?}");
+}
+
+/// Review finding F (2026-12-21): a long or multi-line command reaches the alert whole.
+#[test]
+fn permission_summary_keeps_the_whole_command() {
+    let long = format!("echo start && {} && echo TAIL_END", "true".repeat(100));
+    let multi = "cat <<EOF > x\nline two\nEOF";
+    for (cmd, want) in [(long.as_str(), long.clone()), (multi, multi.to_string())] {
+        let lines: Vec<String> = fixture_lines("permission.jsonl")
+            .into_iter()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(&l).unwrap();
+                if v["request"]["input"]["command"].is_string() {
+                    v["request"]["input"]["command"] = Value::String(cmd.into());
+                }
+                v.to_string()
+            })
+            .collect();
+        let (events, _) = parse(TrainId(5), "s1", &lines);
+        let got = events
+            .iter()
+            .find_map(|e| match e {
+                OrchEvent::PermissionRequested { input_summary, .. } => Some(input_summary.clone()),
+                _ => None,
+            })
+            .expect("a permission request");
+        assert_eq!(got, want);
+    }
+}
+
+/// Owner ruling 2026-12-21: the `request_push` tool call is the train's push request.
+#[test]
+fn parser_reads_request_push_tool_use() {
+    let line = serde_json::json!({
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": "toolu_rp", "name": "mcp__pelhaim__request_push",
+            "input": {"reason": "reviewer asked"}
+        }]}
+    })
+    .to_string();
+    let (events, _) = parse(TrainId(5), "s1", &[line]);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            OrchEvent::Signal {
+                signal: pelhaim_core::Signal::RequestPush { reason },
+                ..
+            } if reason == "reviewer asked"
+        )),
+        "{events:?}"
+    );
+}
+
+/// Owner ruling 2026-12-21: a tool result carrying the block's mark is reported.
+#[test]
+fn parser_reports_a_blocked_push() {
+    let rec = |content: serde_json::Value| {
+        serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":content}]}})
+        .to_string()
+    };
+    for c in [
+        serde_json::json!("fatal: '/dev/null/pelhaim-push-blocked/x' does not appear"),
+        serde_json::json!([{"type":"text","text":"pelhaim-push-blocked: gh is not available"}]),
+    ] {
+        let (events, _) = parse(TrainId(5), "s1", &[rec(c)]);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, OrchEvent::PushBlocked { train } if *train == TrainId(5))),
+            "{events:?}"
+        );
+    }
+    let (events, _) = parse(TrainId(5), "s1", &[rec(serde_json::json!("all good"))]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OrchEvent::PushBlocked { .. }))
+    );
 }

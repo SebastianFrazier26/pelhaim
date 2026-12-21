@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use pelhaim_core::{
-    Event, LaunchSpec, OrchEvent, SessionKey, TrainId, Ts, sanitize_line, truncate_chars,
+    Event, LaunchSpec, OrchEvent, PUSH_BLOCKED_MARK, SessionKey, TrainId, Ts, sanitize_line,
+    truncate_chars,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -288,6 +289,9 @@ impl CodexStreamParser {
             launched_only: false,
             at: now,
         }));
+        if str_of(item, "aggregated_output").is_some_and(|o| o.contains(PUSH_BLOCKED_MARK)) {
+            out.push(OrchEvent::PushBlocked { train: self.train });
+        }
         out
     }
 
@@ -487,7 +491,7 @@ pub async fn spawn_codex(
         }
     };
     write_schema(&l.schema_dir)?;
-    let (child, stdout) = start(&l.bin, &argv, &spec.worktree)?;
+    let (child, stdout) = start(&l.bin, &argv, &spec.worktree, &l.env)?;
 
     let shared = Arc::new(Shared {
         thread: Mutex::new(thread),
@@ -505,6 +509,7 @@ pub async fn spawn_codex(
             bin: l.bin.clone(),
             schema_dir: l.schema_dir.clone(),
             permission_args: l.permission_args.clone(),
+            env: l.env.clone(),
         },
         schema,
         worktree: spec.worktree.clone(),
@@ -525,8 +530,14 @@ pub async fn spawn_codex(
     })
 }
 
-fn start(bin: &Path, argv: &[String], worktree: &Path) -> std::io::Result<(Child, ChildStdout)> {
+fn start(
+    bin: &Path,
+    argv: &[String],
+    worktree: &Path,
+    env: &super::TrainEnv,
+) -> std::io::Result<(Child, ChildStdout)> {
     let mut cmd = Command::new(bin);
+    super::apply_env(&mut cmd, env);
     cmd.args(argv)
         .current_dir(worktree)
         .stdin(Stdio::null())
@@ -784,5 +795,5 @@ fn resume(
     };
     let argv = codex_resume_argv(launch, &thread, text, schema);
     check_resume(&argv, launch, &thread, text)?;
-    start(&launch.bin, &argv, worktree)
+    start(&launch.bin, &argv, worktree, &launch.env)
 }

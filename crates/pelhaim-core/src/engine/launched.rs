@@ -379,6 +379,7 @@ impl Engine {
                 }
                 true
             }
+            Signal::RequestPush { reason } => self.request_push(plan, &step, reason),
         }
     }
 
@@ -602,6 +603,26 @@ impl Engine {
             self.raise_stopped(train, true);
         }
         self.flush_outbox(train);
+        true
+    }
+
+    /// Owner ruling 2026-12-21: a train's own push or `gh` attempt failed against the block.
+    /// Shown on the train, once per turn, so it is never silent.
+    pub(super) fn push_blocked(&mut self, train: TrainId) -> bool {
+        let Some(t) = self.trains.get(&train) else {
+            return false;
+        };
+        let id = AlertId(format!("push-blocked:{}:{}", t.session.0, t.counters.turns));
+        if self.alerts.iter().any(|a| a.id == id) {
+            return false;
+        }
+        let line = self.tracks[&t.track].line.clone();
+        let reason = format!(
+            "Train {} tried to push or publish by itself; blocked. Pushes and pull requests go \
+             through your approval (the train can ask with request_push).",
+            format_train_number(t.number)
+        );
+        self.raise_failure(id, Some(train), line, reason, self.now);
         true
     }
 

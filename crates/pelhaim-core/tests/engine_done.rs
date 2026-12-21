@@ -1015,7 +1015,7 @@ fn git_approval_runs_once() {
 
 #[test]
 fn push_failure_keeps_approval_retryable() {
-    let (mut e, alert, prs) = awaiting_git_approval();
+    let (mut e, alert, _) = awaiting_git_approval();
     let (_, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
     assert_eq!(pushes(&fx).len(), 1);
 
@@ -1035,7 +1035,26 @@ fn push_failure_keeps_approval_retryable() {
             reason: "git push: remote rejected\nremote: details".into(),
         },
     );
-    assert!(jobs(&fx).is_empty(), "nothing retries on its own");
+    // Finding D (2026-12-21): the details are filled again before the owner is asked again.
+    let [(key, refill)] = &fills(&fx)[..] else {
+        panic!("one re-fill: {:?}", jobs(&fx))
+    };
+    assert_eq!(key, &alert.0);
+    assert!(pushes(&fx).is_empty(), "nothing is pushed on its own");
+    assert!(
+        !e.snapshot().alerts.iter().any(|a| a.id == alert),
+        "the stale approval is gone until the details are back"
+    );
+    let mut prs = filled(refill);
+    prs[0].commits.push("def5678 A later commit".into());
+    prs[0].head = "f".repeat(40);
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: prs.clone(),
+        },
+    );
     let s = e.snapshot();
     let failures: Vec<String> = s
         .alerts
@@ -1055,6 +1074,7 @@ fn push_failure_keeps_approval_retryable() {
     let back = s.alerts.iter().find(|a| a.id == alert).unwrap();
     assert_eq!(back.state, AlertState::Tray);
     assert!(back.answerable);
+    assert_eq!(back.kind, AlertKind::GitApproval { prs: prs.clone() });
     assert!(pushes(&tick(&mut e, t("10:05:00"))).is_empty());
 
     let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
@@ -1677,4 +1697,157 @@ fn failed_refs_check_is_retried_from_its_failure() {
     .alert_id();
     assert!(jobs(&retry(&mut e, &unknown)).is_empty());
     assert!(jobs(&retry(&mut e, &AlertId("station-failed:1".into()))).is_empty());
+}
+
+#[test]
+fn pr_text_neutralises_mentions_and_caps_the_agent_summary() {
+    let mut e = one(step("a", "Ping @octocat about it", &[], 1.0));
+    let station = sid(&e, "a");
+    let long = format!(
+        "Done, cc @someone and @org/team. Mail a@b.org. {}",
+        "x".repeat(3000)
+    );
+    let fx = pelhaim_core::testkit::finish_station_with(&mut e, station, t("10:00:00"), &long);
+    let [(_, prs)] = &fills(&fx)[..] else {
+        panic!("one FillPrs: {fx:?}")
+    };
+    let pr = &prs[0];
+    assert_eq!(pr.title, "proj: Ping \u{FF20}octocat about it");
+    assert!(!pr.body.contains("@someone") && !pr.body.contains("@org/team"));
+    assert!(pr.body.contains("\u{FF20}someone and \u{FF20}org/team"));
+    assert!(pr.body.contains("a@b.org"), "addresses stay");
+    let summary = pr.body.split("Summary: ").nth(1).unwrap();
+    let summary = summary.split("\n\nChecks:").next().unwrap();
+    assert!(summary.ends_with(" (truncated)"), "{summary}");
+    assert_eq!(
+        summary.chars().count(),
+        pelhaim_core::engine::PR_SUMMARY_CHARS + " (truncated)".chars().count()
+    );
+}
+
+/// Owner ruling 2026-12-21: a train's `request_push` raises the green-light approval for its
+/// own branch; Decline is an owner decision and pushes nothing; Approve pushes; the train is
+/// told either way; the end-of-plan flow does not ask again for a branch already opened.
+#[test]
+fn request_push_raises_the_approval_and_the_train_hears_the_answer() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "the reviewer wants it, cc @someone".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("one FillPrs: {:?}", jobs(&fx))
+    };
+    assert_eq!(key, "git:req:1:a:1");
+    assert_eq!(prs[0].branch, branch(&e, "a"));
+    assert!(
+        prs[0]
+            .body
+            .contains("the reviewer wants it, cc \u{FF20}someone")
+    );
+    assert!(
+        fills(&signal(
+            &mut e,
+            train,
+            Signal::RequestPush {
+                reason: "again".into()
+            }
+        ))
+        .is_empty(),
+        "one request at a time per branch"
+    );
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    let alert = AlertId(key.clone());
+    let a = open_alert(&e.snapshot(), |k| {
+        matches!(k, AlertKind::GitApproval { .. })
+    });
+    assert_eq!(a.id, alert);
+
+    let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![1]));
+    assert_eq!(out, AnswerOutcome::Accepted);
+    assert!(pushes(&fx).is_empty(), "Decline pushes nothing");
+    assert_eq!(decisions(&fx).len(), 1, "Decline is an owner decision");
+    // The train is mid-turn, so the answer waits in its queue (M3a) rather than cutting in.
+    let told = |e: &Engine, word: &str| {
+        e.snapshot()
+            .queued
+            .iter()
+            .any(|q| q.train == train && q.text.contains(word))
+    };
+    assert!(told(&e, "declined"), "{:?}", e.snapshot().queued);
+    assert!(sends(&fx).is_empty());
+
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "now?".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("a second request after the decline")
+    };
+    assert_eq!(key, "git:req:1:a:2");
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    let alert = AlertId(key.clone());
+    let (_, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
+    assert_eq!(pushes(&fx).len(), 1);
+    let fx = orch(
+        &mut e,
+        OrchEvent::PrsOpened {
+            alert,
+            urls: vec!["https://example.invalid/pr/1".into()],
+        },
+    );
+    assert!(sends(&fx).is_empty());
+    assert!(told(&e, "approved"));
+
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    assert!(
+        fills(&fx).is_empty(),
+        "no second PR for the opened branch: {:?}",
+        jobs(&fx)
+    );
+}
+
+/// Owner ruling 2026-12-21: a blocked attempt shows on the train, once per turn, and does not
+/// fail its station.
+#[test]
+fn a_blocked_push_shows_on_the_train_once_per_turn() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    orch(&mut e, OrchEvent::PushBlocked { train });
+    orch(&mut e, OrchEvent::PushBlocked { train });
+    let s = e.snapshot();
+    let blocked: Vec<_> = s
+        .alerts
+        .iter()
+        .filter(|a| a.id.0.starts_with("push-blocked:"))
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].train, Some(train));
+    let AlertKind::Failure { reason } = &blocked[0].kind else {
+        panic!("{:?}", blocked[0].kind)
+    };
+    assert!(
+        reason.contains("tried to push or publish by itself; blocked"),
+        "{reason}"
+    );
+    assert_eq!(status(&e, "a"), StationStatus::Active);
 }

@@ -96,10 +96,10 @@ pub fn app_options(cfg: &Config) -> AppOptions {
 
 pub fn init_tracing(env: &dyn Env) -> anyhow::Result<()> {
     let dir = Config::data_dir(env).join("logs");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    pelhaim_store::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("pelhaim.log");
+    pelhaim_store::private_file(&path).with_context(|| format!("opening {}", path.display()))?;
     let file = std::fs::OpenOptions::new()
-        .create(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
@@ -320,6 +320,7 @@ pub fn observe(loaded: &Loaded, env: &dyn Env) -> anyhow::Result<()> {
 /// orchestrator, killing every child it spawned.
 pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result<()> {
     let cfg = &loaded.config;
+    let _lock = pelhaim_store::lock_data_dir(&Config::data_dir(env))?;
     let rt = runtime()?;
     let handle = start_board_engine(rt.handle(), cfg, env, holder(cfg, env), mode)?;
     let commands = spawn_observers(rt.handle(), adapters(cfg, env, false), &handle);
@@ -437,9 +438,14 @@ pub fn scene_dump(snap: &Snapshot, opts: &AppOptions) -> SceneDump {
 pub fn dump_scene(loaded: &Loaded, env: &dyn Env, out: &Path) -> anyhow::Result<()> {
     let cfg = &loaded.config;
     let db = db_path(env);
-    let restored = Store::open(&db)
-        .and_then(|s| s.load())
-        .with_context(|| format!("loading {}", db.display()))?;
+    // Read-only: a dump never creates, writes or upgrades the store.
+    let restored = if db.exists() {
+        Store::open_read_only(&db)
+            .and_then(|s| s.load())
+            .with_context(|| format!("loading {}", db.display()))?
+    } else {
+        Default::default()
+    };
     let mut engine = Engine::new(cfg.engine_config(local_offset(), env), restored);
     let events = runtime()?.block_on(catch_up(adapters(cfg, env, true), CATCH_UP_TIMEOUT))?;
     tracing::info!(events = events.len(), "headless catch-up done");
@@ -482,7 +488,7 @@ pub fn decisions(loaded: &Loaded, env: &dyn Env, open: bool) -> anyhow::Result<S
     if !db.exists() {
         return Ok("no decisions logged yet\n".into());
     }
-    let rows = Store::open(&db)
+    let rows = Store::open_read_only(&db)
         .and_then(|s| s.decisions(DECISIONS_SHOWN))
         .with_context(|| format!("reading {}", db.display()))?;
     if rows.is_empty() {

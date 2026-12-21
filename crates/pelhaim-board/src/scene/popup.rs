@@ -47,6 +47,9 @@ pub enum Flow {
     Text,
     /// Option or card rows: cut only when the text alone cannot make room.
     List,
+    /// Text the owner must be able to read in full before answering (a PR's public title and
+    /// body, a command to permit): never cut, paged with `PgUp` / `PgDn` instead.
+    Paged,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -92,13 +95,20 @@ pub fn body_chars() -> usize {
     chars_for(POPUP_W)
 }
 
+/// The text width of the wide popups: plan review, pull request, permission.
+pub fn wide_chars() -> usize {
+    chars_for(PLAN_W)
+}
+
 fn chars_for(w: f32) -> usize {
     ((w - 2.0 * BAND - 2.0 * PAD) / crate::font::advance(Cut::C5x7, 1.0)) as usize
 }
 
 pub fn popup_w(a: &Alert) -> f32 {
     match a.kind {
-        AlertKind::PlanReview { .. } => PLAN_W,
+        AlertKind::PlanReview { .. }
+        | AlertKind::GitApproval { .. }
+        | AlertKind::Permission { .. } => PLAN_W,
         _ => POPUP_W,
     }
 }
@@ -358,6 +368,19 @@ fn button(text: &str, color: Rgba, b: AlertButton) -> Span {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How many rows of the shown popup are paged, so scrolling stops at the end.
+pub fn paged_len(snap: &Snapshot, ps: &PopupState) -> usize {
+    let Some(a) = snap.alerts.iter().find(|a| a.id == ps.alert) else {
+        return 0;
+    };
+    let train = a.train.and_then(|id| snap.trains.get(&id));
+    let p = crate::palette::palette(crate::palette::PaletteKind::Matte);
+    content(snap, a, train, ps, None, chars_for(popup_w(a)), &p)
+        .iter()
+        .filter(|r| r.flow == Flow::Paged)
+        .count()
+}
+
 fn content(
     snap: &Snapshot,
     a: &Alert,
@@ -573,19 +596,30 @@ fn content(
         AlertKind::GitApproval { prs } => {
             for pr in prs {
                 let head = sanitize_line(&format!("{} -> {}", pr.branch, pr.base));
-                rows.push(Row::plain(truncate_chars(&head, wc), p.label, Flow::List));
-                for c in &pr.commits {
-                    let c = truncate_chars(&sanitize_line(c), wc);
-                    rows.push(Row::plain(c, p.label, Flow::List));
+                paged_rows(&mut rows, &head, wc, p.label);
+                paged_rows(&mut rows, &format!("Title: {}", pr.title), wc, p.label);
+                rows.push(Row::plain("Body:", p.glyph, Flow::Paged));
+                for line in pr.body.lines() {
+                    paged_rows(&mut rows, line, wc, p.label);
                 }
-                text_rows(&mut rows, &pr.diffstat, wc, p.glyph);
+                rows.push(Row::plain("Commits:", p.glyph, Flow::Paged));
+                for c in &pr.commits {
+                    paged_rows(&mut rows, c, wc, p.label);
+                }
+                for line in pr.diffstat.lines() {
+                    paged_rows(&mut rows, line, wc, p.glyph);
+                }
             }
         }
         AlertKind::Permission {
             tool,
             input_summary,
             ..
-        } => text_rows(&mut rows, &format!("{tool}: {input_summary}"), wc, p.label),
+        } => {
+            for line in format!("{tool}: {input_summary}").lines() {
+                paged_rows(&mut rows, line, wc, p.label);
+            }
+        }
         AlertKind::MergeConflict { files, .. } => {
             for f in files {
                 let f = truncate_chars(&sanitize_line(f), wc);
@@ -665,6 +699,59 @@ fn content(
 
 /// Untrusted multi-line text (an agent's summary, a diffstat): sanitised, wrapped, and cut
 /// by the height cap like a question.
+/// Wrapped, never truncated: an empty line stays as a blank row.
+fn paged_rows(rows: &mut Vec<Row>, text: &str, wc: usize, color: Rgba) {
+    let lines = wrap(text, wc);
+    if lines.is_empty() {
+        rows.push(Row::plain("", color, Flow::Paged));
+    }
+    for l in lines {
+        rows.push(Row::plain(l, color, Flow::Paged));
+    }
+}
+
+/// Shows a window of the paged rows that fits `cap`, from `scroll`, with a line saying
+/// where it is; other rows stay. `None` when nothing is paged or everything fits.
+pub fn page_rows(rows: &mut Vec<Row>, cap: usize, scroll: usize, color: Rgba) -> Option<usize> {
+    let paged: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i].flow == Flow::Paged)
+        .collect();
+    if paged.is_empty() || rows.len() <= cap {
+        return None;
+    }
+    let room = cap.saturating_sub(rows.len() - paged.len() + 1).max(3);
+    let n = paged.len();
+    let start = scroll.min(n.saturating_sub(room));
+    let end = (start + room).min(n);
+    let mut kept: Vec<Row> = Vec::with_capacity(rows.len());
+    for (i, r) in std::mem::take(rows).into_iter().enumerate() {
+        match paged.iter().position(|&p| p == i) {
+            Some(k) if (start..end).contains(&k) => kept.push(r),
+            Some(_) => {}
+            None => kept.push(r),
+        }
+    }
+    let at = kept
+        .iter()
+        .position(|r| r.flow == Flow::Paged)
+        .unwrap_or(kept.len());
+    let more = if end < n {
+        "  PgDn for more"
+    } else {
+        "  (end)"
+    };
+    kept.insert(
+        at,
+        Row::plain(
+            format!("lines {}-{end} of {n}, PgUp/PgDn{more}", start + 1),
+            color,
+            Flow::Fixed,
+        ),
+    );
+    *rows = kept;
+    Some(start)
+}
+
 fn text_rows(rows: &mut Vec<Row>, text: &str, wc: usize, color: Rgba) {
     for l in wrap(text, wc) {
         rows.push(Row::plain(l, color, Flow::Text));
@@ -729,7 +816,9 @@ pub fn plan(inp: &SceneInput, layout: &Layout) -> Option<PopupPlan> {
         (inp.view.field.as_ref() == Some(&a.id)).then(|| sanitize_line(inp.view.console.text()));
     let mut rows = content(snap, a, train, ps, typing.as_deref(), wc, &ov.p);
     let cap = ((ov.h * HEIGHT_CAP - chrome_h()) / ROW_H).floor().max(1.0) as usize;
-    cap_rows(&mut rows, cap, wc);
+    if page_rows(&mut rows, cap, ps.scroll, ov.p.glyph).is_none() {
+        cap_rows(&mut rows, cap, wc);
+    }
     let h = chrome_h() + rows.len() as f32 * ROW_H;
 
     let (left, top) = (MARGIN, MARGIN);

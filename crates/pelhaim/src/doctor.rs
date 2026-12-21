@@ -596,6 +596,7 @@ mod tests {
                 exe: PathBuf::from("pelhaim"),
                 mcp_dir: PathBuf::from("/m"),
                 permission_args: crate::policy::claude_permission_args(&policy),
+                env: Vec::new(),
                 max_budget_usd: Some(1.0),
             };
             for s in [&spec, &resumed] {
@@ -605,6 +606,7 @@ mod tests {
                 bin: PathBuf::from("codex"),
                 schema_dir: PathBuf::from("/s"),
                 permission_args: crate::policy::codex_permission_args(&policy),
+                env: Vec::new(),
             };
             exec.extend(flags_in(&codex_argv(&l, &spec, "p", Path::new("/s/x"))));
             resume.extend(flags_in(&codex_resume_argv(
@@ -635,6 +637,7 @@ mod tests {
                     bin: PathBuf::from("codex"),
                     schema_dir: PathBuf::from("/s"),
                     permission_args: vec!["--approve-for-me".into()],
+                    env: Vec::new(),
                 },
                 "t",
                 "p",

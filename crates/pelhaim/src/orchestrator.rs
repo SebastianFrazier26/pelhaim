@@ -67,6 +67,7 @@ struct Shared {
     edit_poll: Mutex<Duration>,
     git_limits: Mutex<GitLimits>,
     live: Mutex<HashMap<TrainId, Live>>,
+    train_base: crate::train_env::Base,
 }
 
 struct Live {
@@ -130,6 +131,16 @@ impl Orchestrator {
             edit_poll: Mutex::new(EDIT_POLL),
             git_limits: Mutex::new(GitLimits::default()),
             live: Mutex::new(HashMap::new()),
+            train_base: crate::train_env::Base {
+                path: env.var("PATH"),
+                home: env.home(),
+                xdg_config_home: env.var("XDG_CONFIG_HOME"),
+                git_config_global: env.var("GIT_CONFIG_GLOBAL"),
+                git_config_count: env
+                    .var("GIT_CONFIG_COUNT")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0),
+            },
         });
         let (events, mut rx) = mpsc::channel::<OrchEvent>(EVENTS);
         let forwarder = rt.spawn(async move {
@@ -269,6 +280,7 @@ fn log_event(e: &OrchEvent) {
                 Signal::StepComplete { station, .. } => ("step_complete", station.as_str()),
                 Signal::Ask { .. } => ("ask", ""),
                 Signal::Park { .. } => ("park", ""),
+                Signal::RequestPush { .. } => ("request_push", ""),
             };
             // The engine ignores a signal for another station or a second one in a turn;
             // core does no IO, so every signal is logged here.
@@ -405,6 +417,17 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
         lock(&sh.live).remove(&train);
     }
     let dir = sh.launch_dir(&spec);
+    let push_urls = match sh.git(&spec.project) {
+        Ok(git) => git.push_urls().await,
+        Err(_) => Vec::new(),
+    };
+    // Owner 2026-12-21: no train starts without the push block in its environment.
+    let env = match crate::train_env::prepare(&dir.join("env"), &sh.train_base, &push_urls) {
+        Ok(env) => env,
+        Err(e) => {
+            return job_failed(ev, "launch", Some(train), format!("train environment: {e}")).await;
+        }
+    };
     let spawned = match spec.tool {
         Tool::Claude => {
             let session_id = uuid::Uuid::new_v4().to_string();
@@ -436,6 +459,7 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
                 mcp_dir: dir,
                 permission_args: policy::claude_permission_args(&policy),
                 max_budget_usd: sh.cfg.launch.max_budget_usd,
+                env,
             };
             spawn_claude(&l, &spec, &session_id, &prompt, ev.clone()).await
         }
@@ -445,6 +469,7 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
                 bin: sh.codex_bin.clone(),
                 schema_dir: dir,
                 permission_args: policy::codex_permission_args(&policy),
+                env,
             };
             spawn_codex(&l, &spec, &train_prompt(&spec), ev.clone()).await
         }

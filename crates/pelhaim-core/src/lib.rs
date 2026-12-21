@@ -30,12 +30,12 @@ pub use model::{
 };
 pub use number::{format_train_number, train_number};
 pub use orch::{
-    CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, PrSpec, RefSnapshot, RetryableJob,
-    Signal, WorktreeReq,
+    CheckResult, Job, LaunchSpec, OrchEvent, PUSH_BLOCKED_MARK, PlanRequest, PrSpec, RefSnapshot,
+    RetryableJob, Signal, WorktreeReq,
 };
 pub use plan::{Check, FlagReason, Plan, PlanError, PlanLayout, PlanStatus, PlanStep, SignoffFlag};
 pub use snapshot::{LineView, PlanView, Planning, QueuedMessage, Snapshot};
 pub use tag::{
     DISPATCH_SLUG, TagParse, closest_slug, is_valid_slug, levenshtein, parse_tag, slugify,
 };
-pub use text::{sanitize_line, title_from_prompt, truncate_chars};
+pub use text::{neutralize_mentions, sanitize_line, title_from_prompt, truncate_chars};

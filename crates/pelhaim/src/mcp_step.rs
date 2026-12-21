@@ -15,6 +15,8 @@ pub const REQUEST_MAX_BYTES: usize = 1 << 20;
 const STATION_ECHO_MAX: usize = 64;
 const RECORDED: &str = "Recorded. End your turn now.";
 const PARKED: &str = "Recorded. Continue with independent work.";
+const PUSH_ASKED: &str = "Asked the owner in pelhaim. Nothing is pushed until they press Approve; \
+pelhaim tells you the answer. Carry on with your step.";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -156,6 +158,17 @@ fn tools(park: bool) -> Vec<Value> {
             "required": ["station_id", "summary"],
         },
     })];
+    tools.push(json!({
+        "name": "request_push",
+        "description": "Ask the owner to push this train's branch and open its pull request now. Pushing or opening a pull request yourself always fails inside pelhaim; this is the only way. The owner sees the exact commits, diffstat, title and body, and presses Approve or Decline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": { "type": "string" },
+            },
+            "required": ["reason"],
+        },
+    }));
     if park {
         tools.push(json!({
             "name": "park_decision",
@@ -188,6 +201,7 @@ fn call(station: &str, park: bool, params: Option<&Value>) -> Outcome {
     let checked = match name {
         "step_complete" => args.and_then(|a| step_complete(station, a)),
         "park_decision" if park => args.and_then(park_decision),
+        "request_push" => args.and_then(request_push),
         _ => return Err((INVALID_PARAMS, "unknown tool")),
     };
     Ok(match checked {
@@ -229,6 +243,13 @@ fn park_decision(args: &Map<String, Value>) -> Result<&'static str, String> {
         }
     }
     Ok(PARKED)
+}
+
+fn request_push(args: &Map<String, Value>) -> Result<&'static str, String> {
+    if !args.get("reason").is_some_and(Value::is_string) {
+        return Err("invalid arguments: reason must be a string".into());
+    }
+    Ok(PUSH_ASKED)
 }
 
 fn optional_string(args: &Map<String, Value>, key: &str) -> Result<(), String> {

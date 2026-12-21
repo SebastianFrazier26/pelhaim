@@ -229,7 +229,10 @@ impl Git {
                 ));
             }
         }
-        let range = format!("{}..{}", pr.base, pr.branch);
+        pr.head = self.head_of(&pr.branch).await?;
+        // The log and diffstat are of the recorded commit, so they show exactly what a push
+        // of `head` would send even if the branch moves meanwhile.
+        let range = format!("{}..{}", pr.base, pr.head);
         let log = self
             .git_ok(
                 &self.root,
@@ -244,9 +247,65 @@ impl Git {
             .map(str::to_string)
             .collect();
         pr.diffstat = self
-            .stat(&self.root, &format!("{}...{}", pr.base, pr.branch))
+            .stat(&self.root, &format!("{}...{}", pr.base, pr.head))
             .await?;
         Ok(())
+    }
+
+    /// `HOST/OWNER/REPO` from `origin`'s push URL as written in the config (before any
+    /// `insteadOf` rewriting), for `gh pr create --repo`.
+    async fn origin_repo(&self) -> Result<String, String> {
+        let mut url = String::new();
+        for key in ["remote.origin.pushurl", "remote.origin.url"] {
+            if let Ok(v) = self
+                .git_ok(&self.root, ["config", "--get", key], "git config")
+                .await
+                && !v.trim().is_empty()
+            {
+                url = v.trim().to_string();
+                break;
+            }
+        }
+        if url.is_empty() {
+            return Err("gh pr create: the repository has no origin remote".into());
+        }
+        repo_of_url(&url).ok_or_else(|| {
+            format!("gh pr create: origin {url:?} does not name a HOST/OWNER/REPO repository")
+        })
+    }
+
+    /// The repository's explicit `remote.<name>.pushurl` values (none when unset).
+    pub async fn push_urls(&self) -> Vec<String> {
+        self.git_ok(
+            &self.root,
+            ["config", "--get-regexp", r"^remote\..*\.pushurl$"],
+            "git config",
+        )
+        .await
+        .map(|out| {
+            out.lines()
+                .filter_map(|l| l.split_once(' ').map(|(_, v)| v.trim().to_string()))
+                .filter(|v| !v.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    async fn head_of(&self, branch: &str) -> io::Result<String> {
+        let full = format!("refs/heads/{branch}^{{commit}}");
+        let out = self
+            .git_ok(
+                &self.root,
+                ["rev-parse", "--verify", "-q", &full],
+                "git rev-parse",
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let sha = out.trim().to_string();
+        if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other(format!("no commit for branch {branch}")));
+        }
+        Ok(sha)
     }
 
     pub async fn diffstat(&self, worktree: &Path, base: &str) -> io::Result<String> {
@@ -279,6 +338,7 @@ impl Git {
         prs: &[PrSpec],
     ) -> Result<Vec<String>, String> {
         tracing::info!(alert = %approval.alert.0, prs = prs.len(), "approved push");
+        let repo = self.origin_repo().await?;
         let mut urls = Vec::with_capacity(prs.len());
         for pr in prs {
             self.check_branch(&pr.branch)
@@ -289,25 +349,59 @@ impl Git {
                     pr.base
                 ));
             }
+            // Review finding D (2026-12-21): only the commit the owner reviewed is pushed. A
+            // branch that moved since is refused; the engine fills the details again.
+            let now = self
+                .head_of(&pr.branch)
+                .await
+                .map_err(|e| format!("git push: {e}"))?;
+            if pr.head.is_empty() || now != pr.head {
+                return Err(format!(
+                    "git push: {} moved since you reviewed it ({} -> {}); review it again",
+                    pr.branch,
+                    short(&pr.head),
+                    short(&now)
+                ));
+            }
             // A bare `<branch>` refspec can be remapped by `remote.origin.push`; spelling out
             // the destination keeps the push off every ref but the train's own.
-            let refspec = format!("refs/heads/{0}:refs/heads/{0}", pr.branch);
+            let refspec = format!("{}:refs/heads/{}", pr.head, pr.branch);
             let mut push = child(&self.git_bin);
             push.arg("-C")
                 .arg(&self.root)
-                .args(["push", "-u", "origin", &refspec]);
+                .args(["push", "origin", &refspec]);
             let out = output_within(push, self.limits.push, None)
                 .await
                 .map_err(|e| format!("git push: {e}"))?;
             if !out.status.success() {
                 return Err(format!("git push: {}", failure_line(&out)));
             }
+            // `-u` cannot follow a commit refspec, so the upstream is set after the push; the
+            // push itself already happened, so a failure here is only logged.
+            let upstream = format!("origin/{}", pr.branch);
+            if let Err(e) = self
+                .git_ok(
+                    &self.root,
+                    ["branch", "--set-upstream-to", &upstream, &pr.branch],
+                    "git branch --set-upstream-to",
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "setting the upstream after an approved push failed");
+            }
 
             let mut gh = child(&self.gh_bin);
+            // Review finding G (2026-12-21): the PR goes to the repository `origin` names, never
+            // one gh would pick from other remotes, and every value is `--flag=value` so a
+            // title starting with `-` stays a value.
             gh.current_dir(&self.root)
                 .env("GH_PROMPT_DISABLED", "1")
-                .args(["pr", "create", "--base", &pr.base, "--head", &pr.branch])
-                .args(["--title", &pr.title, "--body-file", "-"]);
+                .args(["pr", "create"])
+                .arg(format!("--repo={repo}"))
+                .arg(format!("--base={}", pr.base))
+                .arg(format!("--head={}", pr.branch))
+                .arg(format!("--title={}", pr.title))
+                .arg("--body-file=-");
             let out = output_within(gh, self.limits.other, Some(pr.body.as_bytes()))
                 .await
                 .map_err(|e| format!("gh pr create: {e}"))?;
@@ -633,6 +727,45 @@ fn redact_userinfo(line: &str) -> String {
     out
 }
 
+/// `https://HOST/OWNER/REPO(.git)`, `ssh://[user@]HOST[:port]/OWNER/REPO(.git)` or
+/// `user@HOST:OWNER/REPO(.git)` → `HOST/OWNER/REPO`; anything else (a local path) is `None`.
+pub fn repo_of_url(url: &str) -> Option<String> {
+    let (host, path) = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
+        .or_else(|| url.strip_prefix("git://"))
+    {
+        let (host, path) = rest.split_once('/')?;
+        let host = host.rsplit('@').next()?;
+        (host.split(':').next()?, path)
+    } else {
+        let (user_host, path) = url.split_once(':')?;
+        if user_host.contains('/') {
+            return None;
+        }
+        (user_host.rsplit('@').next()?, path)
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').collect();
+    let ok = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (parts.len() == 2 && ok(host) && ok(parts[0]) && ok(parts[1]))
+        .then(|| format!("{host}/{}/{}", parts[0], parts[1]))
+}
+
+fn short(sha: &str) -> &str {
+    if sha.is_empty() {
+        "none recorded"
+    } else {
+        &sha[..sha.len().min(7)]
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -800,13 +933,106 @@ mod tests {
             body: body.to_string(),
             commits: Vec::new(),
             diffstat: String::new(),
+            head: String::new(),
         }
+    }
+
+    /// As the engine has them at approval time: details filled, `head` recorded.
+    async fn filled(git: &Git, prs: &[PrSpec]) -> Vec<PrSpec> {
+        let mut out = prs.to_vec();
+        for p in &mut out {
+            git.fill_pr(p).await.unwrap();
+        }
+        out
     }
 
     fn approval() -> ApprovedPush {
         ApprovedPush {
             alert: AlertId("git:demo:1".to_string()),
         }
+    }
+
+    #[test]
+    fn repo_of_url_reads_github_forms_only() {
+        for (url, want) in [
+            ("https://github.com/o/r.git", Some("github.com/o/r")),
+            ("https://github.com/o/r", Some("github.com/o/r")),
+            ("https://user@github.com/o/r.git/", Some("github.com/o/r")),
+            ("git@github.com:o/r.git", Some("github.com/o/r")),
+            (
+                "ssh://git@ghe.example.com:2222/o/r.git",
+                Some("ghe.example.com/o/r"),
+            ),
+            ("/tmp/origin.git", None),
+            ("../origin", None),
+            ("https://github.com/o/r/extra", None),
+            ("https://github.com/o/r;rm -rf", None),
+        ] {
+            assert_eq!(repo_of_url(url).as_deref(), want, "{url}");
+        }
+    }
+
+    /// Review finding G (2026-12-21): with no `HOST/OWNER/REPO` origin there is no PR.
+    #[tokio::test]
+    async fn pr_needs_a_repository_origin() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let origin = s.dir.path().join("origin.git");
+        s.git(
+            s.dir.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        s.git(
+            &root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        s.commit(&w, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+        let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+        assert!(err.contains("does not name a HOST/OWNER/REPO"), "{err}");
+        assert_eq!(s.git(&origin, &["for-each-ref", "refs/heads/pelhaim"]), "");
+    }
+
+    /// Review finding D (2026-12-21): a branch that moved after its details were filled is
+    /// not pushed; the owner reviews the new commits first.
+    #[tokio::test]
+    async fn push_refuses_a_branch_that_moved_since_review() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let origin = s.dir.path().join("origin.git");
+        s.git(
+            s.dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                root.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        s.github_origin(&root, &origin);
+        let git = s.git_for(&root);
+        let wa = s.branch(&git, "a-1", "main").await;
+        let reviewed = s.commit(&wa, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+        assert_eq!(prs[0].head, reviewed);
+        assert_eq!(prs[0].commits.len(), 1);
+        s.commit(&wa, "late.txt", "slipped in after review");
+
+        let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+        assert!(err.contains("moved since you reviewed it"), "{err}");
+        assert_eq!(
+            s.git(&origin, &["for-each-ref", "refs/heads/pelhaim"]),
+            "",
+            "nothing reached origin"
+        );
+
+        let mut none = prs.clone();
+        none[0].head.clear();
+        let err = git.push_and_open(&approval(), &none).await.unwrap_err();
+        assert!(err.contains("none recorded"), "{err}");
     }
 
     #[tokio::test]
@@ -824,10 +1050,7 @@ mod tests {
                 origin.to_str().unwrap(),
             ],
         );
-        s.git(
-            &root,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
+        s.github_origin(&root, &origin);
         let origin_main = s.git(&origin, &["rev-parse", "refs/heads/main"]);
         let git = s.git_for(&root);
         let wa = s.branch(&git, "a-1", "main").await;
@@ -849,7 +1072,10 @@ mod tests {
                 "body of b",
             ),
         ];
-        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+        let urls = git
+            .push_and_open(&approval(), &filled(&git, &prs).await)
+            .await
+            .unwrap();
 
         assert_eq!(
             urls,
@@ -882,14 +1108,11 @@ mod tests {
             [
                 "pr",
                 "create",
-                "--base",
-                "main",
-                "--head",
-                "pelhaim/demo/a-1",
-                "--title",
-                "Step a",
-                "--body-file",
-                "-"
+                "--repo=github.com/demo/demo",
+                "--base=main",
+                "--head=pelhaim/demo/a-1",
+                "--title=Step a",
+                "--body-file=-"
             ]
         );
         assert_eq!(
@@ -897,14 +1120,11 @@ mod tests {
             [
                 "pr",
                 "create",
-                "--base",
-                "pelhaim/demo/a-1",
-                "--head",
-                "pelhaim/demo/b-2",
-                "--title",
-                "Step b",
-                "--body-file",
-                "-"
+                "--repo=github.com/demo/demo",
+                "--base=pelhaim/demo/a-1",
+                "--head=pelhaim/demo/b-2",
+                "--title=Step b",
+                "--body-file=-"
             ]
         );
         assert_eq!(s.read("gh-body-1.txt"), "body of a\nline two\n");
@@ -926,13 +1146,15 @@ mod tests {
         s.commit(&w, "a.txt", "step a");
 
         let err = git
-            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .push_and_open(
+                &approval(),
+                &filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await,
+            )
             .await
             .unwrap_err();
 
-        assert!(err.starts_with("git push: "), "{err}");
-        assert!(err.contains("origin"), "{err}");
-        assert!(err.chars().count() <= "git push: ".len() + 200, "{err}");
+        // Finding G (2026-12-21): refused before any push, since no PR repository is known.
+        assert_eq!(err, "gh pr create: the repository has no origin remote");
         assert!(!err.contains('\n'));
         assert_eq!(s.gh_runs(), 0, "gh must not run after a failed push");
     }
@@ -946,10 +1168,7 @@ mod tests {
             s.dir.path(),
             &["init", "-q", "--bare", origin.to_str().unwrap()],
         );
-        s.git(
-            &root,
-            &["remote", "add", "origin", origin.to_str().unwrap()],
-        );
+        s.github_origin(&root, &origin);
         s.git(&root, &["branch", "feature/x"]);
         let git = s.git_for(&root);
 
@@ -1032,7 +1251,16 @@ mod tests {
                 self.dir.path(),
                 &["init", "-q", "--bare", origin.to_str().unwrap()],
             );
-            self.git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+            self.github_origin(root, &origin);
+        }
+
+        /// `origin` reads as `https://github.com/demo/demo.git` (what `gh --repo` is taken
+        /// from) while git's `insteadOf` sends fetches and pushes to the local bare repo.
+        fn github_origin(&self, root: &Path, origin: &Path) {
+            const URL: &str = "https://github.com/demo/demo.git";
+            self.git(root, &["remote", "add", "origin", URL]);
+            let key = format!("url.{}.insteadOf", origin.display());
+            self.git(root, &["config", &key, URL]);
         }
     }
 
@@ -1049,7 +1277,10 @@ mod tests {
 
         let started = std::time::Instant::now();
         let err = git
-            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .push_and_open(
+                &approval(),
+                &filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await,
+            )
             .await
             .unwrap_err();
 
@@ -1071,7 +1302,10 @@ mod tests {
         git.limits.other = SHORT;
 
         let err = git
-            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .push_and_open(
+                &approval(),
+                &filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await,
+            )
             .await
             .unwrap_err();
 

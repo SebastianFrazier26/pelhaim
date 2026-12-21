@@ -1129,6 +1129,7 @@ fn git_snap() -> (Snapshot, AlertId) {
                 body: "b".into(),
                 commits: vec!["abc123 First".into()],
                 diffstat: " 1 file changed".into(),
+                head: String::new(),
             }],
         },
         None,
@@ -1875,4 +1876,34 @@ fn a11y_dialog_names_for_new_kinds() {
         observed.iter().all(|n| n.id != "inset"),
         "observe-only tree is M1's"
     );
+}
+
+#[test]
+fn page_keys_scroll_a_long_popup_and_stop_at_the_end() {
+    let mut snap = sample_board();
+    let mut a = snap.alerts[0].clone();
+    a.id = id("git-page");
+    a.state = AlertState::Open;
+    a.kind = AlertKind::GitApproval {
+        prs: vec![pelhaim_core::PrSpec {
+            branch: "b".into(),
+            base: "main".into(),
+            title: "t".into(),
+            body: (0..40).map(|i| format!("line {i}\n")).collect(),
+            commits: vec![],
+            diffstat: String::new(),
+            head: String::new(),
+        }],
+    };
+    snap.alerts.push(a);
+    let mut view = open_popup(&id("git-page"));
+    key(&mut view, &snap, UiKey::PageDown);
+    assert_eq!(view.popup.as_ref().unwrap().scroll, 10);
+    for _ in 0..10 {
+        key(&mut view, &snap, UiKey::PageDown);
+    }
+    let last = popup::paged_len(&snap, view.popup.as_ref().unwrap()) - 1;
+    assert_eq!(view.popup.as_ref().unwrap().scroll, last);
+    key(&mut view, &snap, UiKey::PageUp);
+    assert_eq!(view.popup.as_ref().unwrap().scroll, last - 10);
 }

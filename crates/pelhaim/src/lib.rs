@@ -17,3 +17,4 @@ pub mod prompts;
 pub mod run;
 pub mod store_worker;
 pub mod terminal;
+pub mod train_env;

@@ -211,7 +211,8 @@ fn dump_scene_writes_display_list_json_and_leaves_homes_untouched() {
         inside,
         "no label-coloured rect in the DISPATCH label row {row}"
     );
-    assert!(rig.data().join("pelhaim.db").exists());
+    // Review finding C (2026-12-21): a dump only reads the store, so it creates none.
+    assert!(!rig.data().join("pelhaim.db").exists());
     assert!(rig.data().join("logs/pelhaim.log").exists());
 }
 
@@ -405,4 +406,30 @@ fn bare_and_observe_accept_no_extra_modes() {
         assert!(!read_dump(&path)["prims"].as_array().unwrap().is_empty());
         fs::remove_file(&path).unwrap();
     }
+}
+
+/// Review finding C (2026-12-21): `pelhaim decisions` reads an older store without
+/// upgrading it, and says why it shows nothing.
+#[test]
+fn decisions_never_upgrades_an_older_store() {
+    let rig = Rig::new();
+    let db = rig.data().join("pelhaim.db");
+    drop(Store::open(&db).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 2;")
+        .unwrap();
+    let out = rig.run(&["decisions"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("needs an upgrade"),
+        "{}",
+        stderr(&out)
+    );
+    let v: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2, "still the old schema");
+    assert!(!pelhaim_store::backup_path(&db, 2).exists());
 }
