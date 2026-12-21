@@ -79,7 +79,7 @@ fn mcp_handshake_matches_recorded_client() {
 
     // The probe's tools/list was a stand-in; ours keeps its shape and adds the optional fields.
     assert_eq!(got[2]["id"], expected[2]["id"]);
-    assert_eq!(tool_names(&got[2]), ["step_complete"]);
+    assert_eq!(tool_names(&got[2]), ["step_complete", "request_push"]);
     let schema = &got[2]["result"]["tools"][0]["inputSchema"];
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["required"], json!(["station_id", "summary"]));
@@ -166,13 +166,16 @@ fn mcp_park_tool_only_with_flag() {
     );
 
     let without = run("s1", false, &[list.clone(), park.clone()]);
-    assert_eq!(tool_names(&without[0]), ["step_complete"]);
+    assert_eq!(tool_names(&without[0]), ["step_complete", "request_push"]);
     assert_eq!(without[1]["error"]["code"], -32602);
     assert!(without[1].get("result").is_none());
 
     let with = run("s1", true, &[list, park]);
-    assert_eq!(tool_names(&with[0]), ["step_complete", "park_decision"]);
-    let schema = &with[0]["result"]["tools"][1]["inputSchema"];
+    assert_eq!(
+        tool_names(&with[0]),
+        ["step_complete", "request_push", "park_decision"]
+    );
+    let schema = &with[0]["result"]["tools"][2]["inputSchema"];
     assert_eq!(schema["required"], json!(["question", "default", "why"]));
     assert!(with[1]["result"].get("isError").is_none(), "{}", with[1]);
     let text = with[1]["result"]["content"][0]["text"].as_str().unwrap();
@@ -276,4 +279,22 @@ fn mcp_step_subcommand_serves_stdio_and_exits_on_eof() {
         0,
         "the server writes no files"
     );
+}
+
+/// Owner ruling 2026-12-21: `request_push` is always offered and only asks.
+#[test]
+fn mcp_request_push_only_asks() {
+    let ok = call(
+        json!(1),
+        "request_push",
+        json!({"reason":"the reviewer needs it"}),
+    );
+    let bad = call(json!(2), "request_push", json!({"reason": 3}));
+    let got = run("s1", false, &[ok, bad]);
+    let text = got[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("Nothing is pushed until they press Approve"),
+        "{text}"
+    );
+    assert_eq!(got[1]["result"]["isError"], json!(true));
 }

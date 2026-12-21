@@ -280,6 +280,7 @@ fn log_event(e: &OrchEvent) {
                 Signal::StepComplete { station, .. } => ("step_complete", station.as_str()),
                 Signal::Ask { .. } => ("ask", ""),
                 Signal::Park { .. } => ("park", ""),
+                Signal::RequestPush { .. } => ("request_push", ""),
             };
             // The engine ignores a signal for another station or a second one in a turn;
             // core does no IO, so every signal is logged here.

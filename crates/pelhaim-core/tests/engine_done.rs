@@ -1724,3 +1724,105 @@ fn pr_text_neutralises_mentions_and_caps_the_agent_summary() {
         pelhaim_core::engine::PR_SUMMARY_CHARS + " (truncated)".chars().count()
     );
 }
+
+/// Owner ruling 2026-12-21: a train's `request_push` raises the green-light approval for its
+/// own branch; Decline is an owner decision and pushes nothing; Approve pushes; the train is
+/// told either way; the end-of-plan flow does not ask again for a branch already opened.
+#[test]
+fn request_push_raises_the_approval_and_the_train_hears_the_answer() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "the reviewer wants it, cc @someone".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("one FillPrs: {:?}", jobs(&fx))
+    };
+    assert_eq!(key, "git:req:1:a:1");
+    assert_eq!(prs[0].branch, branch(&e, "a"));
+    assert!(
+        prs[0]
+            .body
+            .contains("the reviewer wants it, cc \u{FF20}someone")
+    );
+    assert!(
+        fills(&signal(
+            &mut e,
+            train,
+            Signal::RequestPush {
+                reason: "again".into()
+            }
+        ))
+        .is_empty(),
+        "one request at a time per branch"
+    );
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    let alert = AlertId(key.clone());
+    let a = open_alert(&e.snapshot(), |k| {
+        matches!(k, AlertKind::GitApproval { .. })
+    });
+    assert_eq!(a.id, alert);
+
+    let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![1]));
+    assert_eq!(out, AnswerOutcome::Accepted);
+    assert!(pushes(&fx).is_empty(), "Decline pushes nothing");
+    assert_eq!(decisions(&fx).len(), 1, "Decline is an owner decision");
+    assert!(
+        sends(&fx)
+            .iter()
+            .any(|(t, s)| *t == train && s.contains("declined")),
+        "{:?}",
+        sends(&fx)
+    );
+
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "now?".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("a second request after the decline")
+    };
+    assert_eq!(key, "git:req:1:a:2");
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    let alert = AlertId(key.clone());
+    let (_, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
+    assert_eq!(pushes(&fx).len(), 1);
+    let fx = orch(
+        &mut e,
+        OrchEvent::PrsOpened {
+            alert,
+            urls: vec!["https://example.invalid/pr/1".into()],
+        },
+    );
+    assert!(
+        sends(&fx)
+            .iter()
+            .any(|(t, s)| *t == train && s.contains("approved"))
+    );
+
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    assert!(
+        fills(&fx).is_empty(),
+        "no second PR for the opened branch: {:?}",
+        jobs(&fx)
+    );
+}

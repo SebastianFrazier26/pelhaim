@@ -12,7 +12,7 @@ pub const SIGNAL_MAX_BYTES: usize = 64 * 1024;
 pub const SIGNAL_SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
-    "pelhaim": { "type": "string", "enum": ["step_complete", "ask", "park"] },
+    "pelhaim": { "type": "string", "enum": ["step_complete", "ask", "park", "request_push"] },
     "station": { "type": ["string", "null"] },
     "summary": { "type": ["string", "null"] },
     "notes": { "type": ["string", "null"] },
@@ -43,9 +43,10 @@ pub const SIGNAL_SCHEMA: &str = r#"{
     },
     "question": { "type": ["string", "null"] },
     "default": { "type": ["string", "null"] },
-    "why": { "type": ["string", "null"] }
+    "why": { "type": ["string", "null"] },
+    "reason": { "type": ["string", "null"] }
   },
-  "required": ["pelhaim", "station", "summary", "notes", "questions", "question", "default", "why"],
+  "required": ["pelhaim", "station", "summary", "notes", "questions", "question", "default", "why", "reason"],
   "additionalProperties": false
 }"#;
 
@@ -124,6 +125,7 @@ fn to_signal(obj: &Map<String, Value>) -> Option<Signal> {
         "step_complete" => &["station", "summary", "notes"],
         "ask" => &["questions"],
         "park" => &["question", "default", "why"],
+        "request_push" => &["reason"],
         _ => return None,
     };
     if !only_fields(obj, fields) {
@@ -143,6 +145,9 @@ fn to_signal(obj: &Map<String, Value>) -> Option<Signal> {
                 .collect::<Option<Vec<_>>>()?;
             (!questions.is_empty()).then_some(Signal::Ask { questions })
         }
+        "request_push" => Some(Signal::RequestPush {
+            reason: string(obj, "reason")?,
+        }),
         _ => Some(Signal::Park {
             question: non_empty(obj, "question")?,
             default: string(obj, "default")?,

@@ -317,6 +317,7 @@ impl Engine {
                 }
                 true
             }
+            Signal::RequestPush { reason } => self.request_push(plan, &step, reason),
         }
     }
 

@@ -21,6 +21,7 @@ use crate::observe::{milestones, transcript_tail};
 
 const STEP_COMPLETE: &str = "mcp__pelhaim__step_complete";
 const PARK_DECISION: &str = "mcp__pelhaim__park_decision";
+const REQUEST_PUSH: &str = "mcp__pelhaim__request_push";
 /// Review finding F (2026-12-21): the owner sees the whole command before allowing it. Past
 /// this the alert says how much is hidden, so a cut is never silent.
 pub const SUMMARY_MAX: usize = 20_000;
@@ -60,6 +61,7 @@ pub fn claude_argv(
         "--strict-mcp-config".into(),
         "--allowedTools".into(),
         STEP_COMPLETE.into(),
+        REQUEST_PUSH.into(),
     ]);
     if spec.park_allowed {
         argv.push(PARK_DECISION.into());
@@ -326,6 +328,9 @@ impl ClaudeStreamParser {
                 question: string("question")?,
                 default: string("default")?,
                 why: string("why")?,
+            }),
+            REQUEST_PUSH => Some(Signal::RequestPush {
+                reason: string("reason")?,
             }),
             _ => None,
         }

@@ -314,6 +314,7 @@ fn claude_argv_exact() {
         "--strict-mcp-config",
         "--allowedTools",
         "mcp__pelhaim__step_complete",
+        "mcp__pelhaim__request_push",
     ]);
     let mut want = head.clone();
     want.extend(auto_permission_args());
@@ -1224,4 +1225,29 @@ fn permission_summary_keeps_the_whole_command() {
             .expect("a permission request");
         assert_eq!(got, want);
     }
+}
+
+/// Owner ruling 2026-12-21: the `request_push` tool call is the train's push request.
+#[test]
+fn parser_reads_request_push_tool_use() {
+    let line = serde_json::json!({
+        "type": "assistant",
+        "parent_tool_use_id": null,
+        "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": "toolu_rp", "name": "mcp__pelhaim__request_push",
+            "input": {"reason": "reviewer asked"}
+        }]}
+    })
+    .to_string();
+    let (events, _) = parse(TrainId(5), "s1", &[line]);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            OrchEvent::Signal {
+                signal: pelhaim_core::Signal::RequestPush { reason },
+                ..
+            } if reason == "reviewer asked"
+        )),
+        "{events:?}"
+    );
 }

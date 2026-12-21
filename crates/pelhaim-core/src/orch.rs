@@ -287,6 +287,11 @@ pub enum Signal {
         default: String,
         why: String,
     },
+    /// Owner ruling 2026-12-21: the only way a train gets its branch pushed or a pull request
+    /// opened outside the end-of-plan flow. It raises the same Approve / Decline popup.
+    RequestPush {
+        reason: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]

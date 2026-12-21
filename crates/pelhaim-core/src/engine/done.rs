@@ -15,6 +15,7 @@ use crate::text::neutralize_mentions;
 use crate::text::{sanitize_line, truncate_chars};
 
 const PR_FOOTER: &str = "🤖 Opened by pelhaim after owner approval.";
+const REQUEST_KEY: &str = "git:req:";
 /// The agent's `step_complete` summary is posted publicly in the PR body, so it is capped.
 pub const PR_SUMMARY_CHARS: usize = 2000;
 pub const TRUNCATED: &str = " (truncated)";
@@ -511,7 +512,12 @@ impl Engine {
                             .and(st.req.as_ref().map(|r| (s, st, r)))
                     })
                     .collect();
-                let Some(reqs) = reqs else { continue };
+                let Some(mut reqs) = reqs else { continue };
+                // A branch a train already had pushed through `request_push` has its PR.
+                reqs.retain(|(_, _, r)| !opened.contains(r.branch.as_str()));
+                if reqs.is_empty() {
+                    continue;
+                }
                 let ours: BTreeSet<&str> = reqs.iter().map(|(_, _, r)| r.branch.as_str()).collect();
                 let based = reqs.iter().all(|(_, _, r)| {
                     &r.base == base_branch
@@ -559,6 +565,85 @@ impl Engine {
             }));
         }
         changed
+    }
+
+    /// Owner ruling 2026-12-21: a train's `request_push` raises the same green-light approval
+    /// as the end-of-plan flow, for its own branch. One request at a time per branch.
+    pub(super) fn request_push(&mut self, plan: PlanId, step: &str, reason: String) -> bool {
+        let ps = &self.plans[&plan];
+        let Some(st) = ps.steps.get(step) else {
+            return false;
+        };
+        let Some(req) = st.req.clone() else {
+            return false;
+        };
+        let busy = ps.approvals.values().any(|a| {
+            !matches!(a.state, ApprovalState::Opened | ApprovalState::Declined)
+                && a.prs.iter().any(|p| p.branch == req.branch)
+        });
+        if busy {
+            return false;
+        }
+        let def = ps.plan.steps.iter().find(|d| d.id == step).expect("step");
+        let n = ps
+            .approvals
+            .keys()
+            .filter(|k| k.starts_with(&format!("{REQUEST_KEY}{}:{step}:", plan.0)))
+            .count();
+        let key = format!("{REQUEST_KEY}{}:{step}:{}", plan.0, n + 1);
+        let reason: String = reason.trim().chars().take(PR_SUMMARY_CHARS).collect();
+        let mut body = neutralize_mentions(&format!(
+            "{}\n\nRequested by the agent before the step finished: {reason}",
+            def.detail.trim()
+        ));
+        body.push_str("\n\n");
+        body.push_str(PR_FOOTER);
+        let prs = vec![PrSpec {
+            branch: req.branch.clone(),
+            base: req.base.clone(),
+            title: neutralize_mentions(&format!("{}: {}", ps.plan.project, def.title)),
+            body,
+            commits: Vec::new(),
+            diffstat: String::new(),
+            head: String::new(),
+        }];
+        let project = ps.plan.project.clone();
+        self.plans.get_mut(&plan).expect("plan").approvals.insert(
+            key.clone(),
+            Approval {
+                prs: prs.clone(),
+                state: ApprovalState::Filling,
+            },
+        );
+        self.effects.push(Effect::Job(Job::FillPrs {
+            alert_key: key,
+            project,
+            prs,
+        }));
+        true
+    }
+
+    /// Tells a train that asked through `request_push` what the owner decided.
+    fn tell_requester(&mut self, key: &str, text: String) {
+        let Some(rest) = key.strip_prefix(REQUEST_KEY) else {
+            return;
+        };
+        let mut parts = rest.splitn(3, ':');
+        let (Some(plan), Some(step)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let Some(train) = plan
+            .parse()
+            .ok()
+            .and_then(|p| self.plans.get(&PlanId(p)))
+            .and_then(|ps| ps.steps.get(step))
+            .and_then(|st| st.train)
+        else {
+            return;
+        };
+        if self.drives(train) && self.active_step(train).is_some() {
+            self.send(train, text);
+        }
     }
 
     fn approval(&self, key: &str, state: ApprovalState) -> Option<PlanId> {
@@ -704,6 +789,10 @@ impl Engine {
             return;
         };
         let project = self.plans[&plan].plan.project.clone();
+        self.tell_requester(
+            &alert.0,
+            "pelhaim: the owner declined your push request. Nothing was pushed; carry on without it.".into(),
+        );
         let approval = self.approval_mut(plan, &alert.0);
         approval.state = ApprovalState::Declined;
         let branches: Vec<String> = approval.prs.iter().map(|p| p.branch.clone()).collect();
@@ -761,6 +850,13 @@ impl Engine {
             return false;
         };
         self.approval_mut(plan, &alert.0).state = ApprovalState::Opened;
+        self.tell_requester(
+            &alert.0,
+            format!(
+                "pelhaim: the owner approved your push request. Pushed, and opened: {}",
+                urls.join(" ")
+            ),
+        );
         let summary = format!("Pull requests opened:\n{}", urls.join("\n"));
         let result = self.plan_alert(
             plan,

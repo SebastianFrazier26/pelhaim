@@ -60,6 +60,22 @@ pub fn train_prompt(spec: &LaunchSpec) -> String {
         "- Never push, never open or merge a pull request, never touch {}. pelhaim does that after the owner approves.",
         spec.base_branch
     );
+    // Owner ruling 2026-12-21: the train is told the block exists and how to ask.
+    match spec.tool {
+        Tool::Claude => p.push_str(
+            "- Pushing and opening pull requests yourself always fail here: git push goes to a \
+             dead address and gh has no access. If the branch needs to be pushed before the \
+             step ends, call the request_push tool with a one-line reason; the owner approves \
+             or declines it in pelhaim and you are told the answer.\n",
+        ),
+        Tool::Codex => p.push_str(
+            "- Pushing and opening pull requests yourself always fail here: git push goes to a \
+             dead address and gh has no access. If the branch needs to be pushed before the \
+             step ends, end your turn with the final message object with \
+             \"pelhaim\":\"request_push\" and a one-line \"reason\"; the owner approves or \
+             declines it in pelhaim and you are told the answer.\n",
+        ),
+    }
     p.push_str(
         "- If you hit a design choice (architecture, library, approach, data model) or a \
          security-relevant choice (auth, secrets, permissions, sandboxing, exposure) that this \
@@ -466,5 +482,20 @@ mod tests {
             ]
         );
         assert_eq!(schema["required"], json!(["steps"]));
+    }
+
+    #[test]
+    fn train_prompts_say_pushing_fails_and_name_the_way_to_ask() {
+        for (tool, way) in [
+            (Tool::Claude, "call the request_push tool"),
+            (Tool::Codex, "\"pelhaim\":\"request_push\""),
+        ] {
+            let p = train_prompt(&LaunchSpec { tool, ..spec() });
+            assert!(
+                p.contains("Pushing and opening pull requests yourself always fail"),
+                "{p}"
+            );
+            assert!(p.contains(way), "{tool:?}: {p}");
+        }
     }
 }
