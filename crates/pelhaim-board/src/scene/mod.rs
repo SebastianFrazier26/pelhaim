@@ -73,6 +73,8 @@ pub enum Hit {
     },
     TrayItem(AlertId),
     Console,
+    /// The open radio log: the scroll wheel over it scrolls it.
+    RadioLog,
     Lamp,
     InsetAction(InsetAction),
     /// A popup's or the inset's background: swallows the click so it cannot reach the board.

@@ -344,6 +344,11 @@ pub(super) fn draw(out: &mut Scene, cx: &Ctx) {
     }
 }
 
+/// DISPATCH's "planning" mark while any planner runs.
+pub fn planning_words(snap: &pelhaim_core::Snapshot) -> Option<String> {
+    (!snap.planning.is_empty()).then(|| format!("· planning {}…", snap.planning.len()))
+}
+
 fn running_words(n: u32) -> String {
     match n {
         1 => "1 agent running".into(),
@@ -449,6 +454,9 @@ fn draw_label(out: &mut Scene, cx: &Ctx, line: &LineView, top: f32) {
     if line.key == LineKey::Dispatch && line.active {
         let c = if line.has_open_alert { p.wait } else { p.glyph };
         put(&format!("· {}", running_words(line.running)), c);
+        if let Some(s) = planning_words(cx.snap) {
+            put(&s, p.wait);
+        }
     }
     if line.open_decisions > 0 {
         put(&format!("●{}", line.open_decisions), p.wait);

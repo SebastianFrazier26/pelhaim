@@ -8,7 +8,7 @@ use pelhaim_board::{
     ViewState, build_scene, palette,
 };
 use pelhaim_core::testkit::sample_board;
-use pelhaim_core::{AlertId, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
+use pelhaim_core::{AlertId, Planning, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
 use pelhaim_gpu::{adapter_info, render_offscreen};
 
 const W: u32 = 1600;
@@ -237,4 +237,34 @@ fn inset_launched_golden() {
     view.console.insert("stop and fix the failing test");
     let px = render_scene(&snap, &view, 1.0);
     check_golden("inset_launched", &px);
+}
+
+/// M3a: the reply log scrolled back, with a running planner on DISPATCH.
+#[test]
+fn reply_log_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    snap.planning = vec![Planning {
+        id: 1,
+        project: "safeascent".into(),
+        goal: "Add the Stage C3 register".into(),
+        revising: false,
+    }];
+    let mut view = ViewState {
+        radio_log: (0..60)
+            .map(|i| CardRow {
+                mark: if i % 7 == 0 { Mark::Done } else { Mark::Plain },
+                text: format!("reply row {i}"),
+            })
+            .collect(),
+        radio_log_open: true,
+        radio_log_back: 5,
+        ..ViewState::default()
+    };
+    view.radio_log.push(CardRow {
+        mark: Mark::Pending,
+        text: "… planning safeascent: Add the Stage C3 register".into(),
+    });
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("reply_log", &px);
 }

@@ -287,6 +287,18 @@ impl Engine {
         );
     }
 
+    pub(super) fn planning(&self) -> Vec<crate::snapshot::Planning> {
+        self.planners
+            .iter()
+            .map(|(id, r)| crate::snapshot::Planning {
+                id: *id,
+                project: r.project.clone(),
+                goal: r.goal.clone(),
+                revising: r.revise.is_some(),
+            })
+            .collect()
+    }
+
     fn plan_request(&mut self, project: String, goal: String, revise: Option<(Plan, String)>) {
         self.next_req += 1;
         let id = self.next_req;

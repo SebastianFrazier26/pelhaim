@@ -31,6 +31,10 @@ pub struct ViewState {
     pub console_focused: bool,
     pub radio_log_open: bool,
     pub radio_log: Vec<CardRow>,
+    /// Rows scrolled back from the newest; 0 shows the newest.
+    pub radio_log_back: usize,
+    /// Planner requests already announced in the log, so each start and end shows once.
+    pub planning_seen: Vec<pelhaim_core::Planning>,
     pub paused: bool,
     /// The snapshot the board draws while paused; popups and the tray keep the live one.
     pub frozen: Option<Arc<Snapshot>>,
@@ -88,6 +92,8 @@ impl Default for ViewState {
             console_focused: false,
             radio_log_open: false,
             radio_log: Vec::new(),
+            radio_log_back: 0,
+            planning_seen: Vec::new(),
             paused: false,
             frozen: None,
             shown: BTreeSet::new(),
@@ -136,6 +142,8 @@ pub enum UiKey {
     End,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Space,
 }
 
@@ -179,9 +187,73 @@ pub enum UiAction {
 }
 
 pub const KEY_ZOOM: f32 = 1.25;
+/// The reply log keeps this many rows; older ones are dropped.
+pub const LOG_KEEP: usize = 500;
+pub const LOG_PAGE: usize = 10;
+
+/// Appends rows to the reply log, dropping the oldest past `LOG_KEEP`, and keeps a
+/// scrolled-back view on the same rows.
+pub fn log_push(view: &mut ViewState, rows: impl IntoIterator<Item = CardRow>) {
+    let before = view.radio_log.len();
+    view.radio_log.extend(rows);
+    let added = view.radio_log.len() - before;
+    if view.radio_log_back > 0 {
+        view.radio_log_back += added;
+    }
+    let over = view.radio_log.len().saturating_sub(LOG_KEEP);
+    view.radio_log.drain(..over);
+    view.radio_log_back = view
+        .radio_log_back
+        .min(view.radio_log.len().saturating_sub(1));
+}
+
+fn log_scroll(view: &mut ViewState, rows: isize) {
+    let max = view.radio_log.len().saturating_sub(1) as isize;
+    view.radio_log_back = (view.radio_log_back as isize + rows).clamp(0, max) as usize;
+}
+
+/// Announces planner requests that started or ended since the last frame.
+fn sync_planning(view: &mut ViewState, snap: &Snapshot) {
+    let mut rows = Vec::new();
+    for p in &snap.planning {
+        if !view.planning_seen.iter().any(|s| s.id == p.id) {
+            let what = if p.revising { "revising" } else { "planning" };
+            rows.push(CardRow {
+                mark: Mark::Pending,
+                text: format!("… {what} {}: {}", p.project, p.goal),
+            });
+        }
+    }
+    for p in &view.planning_seen {
+        if snap.planning.iter().any(|s| s.id == p.id) {
+            continue;
+        }
+        let ready = snap.plans.values().any(|v| {
+            v.plan.status == pelhaim_core::PlanStatus::Draft
+                && v.plan.project == p.project
+                && v.plan.goal == p.goal
+        });
+        rows.push(if ready {
+            CardRow {
+                mark: Mark::Done,
+                text: format!("plan ready for review: {}", p.goal),
+            }
+        } else {
+            CardRow {
+                mark: Mark::Failed,
+                text: format!("planner ended without a plan: {} (see alerts)", p.goal),
+            }
+        });
+    }
+    if !rows.is_empty() {
+        log_push(view, rows);
+    }
+    view.planning_seen = snap.planning.clone();
+}
 pub const DECISION_CARDS: usize = 10;
 
 pub fn sync(view: &mut ViewState, snap: &Snapshot) {
+    sync_planning(view, snap);
     let present = |id: &AlertId| snap.alerts.iter().any(|a| &a.id == id);
     view.shown.retain(|id| present(id));
     if view.popup.as_ref().is_some_and(|p| !present(&p.alert)) {
@@ -249,6 +321,10 @@ pub fn on_input(
                 vec![UiAction::Redraw]
             }
         }
+        UiInput::Scroll { dy, .. } if view.radio_log_open && view.hover == Some(Hit::RadioLog) => {
+            log_scroll(view, (dy / 11.0).round() as isize);
+            vec![]
+        }
         UiInput::Drag { dx, dy } | UiInput::Scroll { dx, dy } => {
             view.ox += dx;
             view.oy += dy;
@@ -306,6 +382,8 @@ fn console_key(
         UiKey::Home => c.home(),
         UiKey::End => c.end(),
         UiKey::Up if m.cmd => view.radio_log_open = !view.radio_log_open,
+        UiKey::PageUp if view.radio_log_open => log_scroll(view, LOG_PAGE as isize),
+        UiKey::PageDown if view.radio_log_open => log_scroll(view, -(LOG_PAGE as isize)),
         _ => {}
     }
     vec![]
@@ -401,7 +479,8 @@ fn run_command(
         }
         ConsoleCmd::Unknown(s) => vec![card(Mark::Failed, &format!("unknown command: {s}"))],
     };
-    view.radio_log.extend(cards);
+    log_push(view, cards);
+    view.radio_log_back = 0;
     // The reply is only visible in the radio log, so a command that answers opens it.
     view.radio_log_open = true;
     vec![]
@@ -421,10 +500,13 @@ pub fn start_compose(view: &mut ViewState, snap: &Snapshot, train: TrainId, redi
 
 fn compose_send(view: &mut ViewState, snap: &Snapshot, to: Compose, text: String) -> Vec<UiAction> {
     let Some(t) = snap.trains.get(&to.train).filter(|t| inset::drives(t)) else {
-        view.radio_log.push(CardRow {
-            mark: Mark::Failed,
-            text: "not sent: pelhaim no longer drives that train".into(),
-        });
+        log_push(
+            view,
+            [CardRow {
+                mark: Mark::Failed,
+                text: "not sent: pelhaim no longer drives that train".into(),
+            }],
+        );
         view.radio_log_open = true;
         return vec![];
     };
@@ -448,10 +530,14 @@ fn compose_send(view: &mut ViewState, snap: &Snapshot, to: Compose, text: String
             },
         )
     };
-    view.radio_log.push(CardRow {
-        mark: Mark::Plain,
-        text: format!("▸ {word} {n}: {}", pelhaim_core::sanitize_line(&text)),
-    });
+    log_push(
+        view,
+        [CardRow {
+            mark: Mark::Plain,
+            text: format!("▸ {word} {n}: {}", pelhaim_core::sanitize_line(&text)),
+        }],
+    );
+    view.radio_log_back = 0;
     vec![UiAction::Command(cmd)]
 }
 
@@ -577,6 +663,8 @@ fn board_key(
         UiKey::Char('=' | '+') if m.cmd => view.zoom_at(KEY_ZOOM, centre),
         UiKey::Char('-') if m.cmd => view.zoom_at(1.0 / KEY_ZOOM, centre),
         UiKey::Up if m.cmd => view.radio_log_open = !view.radio_log_open,
+        UiKey::PageUp if view.radio_log_open => log_scroll(view, LOG_PAGE as isize),
+        UiKey::PageDown if view.radio_log_open => log_scroll(view, -(LOG_PAGE as isize)),
         _ if m.cmd => {}
         UiKey::Char('/') => {
             view.console_focused = true;
@@ -885,6 +973,7 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
             view.console_focused = true;
             vec![]
         }
+        Hit::RadioLog => vec![],
         Hit::Lamp => vec![UiAction::PauseKeepAwake],
         Hit::InsetAction(a) => {
             let train = view.inset.as_ref().and_then(|i| snap.trains.get(&i.train));

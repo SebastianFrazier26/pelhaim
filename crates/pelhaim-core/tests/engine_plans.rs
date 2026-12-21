@@ -1248,3 +1248,27 @@ fn plan_edit_failure_closes_on_valid_save_approve_or_discard() {
     );
     assert!(failures(&e.snapshot()).is_empty(), "discarding closes it");
 }
+
+#[test]
+fn snapshot_lists_running_planners_until_they_end() {
+    let mut e = eng();
+    tick(&mut e, t("09:00:00"));
+    let req = request(&plan_goal(&mut e, "proj", "Ship the parser"));
+    assert_eq!(
+        e.snapshot().planning,
+        [pelhaim_core::Planning {
+            id: req.id,
+            project: "proj".into(),
+            goal: "Ship the parser".into(),
+            revising: false,
+        }]
+    );
+    orch(
+        &mut e,
+        OrchEvent::PlannerFailed {
+            req: req.id,
+            reason: "timed out after 10m".into(),
+        },
+    );
+    assert!(e.snapshot().planning.is_empty());
+}

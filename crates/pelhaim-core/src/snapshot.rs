@@ -34,6 +34,17 @@ pub struct Snapshot {
     /// Owner messages pelhaim holds for trains that are mid-turn, oldest first per train.
     #[serde(default)]
     pub queued: Vec<QueuedMessage>,
+    /// Planner requests still running, oldest first: project and goal only.
+    #[serde(default)]
+    pub planning: Vec<Planning>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Planning {
+    pub id: u32,
+    pub project: String,
+    pub goal: String,
+    pub revising: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]

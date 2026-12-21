@@ -589,6 +589,7 @@ impl Engine {
             plans: self.plan_views(),
             launch_enabled: self.cfg.launch.is_some(),
             queued: self.queued_messages(),
+            planning: self.planning(),
         }
     }
 

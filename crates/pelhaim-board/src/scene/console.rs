@@ -267,13 +267,42 @@ fn draw_input(out: &mut Scene, ov: &Ov, g: &ConsoleGeom, c: &TextInput, focused:
     }
 }
 
+/// What the open log shows: a count of hidden older rows, the visible rows, and a count of
+/// hidden newer ones.
+#[derive(Debug, PartialEq)]
+pub struct LogWindow<'a> {
+    pub earlier: Option<usize>,
+    pub rows: &'a [crate::cards::CardRow],
+    pub later: usize,
+}
+
+pub fn log_window(log: &[crate::cards::CardRow], back: usize, max_rows: usize) -> LogWindow<'_> {
+    let end = log.len() - back.min(log.len());
+    let mut start = end.saturating_sub(max_rows);
+    // The "+N earlier" row takes a row's place, so scroll-back is discoverable.
+    let earlier = (start > 0).then(|| {
+        start += 1;
+        start
+    });
+    LogWindow {
+        earlier,
+        rows: &log[start..end],
+        later: log.len() - end,
+    }
+}
+
 fn draw_radio_log(out: &mut Scene, ov: &Ov, strip_y: f32) {
     let p = &ov.p;
     let log = &ov.inp.view.radio_log;
     let w = LOG_W.min(ov.w);
-    let max_rows = ((ov.h * LOG_MAX_FRAC - 8.0) / LOG_ROW).floor().max(1.0) as usize;
-    let shown = &log[log.len().saturating_sub(max_rows)..];
-    let h = shown.len().max(1) as f32 * LOG_ROW + 8.0;
+    let max_rows = ((ov.h * LOG_MAX_FRAC - 8.0) / LOG_ROW).floor().max(2.0) as usize;
+    let LogWindow {
+        earlier,
+        rows: shown,
+        later,
+    } = log_window(log, ov.inp.view.radio_log_back, max_rows);
+    let rows = shown.len() + usize::from(earlier.is_some()) + usize::from(later > 0);
+    let h = rows.max(1) as f32 * LOG_ROW + 8.0;
     let r = R {
         x: 0.0,
         y: strip_y - h,
@@ -291,10 +320,21 @@ fn draw_radio_log(out: &mut Scene, ov: &Ov, strip_y: f32) {
         1.0,
         p.frame_dash,
     );
+    ov.hit(out, r, Hit::RadioLog);
     let wc = ov.chars_in(w - 30.0, Cut::C5x7);
-    for (i, card) in shown.iter().enumerate() {
-        let y = r.y + 5.0 + i as f32 * LOG_ROW;
+    let mut y = r.y + 5.0;
+    if let Some(n) = earlier {
+        let s = format!("+{n} earlier (PgUp)");
+        ov.text(&mut out.list, &s, PAD_X + 12.0, y, Cut::C5x7, p.done);
+        y += LOG_ROW;
+    }
+    for card in shown {
         draw_card(out, ov, card, PAD_X, y, wc, p.label);
+        y += LOG_ROW;
+    }
+    if later > 0 {
+        let s = format!("+{later} newer (PgDn)");
+        ov.text(&mut out.list, &s, PAD_X + 12.0, y, Cut::C5x7, p.done);
     }
 }
 
