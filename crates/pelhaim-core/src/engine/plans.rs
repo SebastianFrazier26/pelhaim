@@ -77,6 +77,8 @@ pub(super) struct StepState {
     pub(super) untimed: bool,
     /// Taken over in a terminal and not retried since.
     pub(super) taken_over: bool,
+    /// `[git].remove_worktrees` asked for this worktree's removal; never asked twice a run.
+    removal: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -108,6 +110,7 @@ impl StepState {
             checks: Vec::new(),
             untimed: false,
             taken_over: false,
+            removal: false,
         }
     }
 
@@ -193,7 +196,15 @@ impl Engine {
             }
             Command::RetryStation { station, at } => self.retry_station(station, at),
             Command::OpenWorktree { train } => {
-                if let Some(w) = self.trains.get(&train).and_then(|t| t.worktree.as_ref()) {
+                let removed = self
+                    .step_of_train(train)
+                    .is_some_and(|(plan, step)| self.plans[&plan].steps[&step].worktree.is_none());
+                if let Some(w) = self
+                    .trains
+                    .get(&train)
+                    .and_then(|t| t.worktree.as_ref())
+                    .filter(|_| !removed)
+                {
                     let cwd = w.path.clone();
                     self.effects.push(Effect::Job(Job::OpenTerminal { cwd }));
                 }
@@ -421,6 +432,10 @@ impl Engine {
                 session_alive,
             } => self.owner_stopped(train, session_alive),
             OrchEvent::ProcessEnded { train } => self.process_ended(train),
+            OrchEvent::WorktreeRemoved { plan, step } => self.worktree_removed(plan, &step),
+            OrchEvent::WorktreeRemoveFailed { plan, step, reason } => {
+                self.worktree_remove_failed(plan, &step, &reason)
+            }
             OrchEvent::ChecksFinished {
                 station,
                 attempt,
@@ -1083,6 +1098,7 @@ impl Engine {
         }
         let mut changed = self.schedule();
         changed |= self.git_step();
+        changed |= self.worktree_step();
         let ids: Vec<PlanId> = self.plans.keys().copied().collect();
         for id in ids {
             changed |= self.refresh_plan(id);
@@ -1206,6 +1222,84 @@ impl Engine {
             ps.plan.status = PlanStatus::Running;
         }
         self.effects.push(Effect::Job(Job::PrepareWorktree(req)));
+    }
+
+    /// `[git].remove_worktrees`: a Done station's worktree goes once pelhaim runs no process
+    /// in it, it was never handed to a terminal, and no dependant still waits for its own
+    /// worktree (which is built from this station's branch, so the base is still in play).
+    fn worktree_step(&mut self) -> bool {
+        if !self.cfg.launch.as_ref().is_some_and(|l| l.remove_worktrees) {
+            return false;
+        }
+        let mut doomed: Vec<(PlanId, String, String, PathBuf)> = Vec::new();
+        for (id, ps) in &self.plans {
+            for (step, st) in &ps.steps {
+                let Some(path) = &st.worktree else { continue };
+                let eligible = st.status == StationStatus::Done
+                    && !st.removal
+                    && !st.taken_over
+                    && st.train.is_none_or(|t| self.process_gone(t));
+                if !eligible {
+                    continue;
+                }
+                let needed = ps.steps.iter().any(|(other, o)| {
+                    o.worktree.is_none()
+                        && !matches!(o.status, StationStatus::Done | StationStatus::Skipped)
+                        && effective_deps(&ps.plan, other).contains(step)
+                });
+                if !needed {
+                    doomed.push((*id, step.clone(), ps.plan.project.clone(), path.clone()));
+                }
+            }
+        }
+        let changed = !doomed.is_empty();
+        for (plan, step, project, path) in doomed {
+            self.step_mut(plan, &step).removal = true;
+            self.effects.push(Effect::Job(Job::RemoveWorktree {
+                plan,
+                step,
+                project,
+                path,
+            }));
+        }
+        changed
+    }
+
+    fn worktree_removed(&mut self, plan: PlanId, step: &str) -> bool {
+        let Some(st) = self
+            .plans
+            .get_mut(&plan)
+            .and_then(|p| p.steps.get_mut(step))
+        else {
+            return false;
+        };
+        st.worktree = None;
+        true
+    }
+
+    /// Non-blocking, and not retried: a dirty tree is the owner's to look at.
+    fn worktree_remove_failed(&mut self, plan: PlanId, step: &str, reason: &str) -> bool {
+        let Some(ps) = self.plans.get(&plan) else {
+            return false;
+        };
+        let title = ps
+            .plan
+            .steps
+            .iter()
+            .find(|s| s.id == step)
+            .map_or_else(|| step.to_string(), |s| s.title.clone());
+        let line = LineKey::Project(ps.plan.project.clone());
+        let first = sanitize_line(reason.lines().next().unwrap_or_default());
+        self.raise_failure(
+            AlertId(format!("worktree-remove:{}:{step}", plan.0)),
+            None,
+            line,
+            format!(
+                "{title}: worktree not removed ({first}). The branch is kept; nothing retries."
+            ),
+            self.now,
+        );
+        true
     }
 
     /// F30, owner C: Active stations run to `started + estimate × factor`; every

@@ -175,6 +175,11 @@ impl Engine {
         self.effects.push(Effect::Job(Job::EndProcess { train: t }));
     }
 
+    /// pelhaim runs no process for the train: never launched, restored, or ended.
+    pub(super) fn process_gone(&self, train: TrainId) -> bool {
+        self.agents.get(&train).is_none_or(|a| a.dormant || a.ended)
+    }
+
     pub(super) fn process_ended(&mut self, train: TrainId) -> bool {
         if !self.trains.contains_key(&train) {
             return false;

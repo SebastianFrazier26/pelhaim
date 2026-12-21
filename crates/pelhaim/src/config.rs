@@ -758,6 +758,7 @@ impl Config {
             max_concurrent: self.launch.max_concurrent,
             max_check_attempts: self.launch.max_check_attempts,
             branch_prefix: self.git.branch_prefix.clone(),
+            remove_worktrees: self.git.remove_worktrees,
             projects,
         })
     }

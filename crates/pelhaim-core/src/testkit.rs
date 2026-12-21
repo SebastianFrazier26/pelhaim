@@ -49,6 +49,7 @@ pub fn launch_cfg(slugs: &[&str]) -> EngineConfig {
         max_concurrent: 4,
         max_check_attempts: 3,
         branch_prefix: "pelhaim/".into(),
+        remove_worktrees: false,
         projects: slugs
             .iter()
             .map(|s| {

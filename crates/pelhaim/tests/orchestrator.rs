@@ -1400,3 +1400,58 @@ fn end_process_closes_stdin_and_reports_process_ended() {
         OrchEvent::ProcessEnded { train: TrainId(1) }
     );
 }
+
+/// `[git].remove_worktrees`: the job removes a clean worktree and keeps its branch; a dirty
+/// one is reported, never forced.
+#[test]
+fn remove_worktree_job_keeps_branch_and_never_forces() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let mut paths = Vec::new();
+    for (n, leaf) in [(1, "a-41"), (2, "b-42")] {
+        o.run(Job::PrepareWorktree(pelhaim_core::WorktreeReq {
+            station: StationId(n),
+            project: "proj".into(),
+            branch: format!("pelhaim/proj/{leaf}"),
+            path_leaf: leaf.into(),
+            base: "main".into(),
+            merge: Vec::new(),
+        }));
+        match next(&rt, &mut rx) {
+            OrchEvent::WorktreeReady { path, .. } => paths.push(path),
+            other => panic!("{other:?}"),
+        }
+    }
+    let job = |step: &str, path: &PathBuf| Job::RemoveWorktree {
+        plan: PlanId(1),
+        step: step.into(),
+        project: "proj".into(),
+        path: path.clone(),
+    };
+
+    o.run(job("a", &paths[0]));
+    assert_eq!(
+        next(&rt, &mut rx),
+        OrchEvent::WorktreeRemoved {
+            plan: PlanId(1),
+            step: "a".into()
+        }
+    );
+    assert!(!paths[0].exists());
+    assert_eq!(
+        rig.git(&rig.repo, &["branch", "--list", "pelhaim/proj/a-41"]),
+        "pelhaim/proj/a-41"
+    );
+
+    std::fs::write(paths[1].join("scratch.txt"), "unsaved\n").unwrap();
+    o.run(job("b", &paths[1]));
+    match next(&rt, &mut rx) {
+        OrchEvent::WorktreeRemoveFailed { plan, step, reason } => {
+            assert_eq!((plan, step.as_str()), (PlanId(1), "b"));
+            assert!(reason.contains("git worktree remove"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(paths[1].join("scratch.txt").exists(), "never forced");
+}

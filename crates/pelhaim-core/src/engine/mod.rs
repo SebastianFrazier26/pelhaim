@@ -69,6 +69,8 @@ pub struct LaunchEngineCfg {
     pub max_concurrent: u32,
     pub max_check_attempts: u32,
     pub branch_prefix: String,
+    /// `[git].remove_worktrees`: a Done station's worktree is removed; its branch is kept.
+    pub remove_worktrees: bool,
     /// Only configured projects with a `path` (owner D).
     pub projects: BTreeMap<String, ProjectLaunch>,
 }

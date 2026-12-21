@@ -1421,3 +1421,135 @@ fn rejected_signoff_keeps_the_process() {
     assert!(ends(&fx).is_empty());
     assert_eq!(sends(&fx).len(), 1);
 }
+
+fn removals(fx: &[Effect]) -> Vec<(String, PathBuf)> {
+    jobs(fx)
+        .into_iter()
+        .filter_map(|j| match j {
+            Job::RemoveWorktree { step, path, .. } => Some((step, path)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn removing() -> Engine {
+    let mut e = eng_with(|c| c.launch.as_mut().unwrap().remove_worktrees = true);
+    approve(
+        &mut e,
+        vec![
+            step("a", "Lay the groundwork", &[], 1.0),
+            step("b", "Build the parser", &["a"], 1.0),
+        ],
+    );
+    tick(&mut e, t("09:10:00"));
+    ready(&mut e, "a");
+    e
+}
+
+/// `[git].remove_worktrees`: only once the station is Done, its process gone, and no
+/// dependant still waits for its own worktree; the branch is never touched.
+#[test]
+fn done_worktree_removed_after_process_and_dependants() {
+    let mut e = removing();
+    let a_train = agent(&e, "a");
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    assert!(removals(&fx).is_empty(), "the process still runs");
+    let fx = orch(&mut e, OrchEvent::ProcessEnded { train: a_train });
+    assert!(removals(&fx).is_empty(), "b's worktree is not made yet");
+    assert_eq!(status(&e, "b"), StationStatus::Ready);
+
+    let fx = ready(&mut e, "b");
+    assert_eq!(
+        removals(&fx),
+        [("a".to_string(), PathBuf::from("/wt/proj/a"))]
+    );
+    let Some(Job::RemoveWorktree { project, .. }) = jobs(&fx)
+        .into_iter()
+        .find(|j| matches!(j, Job::RemoveWorktree { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(project, "proj");
+    assert!(
+        removals(&tick(&mut e, t("10:05:00"))).is_empty(),
+        "asked once"
+    );
+
+    let plan = e.snapshot().plans.keys().next().copied().unwrap();
+    let fx = orch(
+        &mut e,
+        OrchEvent::WorktreeRemoved {
+            plan,
+            step: "a".into(),
+        },
+    );
+    assert!(fx.iter().any(|f| matches!(
+        f,
+        Effect::Persist(OwnerEvent::StationChanged { step, worktree: None, branch: Some(_), .. }, _)
+            if step == "a"
+    )), "the row forgets the worktree and keeps the branch");
+    let fx = e.apply(Input::Command(Command::OpenWorktree { train: a_train }));
+    assert!(jobs(&fx).is_empty(), "no terminal in a removed worktree");
+
+    // b: a removal that fails is a Failure, and nothing retries it.
+    let b_train = agent(&e, "b");
+    finish(&mut e, "b", t("11:00:00"));
+    let fx = orch(&mut e, OrchEvent::ProcessEnded { train: b_train });
+    assert_eq!(removals(&fx).len(), 1);
+    orch(
+        &mut e,
+        OrchEvent::WorktreeRemoveFailed {
+            plan,
+            step: "b".into(),
+            reason: "git worktree remove: contains modified or untracked files\nuse --force".into(),
+        },
+    );
+    let failure = open_alert(&e.snapshot(), |k| matches!(k, AlertKind::Failure { .. }));
+    let AlertKind::Failure { reason } = &failure.kind else {
+        unreachable!()
+    };
+    assert!(reason.contains("modified or untracked"), "{reason}");
+    assert!(!reason.contains("--force"), "the first line only");
+    assert!(reason.contains("branch is kept"), "{reason}");
+    assert!(removals(&tick(&mut e, t("11:05:00"))).is_empty());
+}
+
+#[test]
+fn worktrees_kept_by_default_and_after_take_over() {
+    let mut e = eng();
+    approve(&mut e, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    tick(&mut e, t("09:10:00"));
+    ready(&mut e, "a");
+    let train = agent(&e, "a");
+    finish(&mut e, "a", t("10:00:00"));
+    let fx = orch(&mut e, OrchEvent::ProcessEnded { train });
+    assert!(
+        removals(&fx).is_empty(),
+        "remove_worktrees is off by default"
+    );
+
+    let mut e = eng_with(|c| c.launch.as_mut().unwrap().remove_worktrees = true);
+    approve(&mut e, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    tick(&mut e, t("09:10:00"));
+    ready(&mut e, "a");
+    let train = agent(&e, "a");
+    orch(
+        &mut e,
+        OrchEvent::Launched {
+            train,
+            key: Some(SessionKey::claude("A")),
+        },
+    );
+    orch(&mut e, OrchEvent::TakenOver { train });
+    turn_end(&mut e, &SessionKey::claude("A"), None, t("09:50:00"));
+    let stopped = open_alert(&e.snapshot(), |k| matches!(k, AlertKind::Stopped { .. }));
+    let (out, _) = answer(&mut e, &stopped.id, Choice::Options(vec![0]));
+    assert_eq!(out, AnswerOutcome::Accepted);
+    let fx = finished(&mut e, "a", 1, vec![pass(&["cargo", "test"])]);
+    assert_eq!(status(&e, "a"), StationStatus::Done);
+    assert!(removals(&fx).is_empty());
+    assert!(
+        removals(&tick(&mut e, t("10:30:00"))).is_empty(),
+        "the owner's terminal may be in it"
+    );
+}

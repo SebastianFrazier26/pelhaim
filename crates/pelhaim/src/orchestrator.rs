@@ -38,10 +38,6 @@ const NO_PROCESS: &str = "pelhaim runs no process for this train (it may have re
 /// take-over terminal and the plan editor. `run` never blocks: each job is a task on `rt`,
 /// and a train's jobs run in order on that train's own lane. Dropping the orchestrator
 /// kills every child it spawned, except a take-over terminal (spawned detached on purpose).
-///
-/// `[git].remove_worktrees` is not acted on yet: a Done station's agent process is never
-/// stopped (parked for the owner), so removing its worktree would pull the directory out
-/// from under a live process.
 pub struct Orchestrator {
     rt: tokio::runtime::Handle,
     shared: Arc<Shared>,
@@ -250,6 +246,7 @@ fn train_of(job: &Job) -> Option<TrainId> {
         | Job::VerifyRefs { .. }
         | Job::FillPrs { .. }
         | Job::PushAndOpenPrs { .. }
+        | Job::RemoveWorktree { .. }
         | Job::OpenTerminal { .. } => None,
     }
 }
@@ -619,6 +616,22 @@ async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
             project,
             prs,
         } => push_and_open(&sh, &ev, alert, &project, &prs).await,
+        Job::RemoveWorktree {
+            plan,
+            step,
+            project,
+            path,
+        } => {
+            let removed = match sh.git(&project) {
+                Ok(git) => git.remove_worktree(&path).await.map_err(|e| e.to_string()),
+                Err(why) => Err(why),
+            };
+            let e = match removed {
+                Ok(()) => OrchEvent::WorktreeRemoved { plan, step },
+                Err(reason) => OrchEvent::WorktreeRemoveFailed { plan, step, reason },
+            };
+            send(&ev, e).await;
+        }
         Job::OpenTerminal { cwd } => {
             let name = format!("shell-{}", uuid::Uuid::new_v4().simple());
             let argv = vec![sh.shell.clone()];

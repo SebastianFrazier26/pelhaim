@@ -94,6 +94,13 @@ pub enum Job {
     Stop {
         train: TrainId,
     },
+    /// `[git].remove_worktrees`: `git worktree remove` (never forced); the branch stays.
+    RemoveWorktree {
+        plan: PlanId,
+        step: String,
+        project: String,
+        path: PathBuf,
+    },
     /// The train's station is Done: its process is shut down (stdin closed, then signals).
     EndProcess {
         train: TrainId,
@@ -201,6 +208,15 @@ pub enum OrchEvent {
     Stopped {
         train: TrainId,
         session_alive: bool,
+    },
+    WorktreeRemoved {
+        plan: PlanId,
+        step: String,
+    },
+    WorktreeRemoveFailed {
+        plan: PlanId,
+        step: String,
+        reason: String,
     },
     /// After `EndProcess`: pelhaim runs no process for the train any more.
     ProcessEnded {
