@@ -1346,7 +1346,7 @@ Keyboard-only use must be complete.
 - **Placement:** anchored next to the train's tag, flipping above or below to stay on screen, like the spike. The connector line runs to the tag.
 - **Stacking:** at most **one popup open at a time**. Others queue in the tray, with a count badge on the console strip. This prevents a wall of modals.
 - **Observed sessions:** options are shown read-only, with `Answer in terminal` and `Copy session id`. When the answer shows up in the log, the alert closes itself and offers `[Log decision]`.
-- **Results and failures:** a `Result` alert shows the train's final message summarised as a checklist (§9.5), with `[Open transcript]` and `[Log decision]`. `Failure` adds `[Retry station]` (Launch/Direct only).
+- **Results and failures:** a `Result` alert shows the train's final message summarised as a checklist (§9.5), with `[Open transcript]` and `[Log decision]`. `Failure` adds `[Retry station]` (Launch/Direct only), or `[Retry]` when filling a pull-request approval or verifying refs failed (owner, 2026-12-21).
 - **Plan review:** a larger popup with the step list as checkbox rows. Unchecking a step skips it.
   - `[Approve & depart]`, `[Edit]` (§9.6) and `[Discard]`.
   - Behind the popup, the board shows the draft plan's stations in dim cyan.

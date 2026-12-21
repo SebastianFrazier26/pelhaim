@@ -281,6 +281,12 @@ fn log_event(e: &OrchEvent) {
                 "job failed"
             );
         }
+        OrchEvent::PrsFillFailed { .. } => {
+            tracing::warn!(what = "fill pull requests", "job failed");
+        }
+        OrchEvent::RefsCheckFailed { station, .. } => {
+            tracing::warn!(what = "verify refs", station = station.0, "job failed");
+        }
         _ => {}
     }
 }
@@ -607,20 +613,23 @@ async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
                 Ok(git) => git.moved(&before).await.map_err(|e| e.to_string()),
                 Err(why) => Err(why),
             };
-            match moved {
-                Ok(moved) => send(&ev, OrchEvent::RefsChecked { station, moved }).await,
-                Err(why) => job_failed(&ev, "verify refs", None, why).await,
-            }
+            let e = match moved {
+                Ok(moved) => OrchEvent::RefsChecked { station, moved },
+                Err(reason) => OrchEvent::RefsCheckFailed { station, reason },
+            };
+            send(&ev, e).await;
         }
         Job::FillPrs {
             alert_key,
             project,
             prs,
-        } => match fill_prs(&sh, &project, prs).await {
-            Ok(prs) => send(&ev, OrchEvent::PrsFilled { alert_key, prs }).await,
-            // Parked for the owner: nothing re-asks, the Failure makes it visible.
-            Err(why) => job_failed(&ev, "fill pull requests", None, why).await,
-        },
+        } => {
+            let e = match fill_prs(&sh, &project, prs).await {
+                Ok(prs) => OrchEvent::PrsFilled { alert_key, prs },
+                Err(reason) => OrchEvent::PrsFillFailed { alert_key, reason },
+            };
+            send(&ev, e).await;
+        }
         Job::PushAndOpenPrs {
             alert,
             project,

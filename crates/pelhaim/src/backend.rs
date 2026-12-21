@@ -138,7 +138,8 @@ fn stamped(c: Command, now: chrono::DateTime<chrono::Utc>) -> Command {
         Command::RetryStation { station, .. } => Command::RetryStation { station, at: now },
         c @ (Command::ExportPending
         | Command::PauseKeepAwake { .. }
-        | Command::OpenWorktree { .. }) => c,
+        | Command::OpenWorktree { .. }
+        | Command::RetryJob { .. }) => c,
     }
 }
 

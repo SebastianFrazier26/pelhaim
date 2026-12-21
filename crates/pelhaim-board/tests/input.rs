@@ -8,7 +8,7 @@ use pelhaim_board::{
 };
 use pelhaim_core::testkit::{sample_board, secs};
 use pelhaim_core::{
-    AlertId, AlertKind, AlertState, Answer, AnsweredBy, Choice, LineKey, Origin, Snapshot,
+    Alert, AlertId, AlertKind, AlertState, Answer, AnsweredBy, Choice, LineKey, Origin, Snapshot,
     TagResolution, TrainId, TrainState,
 };
 
@@ -1377,6 +1377,42 @@ fn failure_popup_retry_station_sends_retry() {
         Hit::Alert {
             id: f.clone(),
             button: AlertButton::RetryStation,
+        },
+        false,
+    );
+    assert_eq!(acts, [retry]);
+}
+
+/// Owner, 2026-12-21: `[R] Retry` on a failed fill or refs check re-runs its job.
+#[test]
+fn failure_popup_retry_job_sends_retry() {
+    let mut snap = sample_board();
+    let f = AlertId("fill-failed:git:1:a".into());
+    snap.alerts.push(Alert {
+        id: f.clone(),
+        train: None,
+        line: LineKey::Project("proj".into()),
+        kind: AlertKind::Failure {
+            reason: "fill pull requests failed: git log: timed out after 2m".into(),
+        },
+        created: snap.now,
+        state: AlertState::Open,
+        answerable: false,
+        decision: None,
+    });
+    let retry = UiAction::Command(pelhaim_core::Command::RetryJob { alert: f.clone() });
+    let mut view = open_popup(&f);
+    assert_eq!(
+        key(&mut view, &snap, UiKey::Char('r')),
+        std::slice::from_ref(&retry)
+    );
+    let mut view = open_popup(&f);
+    let acts = click_hit(
+        &mut view,
+        &snap,
+        Hit::Alert {
+            id: f.clone(),
+            button: AlertButton::RetryJob,
         },
         false,
     );

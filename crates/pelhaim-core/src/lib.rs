@@ -30,7 +30,8 @@ pub use model::{
 };
 pub use number::{format_train_number, train_number};
 pub use orch::{
-    CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, PrSpec, RefSnapshot, Signal, WorktreeReq,
+    CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, PrSpec, RefSnapshot, RetryableJob,
+    Signal, WorktreeReq,
 };
 pub use plan::{Check, FlagReason, Plan, PlanError, PlanLayout, PlanStatus, PlanStep, SignoffFlag};
 pub use snapshot::{LineView, PlanView, Snapshot};

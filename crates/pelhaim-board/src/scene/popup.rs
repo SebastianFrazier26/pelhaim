@@ -1,7 +1,7 @@
 use pelhaim_core::{
-    Alert, AlertId, AlertKind, AlertState, Check, LineKey, PlanStatus, PlanView, SignoffFlag,
-    Snapshot, StationId, StationStatus, Train, Ts, estimate_secs_from_hours, format_train_number,
-    sanitize_line, title_from_prompt, truncate_chars,
+    Alert, AlertId, AlertKind, AlertState, Check, LineKey, PlanStatus, PlanView, RetryableJob,
+    SignoffFlag, Snapshot, StationId, StationStatus, Train, Ts, estimate_secs_from_hours,
+    format_train_number, sanitize_line, title_from_prompt, truncate_chars,
 };
 
 use super::{
@@ -219,6 +219,9 @@ pub fn buttons(snap: &Snapshot, a: &Alert) -> Vec<PopupButton> {
                 b('1', "Retry", AlertButton::Option(0), live),
                 b('N', "Not now", AlertButton::NotNow, true),
             ]
+        }
+        AlertKind::Failure { .. } if RetryableJob::from_alert(&a.id).is_some() => {
+            vec![b('R', "Retry", AlertButton::RetryJob, true)]
         }
         AlertKind::Failure { .. } => failed_station(a)
             .filter(|&st| station_is(snap, st, StationStatus::Failed))

@@ -93,6 +93,8 @@ pub enum AlertButton {
     /// GitApproval `[N] Not now`: back to the tray, exactly like ✕.
     NotNow,
     RetryStation,
+    /// A failed fill of pull requests or refs check: `Command::RetryJob`.
+    RetryJob,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -9,7 +9,7 @@ use crate::milestone::estimate_secs_from_hours;
 use crate::model::{
     Alert, AlertKind, AlertState, LineKey, Origin, StationStatus, StationTiming, TrainState, Who,
 };
-use crate::orch::{CheckResult, Job, PrSpec};
+use crate::orch::{CheckResult, Job, PrSpec, RetryableJob};
 use crate::plan::{Check, PlanStatus, SignoffFlag, layout, requires_signoff};
 use crate::text::{sanitize_line, truncate_chars};
 
@@ -64,6 +64,7 @@ impl Approval {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ApprovalState {
     Filling,
+    FillFailed,
     Raised,
     Pushing,
     Opened,
@@ -445,19 +446,26 @@ impl Engine {
         }
     }
 
+    /// The step a station (or its worktree request) belongs to: (plan, step state).
+    fn checked_step(&self, station: StationId) -> Option<(PlanId, &super::plans::StepState)> {
+        self.plans.iter().find_map(|(id, ps)| {
+            ps.steps.values().find_map(|st| {
+                let ours = st.station == Some(station)
+                    || st.req.as_ref().is_some_and(|r| r.station == station);
+                ours.then_some((*id, st))
+            })
+        })
+    }
+
     /// A violation (§7.8 step 3): raised red, the station carries on.
     pub(super) fn refs_checked(&mut self, station: StationId, moved: Vec<String>) -> bool {
         if moved.is_empty() {
             return false;
         }
-        let found = self.plans.iter().find_map(|(id, ps)| {
-            ps.steps.values().find_map(|st| {
-                let ours = st.station == Some(station)
-                    || st.req.as_ref().is_some_and(|r| r.station == station);
-                ours.then_some((*id, st.train, st.attempts))
-            })
-        });
-        let Some((plan, train, attempt)) = found else {
+        let Some((plan, train, attempt)) = self
+            .checked_step(station)
+            .map(|(plan, st)| (plan, st.train, st.attempts))
+        else {
             return false;
         };
         let id = AlertId(format!("refs-moved:{}:{attempt}", station.0));
@@ -595,6 +603,77 @@ impl Engine {
             true,
         );
         self.raise(alert);
+        true
+    }
+
+    /// The station carries on unverified until the owner retries the check.
+    pub(super) fn refs_check_failed(&mut self, station: StationId, reason: &str) -> bool {
+        let Some(plan) = self.checked_step(station).map(|(plan, _)| plan) else {
+            return false;
+        };
+        self.raise_failure(
+            RetryableJob::VerifyRefs { station }.alert_id(),
+            None,
+            self.project_line(plan),
+            format!("verify refs failed: {reason}. Retry to try again."),
+            self.now,
+        );
+        true
+    }
+
+    /// The approval waits, unraised, until the owner retries the fill.
+    pub(super) fn prs_fill_failed(&mut self, key: &str, reason: &str) -> bool {
+        let Some(plan) = self.approval(key, ApprovalState::Filling) else {
+            return false;
+        };
+        self.approval_mut(plan, key).state = ApprovalState::FillFailed;
+        self.raise_failure(
+            RetryableJob::FillPrs {
+                alert_key: key.to_string(),
+            }
+            .alert_id(),
+            None,
+            self.project_line(plan),
+            format!("fill pull requests failed: {reason}. Retry to try again."),
+            self.now,
+        );
+        true
+    }
+
+    /// `Command::RetryJob`: the Failure goes and its job runs again; a stale alert (its
+    /// approval or snapshot gone) is left as it is.
+    pub(super) fn retry_job(&mut self, alert: &AlertId) -> bool {
+        let job = match RetryableJob::from_alert(alert) {
+            Some(RetryableJob::FillPrs { alert_key }) => {
+                let Some(plan) = self.approval(&alert_key, ApprovalState::FillFailed) else {
+                    return false;
+                };
+                let approval = self.approval_mut(plan, &alert_key);
+                approval.state = ApprovalState::Filling;
+                let prs = approval.prs.clone();
+                Job::FillPrs {
+                    alert_key,
+                    project: self.plans[&plan].plan.project.clone(),
+                    prs,
+                }
+            }
+            Some(RetryableJob::VerifyRefs { station }) => {
+                let Some((plan, Some(before))) = self
+                    .checked_step(station)
+                    .map(|(plan, st)| (plan, st.refs.clone()))
+                else {
+                    return false;
+                };
+                Job::VerifyRefs {
+                    station,
+                    project: self.plans[&plan].plan.project.clone(),
+                    before,
+                }
+            }
+            None => return false,
+        };
+        self.expire_where(|a| &a.id == alert);
+        self.effects.push(Effect::Job(job));
         true
     }
 

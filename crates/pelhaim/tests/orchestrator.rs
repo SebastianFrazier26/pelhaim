@@ -1338,6 +1338,46 @@ fn git_jobs_prepare_fill_and_push_only_the_train_branch() {
     assert_eq!(rig.log("argv-gh.log").len(), 1);
 }
 
+/// Owner, 2026-12-21: a failed fill or refs check names its approval or station, so the
+/// engine can offer Retry.
+#[test]
+fn failed_fill_and_refs_check_name_what_to_retry() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::FillPrs {
+        alert_key: "git:1:a".into(),
+        project: "proj".into(),
+        prs: vec![pelhaim_core::PrSpec {
+            branch: "pelhaim/proj/missing-1".into(),
+            base: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+            commits: Vec::new(),
+            diffstat: String::new(),
+        }],
+    });
+    match next(&rt, &mut rx) {
+        OrchEvent::PrsFillFailed { alert_key, reason } => {
+            assert_eq!(alert_key, "git:1:a");
+            assert!(reason.starts_with("git log: "), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    o.run(Job::VerifyRefs {
+        station: StationId(4),
+        project: "nope".into(),
+        before: Default::default(),
+    });
+    match next(&rt, &mut rx) {
+        OrchEvent::RefsCheckFailed { station, reason } => {
+            assert_eq!(station, StationId(4));
+            assert!(reason.contains("nope"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Owner, 2026-12-21: a hung `gh` is killed at its limit and reported as a failed push, which
 /// puts the approval back in the tray so approving again retries.
 #[test]

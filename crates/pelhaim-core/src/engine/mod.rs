@@ -168,6 +168,10 @@ pub enum Command {
         station: StationId,
         at: Ts,
     },
+    /// Re-runs the job behind a Failure alert that `RetryableJob::from_alert` names.
+    RetryJob {
+        alert: AlertId,
+    },
     OpenWorktree {
         train: TrainId,
     },

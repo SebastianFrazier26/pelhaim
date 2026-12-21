@@ -5,8 +5,9 @@ use pelhaim_core::testkit::*;
 use pelhaim_core::{
     Alert, AlertId, AlertKind, AlertState, Answer, AnswerOutcome, Check, CheckResult, Choice,
     Command, Decision, Effect, Engine, EngineConfig, Input, Job, OrchEvent, Origin, OwnerEvent,
-    PlanId, PlanStep, PrSpec, RefSnapshot, RestoredState, SessionKey, Signal, SignoffFlag,
-    Snapshot, StationId, StationStatus, StationTiming, TrainId, TrainState, Ts, Who, WorktreeReq,
+    PlanId, PlanStep, PrSpec, RefSnapshot, RestoredState, RetryableJob, SessionKey, Signal,
+    SignoffFlag, Snapshot, StationId, StationStatus, StationTiming, TrainId, TrainState, Ts, Who,
+    WorktreeReq,
 };
 
 fn t(hms: &str) -> Ts {
@@ -1552,4 +1553,128 @@ fn worktrees_kept_by_default_and_after_take_over() {
         removals(&tick(&mut e, t("10:30:00"))).is_empty(),
         "the owner's terminal may be in it"
     );
+}
+
+fn failure_reason(a: &Alert) -> &str {
+    match &a.kind {
+        AlertKind::Failure { reason } => reason,
+        other => panic!("not a Failure: {other:?}"),
+    }
+}
+
+fn retry(e: &mut Engine, alert: &AlertId) -> Vec<Effect> {
+    e.apply(Input::Command(Command::RetryJob {
+        alert: alert.clone(),
+    }))
+}
+
+/// Owner, 2026-12-21: a failed fill raises a Failure whose `[R] Retry` asks for the same
+/// PRs again; the approval is raised only once a fill succeeds.
+#[test]
+fn failed_fill_is_retried_from_its_failure() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("one FillPrs: {fx:?}")
+    };
+    orch(
+        &mut e,
+        OrchEvent::PrsFillFailed {
+            alert_key: key.clone(),
+            reason: "git log: timed out after 2m".into(),
+        },
+    );
+    let id = RetryableJob::FillPrs {
+        alert_key: key.clone(),
+    }
+    .alert_id();
+    let s = e.snapshot();
+    let f = s.alerts.iter().find(|a| a.id == id && a.is_open()).unwrap();
+    assert_eq!(
+        failure_reason(f),
+        "fill pull requests failed: git log: timed out after 2m. Retry to try again."
+    );
+    assert_eq!(f.line, pelhaim_core::LineKey::Project("proj".into()));
+    assert!(
+        !s.alerts
+            .iter()
+            .any(|a| matches!(a.kind, AlertKind::GitApproval { .. })),
+        "nothing to approve before a fill succeeds"
+    );
+    assert!(
+        fills(&tick(&mut e, t("10:01:00"))).is_empty(),
+        "never re-asked by itself"
+    );
+
+    let fx = retry(&mut e, &id);
+    assert_eq!(fills(&fx), [(key.clone(), prs.clone())]);
+    assert!(
+        !e.snapshot()
+            .alerts
+            .iter()
+            .any(|a| a.id == id && a.is_open())
+    );
+    assert!(
+        jobs(&retry(&mut e, &id)).is_empty(),
+        "a fill already running"
+    );
+
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    open_alert(&e.snapshot(), |k| {
+        matches!(k, AlertKind::GitApproval { .. })
+    });
+    assert!(jobs(&retry(&mut e, &id)).is_empty(), "a stale Retry");
+}
+
+/// Owner, 2026-12-21: a failed refs check raises a Failure whose `[R] Retry` checks again
+/// against the snapshot taken when the worktree was made; the station carries on.
+#[test]
+fn failed_refs_check_is_retried_from_its_failure() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let a = sid(&e, "a");
+    complete(&mut e, "a");
+    orch(
+        &mut e,
+        OrchEvent::RefsCheckFailed {
+            station: a,
+            reason: "git for-each-ref: timed out after 2m".into(),
+        },
+    );
+    assert_eq!(status(&e, "a"), StationStatus::Checking);
+    let id = RetryableJob::VerifyRefs { station: a }.alert_id();
+    let s = e.snapshot();
+    let f = s.alerts.iter().find(|x| x.id == id && x.is_open()).unwrap();
+    assert_eq!(
+        failure_reason(f),
+        "verify refs failed: git for-each-ref: timed out after 2m. Retry to try again."
+    );
+
+    let fx = retry(&mut e, &id);
+    assert_eq!(
+        jobs(&fx),
+        [Job::VerifyRefs {
+            station: a,
+            project: "proj".into(),
+            before: refs(),
+        }]
+    );
+    assert!(
+        !e.snapshot()
+            .alerts
+            .iter()
+            .any(|x| x.id == id && x.is_open())
+    );
+
+    let unknown = RetryableJob::VerifyRefs {
+        station: StationId(999),
+    }
+    .alert_id();
+    assert!(jobs(&retry(&mut e, &unknown)).is_empty());
+    assert!(jobs(&retry(&mut e, &AlertId("station-failed:1".into()))).is_empty());
 }

@@ -190,9 +190,17 @@ pub enum OrchEvent {
         station: StationId,
         moved: Vec<String>,
     },
+    RefsCheckFailed {
+        station: StationId,
+        reason: String,
+    },
     PrsFilled {
         alert_key: String,
         prs: Vec<PrSpec>,
+    },
+    PrsFillFailed {
+        alert_key: String,
+        reason: String,
     },
     PrsOpened {
         alert: AlertId,
@@ -230,6 +238,38 @@ pub enum OrchEvent {
         train: Option<TrainId>,
         reason: String,
     },
+}
+
+/// A job whose failure `Command::RetryJob` can run again, named by its Failure alert's id
+/// (owner, 2026-12-21).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RetryableJob {
+    FillPrs { alert_key: String },
+    VerifyRefs { station: StationId },
+}
+
+impl RetryableJob {
+    const FILL: &'static str = "fill-failed:";
+    const VERIFY: &'static str = "verify-failed:";
+
+    pub fn alert_id(&self) -> AlertId {
+        AlertId(match self {
+            RetryableJob::FillPrs { alert_key } => format!("{}{alert_key}", Self::FILL),
+            RetryableJob::VerifyRefs { station } => format!("{}{}", Self::VERIFY, station.0),
+        })
+    }
+
+    pub fn from_alert(id: &AlertId) -> Option<RetryableJob> {
+        if let Some(key) = id.0.strip_prefix(Self::FILL) {
+            return Some(RetryableJob::FillPrs {
+                alert_key: key.to_string(),
+            });
+        }
+        let n = id.0.strip_prefix(Self::VERIFY)?.parse().ok()?;
+        Some(RetryableJob::VerifyRefs {
+            station: StationId(n),
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -272,4 +312,31 @@ pub struct PrSpec {
     pub body: String,
     pub commits: Vec<String>,
     pub diffstat: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_job_round_trips_through_its_alert_id() {
+        for job in [
+            RetryableJob::FillPrs {
+                alert_key: "git:3:a".into(),
+            },
+            RetryableJob::VerifyRefs {
+                station: StationId(7),
+            },
+        ] {
+            assert_eq!(RetryableJob::from_alert(&job.alert_id()), Some(job));
+        }
+        for other in [
+            "station-failed:7",
+            "verify-failed:x",
+            "job-failed:send:1",
+            "",
+        ] {
+            assert_eq!(RetryableJob::from_alert(&AlertId(other.into())), None);
+        }
+    }
 }

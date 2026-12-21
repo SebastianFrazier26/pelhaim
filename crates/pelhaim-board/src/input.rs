@@ -845,7 +845,10 @@ fn alert_click(
             }
         }
         AlertButton::Close | AlertButton::NotNow => close_popup(view, snap),
-        AlertButton::Edit | AlertButton::Field | AlertButton::RetryStation => {
+        AlertButton::Edit
+        | AlertButton::Field
+        | AlertButton::RetryStation
+        | AlertButton::RetryJob => {
             let Some(a) = find(snap, &id) else {
                 return vec![];
             };
@@ -876,6 +879,9 @@ fn alert_click(
                     })
                     .into_iter()
                     .collect(),
+                (_, AlertButton::RetryJob) => {
+                    vec![UiAction::Command(Command::RetryJob { alert: id })]
+                }
                 _ => vec![],
             }
         }

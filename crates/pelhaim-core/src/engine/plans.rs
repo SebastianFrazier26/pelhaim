@@ -195,6 +195,7 @@ impl Engine {
                 false
             }
             Command::RetryStation { station, at } => self.retry_station(station, at),
+            Command::RetryJob { alert } => self.retry_job(&alert),
             Command::OpenWorktree { train } => {
                 let removed = self
                     .step_of_train(train)
@@ -443,7 +444,13 @@ impl Engine {
                 diffstat,
             } => self.checks_finished(station, attempt, results, diffstat),
             OrchEvent::RefsChecked { station, moved } => self.refs_checked(station, moved),
+            OrchEvent::RefsCheckFailed { station, reason } => {
+                self.refs_check_failed(station, &reason)
+            }
             OrchEvent::PrsFilled { alert_key, prs } => self.prs_filled(&alert_key, prs),
+            OrchEvent::PrsFillFailed { alert_key, reason } => {
+                self.prs_fill_failed(&alert_key, &reason)
+            }
             OrchEvent::PrsOpened { alert, urls } => self.prs_opened(&alert, urls),
             OrchEvent::PushFailed { alert, reason } => self.push_failed(&alert, &reason),
             OrchEvent::JobFailed {

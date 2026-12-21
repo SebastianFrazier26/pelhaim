@@ -1199,6 +1199,22 @@ fn failure_for_a_failed_station_offers_retry_station() {
     ));
     let p = plan(&snap, &with_popup("log-error:x"));
     assert!(!texts(&p).iter().any(|r| r.contains("Retry station")));
+
+    // Owner, 2026-12-21: a failed fill or refs check offers a plain Retry.
+    for id in ["fill-failed:git:1:a", "verify-failed:3"] {
+        let mut snap = sample_board();
+        snap.alerts.push(alert(
+            id,
+            AlertKind::Failure {
+                reason: "fill pull requests failed: git log: timed out after 2m".into(),
+            },
+            "2026-11-23T14:29:00Z",
+            AlertState::Open,
+        ));
+        let p = plan(&snap, &with_popup(id));
+        assert_eq!(row_with(&p, "[R] Retry").hit, Some(AlertButton::RetryJob));
+        assert!(!texts(&p).iter().any(|r| r.contains("Retry station")));
+    }
 }
 
 #[test]
