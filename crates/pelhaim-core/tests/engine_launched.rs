@@ -1092,8 +1092,31 @@ fn park_only_when_project_allows() {
             .unwrap()
     };
     assert_eq!(row(&e, d[0].id).who, Who::AgentDefaultOwnerConfirmed);
+    assert_eq!(row(&e, d[0].id).title, "Which date format?: ISO 8601");
+    assert_eq!(
+        default_answered(&fx),
+        [(d[0].id, true)],
+        "persisted, so a restart keeps the confirmation"
+    );
+    // Owner decision 2026-12-20: a new dated row, exported like any other; the old
+    // entry is never rewritten.
+    let confirm = decisions(&fx);
+    assert_eq!(confirm.len(), 1);
+    assert_ne!(confirm[0].id, d[0].id);
+    assert_eq!(confirm[0].title, "Confirmed: Which date format?: ISO 8601");
+    assert_eq!(
+        confirm[0].why,
+        "Owner confirmed the agent default logged 2026-12-17"
+    );
+    assert_eq!(confirm[0].who, Who::Owner);
+    assert_eq!(confirm[0].project, "proj");
+    assert_eq!(
+        confirm[0].source_alert,
+        Some(AlertId(format!("{}:answer", p.id.0)))
+    );
+    assert_eq!(exported(&fx), [confirm[0].id]);
 
-    // Overriding it rewrites the row and tells the train.
+    // Overriding it logs a new row naming the default, leaves the old one, and tells the train.
     let fx = signal(
         &mut e,
         train,
@@ -1118,8 +1141,47 @@ fn park_only_when_project_allows() {
         )]
     );
     let r = row(&e, d2);
-    assert_eq!(r.title, "Which port?: 8080 → owner: 9000");
-    assert_eq!(r.who, Who::Owner);
+    assert_eq!(r.title, "Which port?: 8080");
+    assert_eq!(r.who, Who::AgentDefaultUnconfirmed);
+    assert_eq!(default_answered(&fx), [(d2, false)]);
+    let over = decisions(&fx);
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].title, "Which port?: 8080 → owner: 9000");
+    assert_eq!(
+        over[0].why,
+        "Owner overrode the agent default logged 2026-12-17"
+    );
+    assert_eq!(over[0].who, Who::Owner);
+    assert_eq!(exported(&fx), [over[0].id]);
+
+    // Answered once: a second answer neither logs nor persists anything.
+    let (out, fx) = answer(&mut e, &p.id, Choice::Text("9001".into()));
+    assert_ne!(out, AnswerOutcome::Accepted);
+    assert!(decisions(&fx).is_empty() && default_answered(&fx).is_empty());
+}
+
+fn default_answered(fx: &[Effect]) -> Vec<(pelhaim_core::DecisionId, bool)> {
+    fx.iter()
+        .filter_map(|f| match f {
+            Effect::Persist(
+                OwnerEvent::DefaultAnswered {
+                    original,
+                    confirmed,
+                },
+                _,
+            ) => Some((*original, *confirmed)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn exported(fx: &[Effect]) -> Vec<pelhaim_core::DecisionId> {
+    fx.iter()
+        .filter_map(|f| match f {
+            Effect::ExportDecision(d) => Some(d.id),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]

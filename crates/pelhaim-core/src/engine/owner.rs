@@ -366,7 +366,9 @@ impl Engine {
             AfterAnswer::MarkComplete(train) => {
                 self.step_complete(train, "Marked complete by the owner".into(), None, true);
             }
-            AfterAnswer::Park(train, decision, act) => self.answer_park(train, decision, act),
+            AfterAnswer::Park(train, decision, act) => {
+                self.answer_park(train, decision, act, &alert_id, a.origin, now)
+            }
             AfterAnswer::Signoff(station, act) => {
                 self.apply_signoff(station, act, &alert_id, a.origin, now)
             }

@@ -3,7 +3,7 @@ use std::path::Path;
 use chrono::{DateTime, SecondsFormat, Utc};
 use pelhaim_core::{
     AlertId, AssignTarget, Decision, OwnerEvent, RestoredPlan, RestoredState, RestoredStation,
-    SavedPlan, SessionKey, StationTiming, Ts,
+    SavedPlan, SessionKey, StationTiming, Ts, Who,
 };
 use rusqlite::{Connection, Transaction, params};
 
@@ -298,6 +298,25 @@ fn project(tx: &Transaction<'_>, ev: &OwnerEvent, at: Ts) -> Result<(), StoreErr
                 params![id.0],
             )?;
         }
+        // Only `who`: the title feeds the log entry's marker hash, so a changed title would
+        // make a replayed export write the entry a second time.
+        OwnerEvent::DefaultAnswered {
+            original,
+            confirmed: true,
+        } => {
+            tx.execute(
+                "UPDATE decisions SET json = json_set(json, '$.who', ?2) WHERE id = ?1",
+                params![
+                    original.0,
+                    serde_json::to_value(Who::AgentDefaultOwnerConfirmed)?
+                        .as_str()
+                        .unwrap_or_default()
+                ],
+            )?;
+        }
+        OwnerEvent::DefaultAnswered {
+            confirmed: false, ..
+        } => {}
         OwnerEvent::PlanSaved(p) => {
             tx.execute(
                 "INSERT INTO plans(id, project, json) VALUES (?1, ?2, ?3)
@@ -355,6 +374,7 @@ fn kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::Answered { .. } => "Answered",
         OwnerEvent::DecisionLogged(_) => "DecisionLogged",
         OwnerEvent::DecisionExported { .. } => "DecisionExported",
+        OwnerEvent::DefaultAnswered { .. } => "DefaultAnswered",
         OwnerEvent::StationTimed(_) => "StationTimed",
         OwnerEvent::PlanSaved(_) => "PlanSaved",
         OwnerEvent::StationChanged { .. } => "StationChanged",

@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use super::owner::{DECISION_TITLE_CHARS, DecisionRow, QUESTION_TITLE_CHARS};
 use super::plans::Completion;
-use super::{AlertEvent, Effect, Engine};
-use crate::event::{Event, QOption, Question};
+use super::{AlertEvent, Effect, Engine, OwnerEvent};
+use crate::event::{Event, QOption, Question, Ts};
 use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, TrainId};
 use crate::model::{AlertKind, LineKey, Origin, RuntimeRef, StationStatus, TrainState, Who};
 use crate::number::format_train_number;
@@ -315,29 +315,56 @@ impl Engine {
         self.raise(alert);
     }
 
+    /// Owner decision 2026-12-20: the answer is a new dated row, never a rewrite of the
+    /// parked default's entry. An overridden default keeps its "not yet confirmed" row: no
+    /// Who form says "overridden", and the new row names the default it replaces.
     pub(super) fn answer_park(
         &mut self,
         train: Option<TrainId>,
         decision: DecisionId,
         a: ParkAnswer,
+        alert: &AlertId,
+        origin: Origin,
+        at: Ts,
     ) {
-        // The amended row is not persisted: the store keeps the first
-        // DecisionLogged per id, and an amendment event is parked for the owner.
         let Some(d) = self.decisions.iter_mut().find(|d| d.id == decision) else {
             return;
         };
-        match a {
-            ParkAnswer::Confirm => d.who = Who::AgentDefaultOwnerConfirmed,
-            ParkAnswer::Override(text) => {
-                d.title = truncate_chars(
-                    &format!("{} → owner: {text}", d.title),
-                    DECISION_TITLE_CHARS,
-                );
-                d.who = Who::Owner;
-                if let Some(t) = train.filter(|&t| self.drives(t)) {
-                    self.send(t, format!("Owner overrides the parked default: {text}"));
-                }
-            }
+        let confirmed = matches!(a, ParkAnswer::Confirm);
+        if confirmed {
+            d.who = Who::AgentDefaultOwnerConfirmed;
+        }
+        let (project, original, logged) = (d.project.clone(), d.title.clone(), d.date);
+        let (title, why) = match &a {
+            ParkAnswer::Confirm => (
+                format!("Confirmed: {original}"),
+                format!("Owner confirmed the agent default logged {logged}"),
+            ),
+            ParkAnswer::Override(text) => (
+                format!("{original} → owner: {text}"),
+                format!("Owner overrode the agent default logged {logged}"),
+            ),
+        };
+        self.effects.push(Effect::Persist(
+            OwnerEvent::DefaultAnswered {
+                original: decision,
+                confirmed,
+            },
+            at,
+        ));
+        self.record_decision(DecisionRow {
+            project,
+            title: truncate_chars(&title, DECISION_TITLE_CHARS),
+            why,
+            who: Who::Owner,
+            origin,
+            source_alert: Some(AlertId(format!("{}:answer", alert.0))),
+            at,
+        });
+        if let ParkAnswer::Override(text) = a
+            && let Some(t) = train.filter(|&t| self.drives(t))
+        {
+            self.send(t, format!("Owner overrides the parked default: {text}"));
         }
     }
 

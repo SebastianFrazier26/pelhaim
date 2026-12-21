@@ -1005,6 +1005,7 @@ These are the owner's global norms, made concrete enough to build in M2. Each is
 2. **Every decision is logged.**
    - Every answered `Question`, `Signoff`, `PlanReview` and `GitApproval` alert creates a `Decision` row automatically, with "Who" set to Owner.
    - Every parked agent default creates a row with "Who" = "agent default, not yet confirmed".
+  - **[Owner], 2026-12-20:** confirming or overriding a parked default records a `DefaultAnswered` store event and logs a new dated row (Who = owner, titled `Confirmed: <original title>` or `<original title> → owner: <text>`, its Why naming the date the default was logged). The original entry in `DECISION-LOG.md` is never rewritten; in the store a confirmed default's row becomes "agent default, owner-confirmed", and an overridden one keeps its row as it was.
    - These rows are written to `DECISION-LOG.md` as soon as they are recorded, with the two-writer export of §7.6 (owner, 2026-12-20; `write = "off"` writes nothing). Rows not yet written (a failed write) show as a count badge on the console strip.
 3. **Nothing is pushed or merged without the owner.**
    - Push and PR creation only happen through a `GitApproval` alert. Merging to main never happens (§7.8).

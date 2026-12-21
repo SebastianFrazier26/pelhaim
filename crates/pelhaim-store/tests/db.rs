@@ -171,6 +171,54 @@ fn decision_exported_flips_flag() {
 }
 
 #[test]
+fn answered_default_keeps_the_original_row_and_logs_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let parked = |id, alert: &str| {
+        let mut d = decision(id, alert);
+        d.who = Who::AgentDefaultUnconfirmed;
+        d
+    };
+    s.append(&OwnerEvent::DecisionLogged(parked(1, "park:a:1")), t(1))
+        .unwrap();
+    s.append(&OwnerEvent::DecisionLogged(parked(2, "park:a:2")), t(2))
+        .unwrap();
+    s.append(&OwnerEvent::DecisionExported { id: DecisionId(1) }, t(3))
+        .unwrap();
+    for (original, confirmed, answer, at) in [(1, true, 3, 4), (2, false, 4, 5)] {
+        s.append(
+            &OwnerEvent::DefaultAnswered {
+                original: DecisionId(original),
+                confirmed,
+            },
+            t(at),
+        )
+        .unwrap();
+        s.append(
+            &OwnerEvent::DecisionLogged(decision(answer, &format!("park:a:{original}:answer"))),
+            t(at),
+        )
+        .unwrap();
+    }
+
+    let check = |s: &Store| {
+        let d = s.load().unwrap().decisions;
+        assert_eq!(d.len(), 4);
+        assert_eq!(d[0].who, Who::AgentDefaultOwnerConfirmed);
+        assert_eq!(d[0].title, "Decision 1");
+        assert!(d[0].written_to_md, "the export flag survives");
+        assert_eq!(d[1].who, Who::AgentDefaultUnconfirmed, "an override");
+        assert_eq!((d[2].id, d[2].who), (DecisionId(3), Who::Owner));
+        assert_eq!((d[3].id, d[3].who), (DecisionId(4), Who::Owner));
+    };
+    check(&s);
+    s.rebuild_projections().unwrap();
+    check(&s);
+    drop(s);
+    check(&open(&dir));
+}
+
+#[test]
 fn logging_the_same_alert_twice_keeps_one_decision() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(&dir);

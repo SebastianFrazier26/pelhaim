@@ -430,3 +430,31 @@ fn non_project_headings_never_match_a_project() {
         assert!(open_decisions(BASE, &[p])["p"].is_empty());
     }
 }
+
+/// Owner decision 2026-12-20: confirming a parked default inserts a new entry; the parked
+/// one stays byte for byte, and a replayed export of either writes nothing.
+#[test]
+fn answered_default_is_a_new_entry_beside_the_untouched_original() {
+    let (_dir, path) = temp_log(BASE);
+    let mut parked = decision(1, "Which port?: 8080", "Common");
+    parked.who = Who::AgentDefaultUnconfirmed;
+    parked.source_alert = Some(pelhaim_core::AlertId("park:claude:S:1".into()));
+    write_decision(&path, &pelhaim(), &parked).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+
+    let mut answer = decision(
+        2,
+        "Confirmed: Which port?: 8080",
+        "Owner confirmed the agent default logged 2026-11-23",
+    );
+    answer.source_alert = Some(pelhaim_core::AlertId("park:claude:S:1:answer".into()));
+    write_decision(&path, &pelhaim(), &answer).unwrap();
+    let after = fs::read_to_string(&path).unwrap();
+    assert_pure_insert(&before, &after, &render_entry(&answer, "\n"));
+    assert!(after.contains(&render_entry(&parked, "\n")));
+
+    parked.who = Who::AgentDefaultOwnerConfirmed;
+    write_decision(&path, &pelhaim(), &parked).unwrap();
+    write_decision(&path, &pelhaim(), &answer).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), after);
+}

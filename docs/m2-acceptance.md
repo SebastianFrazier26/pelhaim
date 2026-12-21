@@ -168,7 +168,7 @@ These were left as they are, with conservative defaults, for you to decide:
 1. Should pelhaim delete its own unpushed train branches after a failed prepare? (Branches accumulate today.)
 2. Timeouts on git and gh calls, and on the planner? (A hung `git push`, `gh` or planner blocks that job until pelhaim quits; a hung planner keeps DISPATCH counting.)
 3. Background processes a check leaves behind after a normal exit are not killed. Acceptable, or always kill the check's process group? **Decided 2026-12-20 (owner):** accepted for M2; the README says so.
-4. Persisting a confirmed or overridden parked default (needs a new store event, and a call on how `DECISION-LOG.md` shows a changed row).
+4. Persisting a confirmed or overridden parked default (needs a new store event, and a call on how `DECISION-LOG.md` shows a changed row). **Decided 2026-12-20 (owner):** a new store event (`DefaultAnswered`) and a new dated line; the old entry is never rewritten.
 5. A taken-over train always shows Detached and does not hold keep-awake. Should the owner's terminal session show its real state?
 6. Sending to a failed train still emits a send job (the orchestrator then reports it failed). Refuse until Retry?
 7. A pull-request approval cannot be declined, only approved or put off (`Not now`). Add a decline that logs a decision?

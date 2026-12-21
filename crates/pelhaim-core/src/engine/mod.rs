@@ -258,6 +258,12 @@ pub enum OwnerEvent {
     DecisionExported {
         id: DecisionId,
     },
+    /// The owner confirmed or overrode a parked agent default. The answer itself is a new
+    /// `DecisionLogged` row: the original's log entry is never rewritten.
+    DefaultAnswered {
+        original: DecisionId,
+        confirmed: bool,
+    },
     /// Not the owner's act, but owner-side state: the learned ETA correction.
     StationTimed(StationTiming),
     /// Owner-side state too: a plan the owner approved, saved on every change (F5).
