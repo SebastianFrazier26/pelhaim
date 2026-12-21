@@ -1,0 +1,358 @@
+//! M3a: macOS notifications when a train waits on the owner or arrives while pelhaim's
+//! window is not focused. Text carries train, line and kind only: notifications show on the
+//! lock screen, so question and transcript text stay out (spec 2026-12-21-pelhaim-m3 §7.6).
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use pelhaim_core::{
+    AlertKind, Snapshot, StationStatus, Train, TrainState, format_train_number, truncate_chars,
+};
+use tokio::sync::watch;
+
+pub const TITLE: &str = "pelhaim";
+/// At most one notification this often; what arrives meanwhile is batched into the next.
+pub const MIN_GAP: Duration = Duration::from_secs(5);
+const STATION_CHARS: usize = 40;
+/// `osascript` reads the text as arguments, so it is never spliced into AppleScript source.
+const SCRIPT: [&str; 3] = [
+    "on run argv",
+    "display notification (item 2 of argv) with title (item 1 of argv)",
+    "end run",
+];
+const OSASCRIPT: &str = "/usr/bin/osascript";
+const SPAWN_LIMIT: Duration = Duration::from_secs(10);
+
+fn line_name<'a>(snap: &'a Snapshot, t: &Train) -> &'a str {
+    snap.tracks
+        .get(&t.track)
+        .and_then(|tr| snap.lines.iter().find(|l| l.key == tr.line))
+        .map_or("?", |l| l.name.as_str())
+}
+
+fn waits(s: &TrainState) -> bool {
+    matches!(
+        s,
+        TrainState::Waiting(_) | TrainState::DoneAwaitingSignoff(_)
+    )
+}
+
+/// What changed from `prev` to `next` that the owner should hear about, in board order.
+/// Only changes between two snapshots count, so the first snapshot after start-up (a
+/// restart's catch-up) notifies nothing.
+pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in next.trains.values() {
+        let was = prev.trains.get(&t.id).is_some_and(|p| waits(&p.state));
+        if waits(&t.state) && !was && prev.trains.contains_key(&t.id) {
+            let kind = match &t.state {
+                TrainState::Waiting(id) => next
+                    .alerts
+                    .iter()
+                    .find(|a| &a.id == id)
+                    .map_or("Question", |a| a.kind.tab()),
+                _ => "Sign-off",
+            };
+            out.push(format!(
+                "{} {}: waiting on you ({kind})",
+                format_train_number(t.number),
+                line_name(next, t)
+            ));
+        }
+    }
+    let reviews_before: BTreeSet<_> = prev
+        .alerts
+        .iter()
+        .filter(|a| matches!(a.kind, AlertKind::PlanReview { .. }))
+        .map(|a| &a.id)
+        .collect();
+    for a in next.alerts.iter().filter(|a| a.is_open()) {
+        if matches!(a.kind, AlertKind::PlanReview { .. }) && !reviews_before.contains(&a.id) {
+            out.push("a plan is ready for your review".into());
+        }
+    }
+    for st in next.stations.values() {
+        let Some(before) = prev.stations.get(&st.id) else {
+            continue;
+        };
+        if st.status != StationStatus::Done || before.status == StationStatus::Done {
+            continue;
+        }
+        let Some(t) = next.trains.values().find(|t| t.track == st.track) else {
+            continue;
+        };
+        out.push(format!(
+            "{} {} arrived: {}",
+            format_train_number(t.number),
+            line_name(next, t),
+            truncate_chars(&pelhaim_core::sanitize_line(&st.title), STATION_CHARS)
+        ));
+    }
+    out
+}
+
+/// One notification body for a batch: the first notice, and a count of the rest.
+pub fn body(batch: &[String]) -> Option<String> {
+    let first = batch.first()?;
+    Some(match batch.len() {
+        1 => first.clone(),
+        n => format!("{first} (and {} more)", n - 1),
+    })
+}
+
+pub fn argv(title: &str, body: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for line in SCRIPT {
+        v.push("-e".into());
+        v.push(line.into());
+    }
+    v.push("--".into());
+    v.push(title.into());
+    v.push(body.into());
+    v
+}
+
+/// Where notifications go: `osascript` on macOS, nowhere elsewhere; tests point it at a
+/// recorder.
+#[derive(Clone, Debug)]
+pub struct Poster {
+    pub program: Option<PathBuf>,
+}
+
+impl Poster {
+    pub fn system() -> Poster {
+        Poster {
+            program: cfg!(target_os = "macos").then(|| PathBuf::from(OSASCRIPT)),
+        }
+    }
+
+    pub async fn post(&self, body: &str) {
+        let Some(program) = &self.program else {
+            return;
+        };
+        let child = tokio::process::Command::new(program)
+            .args(argv(TITLE, body))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        match child {
+            Ok(mut c) => {
+                if tokio::time::timeout(SPAWN_LIMIT, c.wait()).await.is_err() {
+                    tracing::warn!("notification helper ran over its time limit; killed");
+                }
+            }
+            // The error only: the body is about the owner's trains.
+            Err(e) => tracing::warn!(error = %e, "posting a notification failed"),
+        }
+    }
+}
+
+/// Watches snapshots and posts while `focused` is false, batching to one per `gap`.
+pub async fn run(
+    mut rx: watch::Receiver<Arc<Snapshot>>,
+    focused: Arc<AtomicBool>,
+    poster: Poster,
+    gap: Duration,
+) {
+    let mut prev = rx.borrow_and_update().clone();
+    let mut pending: Vec<String> = Vec::new();
+    let mut last: Option<tokio::time::Instant> = None;
+    loop {
+        let wait = match (pending.is_empty(), last) {
+            (false, Some(l)) => Some(l + gap),
+            _ => None,
+        };
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next = rx.borrow_and_update().clone();
+                if !focused.load(Ordering::Relaxed) {
+                    pending.extend(notices(&prev, &next));
+                }
+                prev = next;
+            }
+            () = sleep_until(wait) => {}
+        }
+        if focused.load(Ordering::Relaxed) {
+            pending.clear();
+            continue;
+        }
+        let now = tokio::time::Instant::now();
+        if last.is_some_and(|l| now < l + gap) {
+            continue;
+        }
+        if let Some(b) = body(&pending) {
+            poster.post(&b).await;
+            pending.clear();
+            last = Some(tokio::time::Instant::now());
+        }
+    }
+}
+
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pelhaim_core::testkit::sample_board;
+    use pelhaim_core::{AlertId, TrainId};
+
+    const T: TrainId = TrainId(7);
+
+    fn waiting(mut s: Snapshot) -> Snapshot {
+        let id = AlertId("q:claude:S1:toolu_q".into());
+        s.trains.get_mut(&T).unwrap().state = TrainState::Waiting(id);
+        s
+    }
+
+    #[test]
+    fn a_train_that_starts_waiting_is_announced_once() {
+        let mut prev = sample_board();
+        prev.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let next = waiting(prev.clone());
+        let n = notices(&prev, &next);
+        assert_eq!(n, ["1423 SAFEASCENT: waiting on you (Question)"]);
+        assert!(notices(&next, &next).is_empty());
+    }
+
+    #[test]
+    fn a_station_turning_done_is_an_arrival_and_nothing_carries_question_text() {
+        let prev = sample_board();
+        let mut next = prev.clone();
+        let t = &next.trains[&T];
+        let st = next
+            .stations
+            .values_mut()
+            .find(|s| s.track == t.track && s.status != StationStatus::Done)
+            .expect("an open station on train 7's track");
+        st.status = StationStatus::Done;
+        let title = st.title.clone();
+        let n = notices(&prev, &next);
+        assert_eq!(n, [format!("1423 SAFEASCENT arrived: {title}")]);
+        let question = prev.alerts.iter().find_map(|a| match &a.kind {
+            AlertKind::Question { questions } => questions.first().map(|q| q.question.clone()),
+            _ => None,
+        });
+        let q = question.expect("the sample board has a question");
+        let w = notices(&prev, &waiting(prev.clone()));
+        assert!(w.iter().all(|s| !s.contains(&q)), "{w:?}");
+    }
+
+    #[test]
+    fn trains_new_in_this_snapshot_are_not_announced() {
+        let mut prev = sample_board();
+        prev.trains.remove(&T);
+        assert!(notices(&prev, &waiting(sample_board())).is_empty());
+    }
+
+    #[test]
+    fn batches_name_the_first_and_count_the_rest() {
+        assert_eq!(body(&[]), None);
+        assert_eq!(body(&["a".into()]).as_deref(), Some("a"));
+        assert_eq!(
+            body(&["a".into(), "b".into(), "c".into()]).as_deref(),
+            Some("a (and 2 more)")
+        );
+    }
+
+    #[test]
+    fn text_travels_as_arguments_not_script() {
+        let v = argv(TITLE, "1423 \"quoted\" end tell");
+        assert_eq!(v[v.len() - 3..], ["--", TITLE, "1423 \"quoted\" end tell"]);
+        assert!(v[..v.len() - 3].iter().all(|a| !a.contains("1423")));
+    }
+
+    fn recorder(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("osascript");
+        let log = dir.join("calls.log");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\" >> '{}'; done\necho >> '{}'\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log)
+    }
+
+    fn calls(log: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.rsplit('|').nth(1).unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// A first exec of a new file can be slow on macOS (a security scan), so this waits.
+    async fn calls_reach(log: &std::path::Path, n: usize) -> Vec<String> {
+        for _ in 0..100 {
+            let c = calls(log);
+            if c.len() >= n {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        calls(log)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn posts_only_in_the_background_and_batches_within_the_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        // Warm the recorder so the timings below are not a first exec's.
+        let _ = std::process::Command::new(&bin).status();
+        std::fs::remove_file(&log).unwrap();
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let focused = Arc::new(AtomicBool::new(true));
+        let poster = Poster { program: Some(bin) };
+        let gap = Duration::from_secs(2);
+        let task = tokio::spawn(run(rx, focused.clone(), poster, gap));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        let want = "1423 SAFEASCENT: waiting on you (Question)".to_string();
+
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        assert!(calls(&log).is_empty(), "focused: nothing posted");
+
+        focused.store(false, Ordering::Relaxed);
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        assert_eq!(calls_reach(&log, 1).await, std::slice::from_ref(&want));
+
+        // Two more within the gap come as one notification once it has passed.
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        assert_eq!(calls(&log).len(), 1, "held back inside the gap");
+        assert_eq!(
+            calls_reach(&log, 2).await,
+            [want.clone(), format!("{want} (and 1 more)")]
+        );
+        drop(tx);
+        task.await.unwrap();
+    }
+}

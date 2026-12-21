@@ -329,7 +329,15 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
         mode = mode.name(),
         "board started"
     );
-    let backend = Backend::new(handle, rt.handle().clone());
+    let backend = Backend::new(handle.clone(), rt.handle().clone());
+    if cfg.notify.enabled {
+        rt.spawn(crate::notify::run(
+            handle.watch(),
+            backend.focus_flag(),
+            crate::notify::Poster::system(),
+            crate::notify::MIN_GAP,
+        ));
+    }
     let result = pelhaim_gpu::run_app(Box::new(backend), app_options(cfg));
     drop(commands);
     rt.shutdown_timeout(Duration::from_secs(5));

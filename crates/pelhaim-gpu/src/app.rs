@@ -23,6 +23,8 @@ pub trait UiBackend: Send + 'static {
     fn snapshot(&self) -> Arc<Snapshot>;
     fn perform(&self, a: UiAction);
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>);
+    /// Whether the board window has keyboard focus; notifications post only without it.
+    fn set_focused(&self, _focused: bool) {}
 }
 
 #[derive(Clone, Debug)]
@@ -530,6 +532,7 @@ impl ApplicationHandler<AppEvent> for App {
         }
         match ev {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Focused(f) => self.backend.set_focused(f),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.request_redraw()

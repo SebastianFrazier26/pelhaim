@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pelhaim_board::UiAction;
 use pelhaim_core::{Answer, Command, Input, Origin, Snapshot};
@@ -15,11 +16,21 @@ const PAUSE_KEEP_AWAKE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 pub struct Backend {
     handle: EngineHandle,
     rt: tokio::runtime::Handle,
+    focused: Arc<AtomicBool>,
 }
 
 impl Backend {
     pub fn new(handle: EngineHandle, rt: tokio::runtime::Handle) -> Backend {
-        Backend { handle, rt }
+        Backend {
+            handle,
+            rt,
+            focused: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Shared with the notifier, which posts only while this is false.
+    pub fn focus_flag(&self) -> Arc<AtomicBool> {
+        self.focused.clone()
     }
 
     fn command(&self, c: Command) {
@@ -70,6 +81,10 @@ impl UiBackend for Backend {
             },
             UiAction::Redraw => {}
         }
+    }
+
+    fn set_focused(&self, focused: bool) {
+        self.focused.store(focused, Ordering::Relaxed);
     }
 
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>) {

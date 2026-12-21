@@ -57,6 +57,7 @@ pub struct Config {
     pub approval: ApprovalCfg,
     pub project_overrides: BTreeMap<String, ProjectOverride>,
     pub git: GitCfg,
+    pub notify: NotifyCfg,
 }
 
 impl Default for Config {
@@ -74,6 +75,7 @@ impl Default for Config {
             approval: ApprovalCfg::default(),
             project_overrides: BTreeMap::new(),
             git: GitCfg::default(),
+            notify: NotifyCfg::default(),
         }
     }
 }
@@ -308,6 +310,19 @@ impl Default for KeepAwakeCfg {
             include_observed: true,
             keep_display_awake: false,
         }
+    }
+}
+
+/// M3a: macOS notifications while pelhaim is in the background (`false` turns them off).
+#[derive(Clone, PartialEq, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct NotifyCfg {
+    pub enabled: bool,
+}
+
+impl Default for NotifyCfg {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -893,6 +908,14 @@ mod tests {
         load_str(toml, MapEnv::new("/tmp/h"))
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn notifications_are_on_by_default_and_can_be_turned_off() {
+        assert!(Config::default().notify.enabled);
+        let l = load_str("[notify]\nenabled = false\n", MapEnv::new("/tmp/h")).unwrap();
+        assert!(!l.config.notify.enabled);
+        assert!(load_str("[notify]\nshow_text = true\n", MapEnv::new("/tmp/h")).is_err());
     }
 
     #[test]
