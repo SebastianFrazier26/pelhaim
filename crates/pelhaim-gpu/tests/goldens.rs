@@ -218,6 +218,7 @@ fn pr_approval_golden() {
                 "def5678 Test the register".into(),
             ],
             diffstat: " 3 files changed, 120 insertions(+), 4 deletions(-)".into(),
+            head: String::new(),
         }],
     };
     snap.alerts.push(a);
