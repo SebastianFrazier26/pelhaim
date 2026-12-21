@@ -859,3 +859,46 @@ fn restored_signoff_stops_no_process() {
             .any(|j| matches!(j, Job::EndProcess { .. }))
     );
 }
+
+#[test]
+fn finished_plan_stations_come_back_done_after_restart() {
+    let mut r = Run::new(RestoredState::default());
+    approve(&mut r, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    ready(&mut r, "a");
+    let key = SessionKey::claude("A");
+    launched(&mut r, "a", key.clone());
+    let station = station_of(&r.e.snapshot(), "a");
+    r.finish(station, t("09:40:00"));
+    assert_eq!(
+        r.e.snapshot().plans[&PlanId(1)].plan.status,
+        PlanStatus::Done
+    );
+
+    let mut done = r.restart();
+    let s = done.e.snapshot();
+    assert_eq!(s.plans[&PlanId(1)].plan.status, PlanStatus::Done);
+    assert_eq!(status(&done.e, "a"), StationStatus::Done);
+    let st = &s.stations[&station_of(&s, "a")];
+    assert_eq!(s.tracks[&st.track].line, LineKey::Project("proj".into()));
+    assert_eq!(agent_of(&s, "a").state, TrainState::Done);
+
+    // The finished session stays pelhaim's: observe finding it adds no train.
+    let trains = s.trains.len();
+    done.apply(Input::Event(Event::SessionDiscovered {
+        key,
+        tool: pelhaim_core::Tool::Claude,
+        parent: None,
+        path: PathBuf::from("/home/u/.claude/projects/wt/A.jsonl"),
+        cwd: Some("/wt/proj/a".into()),
+        repo: None,
+        version: None,
+        started: t("09:06:00"),
+    }));
+    assert_eq!(done.e.snapshot().trains.len(), trains);
+    let fx = done.tick(t("10:00:00"));
+    assert!(
+        !jobs(&fx)
+            .iter()
+            .any(|j| matches!(j, Job::PrepareWorktree(_) | Job::Launch(_)))
+    );
+}

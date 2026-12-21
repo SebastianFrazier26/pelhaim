@@ -1321,7 +1321,7 @@ impl Engine {
     fn refresh_plan(&mut self, id: PlanId) -> bool {
         let now = self.now;
         let ps = &self.plans[&id];
-        // Abandoned plans, and Done plans restored without their stations, have no track.
+        // Abandoned plans have no track.
         if ps.plan.status == PlanStatus::Abandoned || !self.tracks.contains_key(&ps.track) {
             return false;
         }
@@ -1737,11 +1737,12 @@ impl Engine {
                 self.raise_review(id);
                 return;
             }
-            PlanStatus::Approved | PlanStatus::Running => {
+            // Owner 2026-12-21: a finished plan's stations come back on its line, Done; only
+            // an Abandoned plan keeps no track.
+            PlanStatus::Approved | PlanStatus::Running | PlanStatus::Done => {
                 self.insert_plan(plan, derived, approved_at);
             }
-            // Owner B: only plans still under way rebuild their stations and agents.
-            PlanStatus::Done | PlanStatus::Abandoned => {
+            PlanStatus::Abandoned => {
                 let steps = plan
                     .steps
                     .iter()
@@ -1778,7 +1779,11 @@ impl Engine {
         for key in prs_declined {
             ps.approvals.insert(key, Approval::declined());
         }
-        let under_way = matches!(ps.plan.status, PlanStatus::Approved | PlanStatus::Running);
+        let on_line = matches!(
+            ps.plan.status,
+            PlanStatus::Approved | PlanStatus::Running | PlanStatus::Done
+        );
+        let finished = !matches!(ps.plan.status, PlanStatus::Approved | PlanStatus::Running);
         let rows: Vec<RestoredStation> = stations
             .into_iter()
             .filter(|r| ps.plan.steps.iter().any(|s| s.id == r.step && !s.skip))
@@ -1788,13 +1793,13 @@ impl Engine {
         }
         self.restore_merges(id);
         for row in rows {
-            if under_way {
+            if finished && let Some(key) = &row.session {
+                // F24: a finished plan's sessions stay pelhaim's; observe adds nothing.
+                self.claimed.insert(key.clone());
+            }
+            if on_line {
                 self.restore_station(id, row);
             } else {
-                if let Some(key) = row.session {
-                    // F24: a finished plan's sessions stay pelhaim's; observe adds nothing.
-                    self.claimed.insert(key);
-                }
                 self.step_mut(id, &row.step).status = row.status;
             }
         }
@@ -1816,7 +1821,7 @@ impl Engine {
         }
         if let (Some(branch), Some(base), Some(n)) = (&row.branch, &row.base, row.train_number) {
             st.req = Some(WorktreeReq {
-                // A Done plan has no stations; its request needs an id no station has.
+                // An Abandoned plan has no stations; its request needs an id no station has.
                 station: st.station.unwrap_or(fresh),
                 project: slug,
                 branch: branch.clone(),

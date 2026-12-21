@@ -44,3 +44,4 @@
 - 2026-12-21: A failed "fill pull requests" or "verify refs" job can be retried: its Failure popup offers `[R] Retry`, which runs the job again (the same pull requests, or the same ref snapshot) and closes the Failure. Before, these Failures had no retry.
 - 2026-12-21: Launched agents are interrupted and stopped with direct process-group signals (`rustix`) instead of by running `/bin/kill`; what gets signalled is unchanged.
 - 2026-12-21: Sign-off keyword backstop: `library` no longer flags a step as a design decision, and a decision, merge or prod keyword negated in its clause ("no push", "without merge", "do not deploy") no longer flags it. Security keywords still flag when negated ("without auth"). Lists and rule in the design doc, §8.5.
+- 2026-12-21: A finished plan's stations come back on its line after a restart, Done, with their trains Done; before, a finished plan returned without stations. The ref snapshot still records only the base branch.
