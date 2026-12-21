@@ -1101,6 +1101,7 @@ fn smaller_popups_show_their_fields_and_buttons() {
                     body: "body".into(),
                     commits: vec!["abc123 Lay the groundwork".into()],
                     diffstat: " 2 files changed".into(),
+                    head: String::new(),
                 }],
             },
         )
@@ -1266,6 +1267,7 @@ fn git_approval(body: &str) -> Alert {
                 body: body.into(),
                 commits: vec!["abc1234 Lay the groundwork".into()],
                 diffstat: " 2 files changed, 9 insertions(+)".into(),
+                head: String::new(),
             }],
         },
     )

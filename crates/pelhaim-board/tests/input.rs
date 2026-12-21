@@ -1129,6 +1129,7 @@ fn git_snap() -> (Snapshot, AlertId) {
                 body: "b".into(),
                 commits: vec!["abc123 First".into()],
                 diffstat: " 1 file changed".into(),
+                head: String::new(),
             }],
         },
         None,
@@ -1891,6 +1892,7 @@ fn page_keys_scroll_a_long_popup_and_stop_at_the_end() {
             body: (0..40).map(|i| format!("line {i}\n")).collect(),
             commits: vec![],
             diffstat: String::new(),
+            head: String::new(),
         }],
     };
     snap.alerts.push(a);

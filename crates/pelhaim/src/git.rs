@@ -229,7 +229,10 @@ impl Git {
                 ));
             }
         }
-        let range = format!("{}..{}", pr.base, pr.branch);
+        pr.head = self.head_of(&pr.branch).await?;
+        // The log and diffstat are of the recorded commit, so they show exactly what a push
+        // of `head` would send even if the branch moves meanwhile.
+        let range = format!("{}..{}", pr.base, pr.head);
         let log = self
             .git_ok(
                 &self.root,
@@ -244,9 +247,26 @@ impl Git {
             .map(str::to_string)
             .collect();
         pr.diffstat = self
-            .stat(&self.root, &format!("{}...{}", pr.base, pr.branch))
+            .stat(&self.root, &format!("{}...{}", pr.base, pr.head))
             .await?;
         Ok(())
+    }
+
+    async fn head_of(&self, branch: &str) -> io::Result<String> {
+        let full = format!("refs/heads/{branch}^{{commit}}");
+        let out = self
+            .git_ok(
+                &self.root,
+                ["rev-parse", "--verify", "-q", &full],
+                "git rev-parse",
+            )
+            .await
+            .map_err(io::Error::other)?;
+        let sha = out.trim().to_string();
+        if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::other(format!("no commit for branch {branch}")));
+        }
+        Ok(sha)
     }
 
     pub async fn diffstat(&self, worktree: &Path, base: &str) -> io::Result<String> {
@@ -289,18 +309,45 @@ impl Git {
                     pr.base
                 ));
             }
+            // Review finding D (2026-12-21): only the commit the owner reviewed is pushed. A
+            // branch that moved since is refused; the engine fills the details again.
+            let now = self
+                .head_of(&pr.branch)
+                .await
+                .map_err(|e| format!("git push: {e}"))?;
+            if pr.head.is_empty() || now != pr.head {
+                return Err(format!(
+                    "git push: {} moved since you reviewed it ({} -> {}); review it again",
+                    pr.branch,
+                    short(&pr.head),
+                    short(&now)
+                ));
+            }
             // A bare `<branch>` refspec can be remapped by `remote.origin.push`; spelling out
             // the destination keeps the push off every ref but the train's own.
-            let refspec = format!("refs/heads/{0}:refs/heads/{0}", pr.branch);
+            let refspec = format!("{}:refs/heads/{}", pr.head, pr.branch);
             let mut push = child(&self.git_bin);
             push.arg("-C")
                 .arg(&self.root)
-                .args(["push", "-u", "origin", &refspec]);
+                .args(["push", "origin", &refspec]);
             let out = output_within(push, self.limits.push, None)
                 .await
                 .map_err(|e| format!("git push: {e}"))?;
             if !out.status.success() {
                 return Err(format!("git push: {}", failure_line(&out)));
+            }
+            // `-u` cannot follow a commit refspec, so the upstream is set after the push; the
+            // push itself already happened, so a failure here is only logged.
+            let upstream = format!("origin/{}", pr.branch);
+            if let Err(e) = self
+                .git_ok(
+                    &self.root,
+                    ["branch", "--set-upstream-to", &upstream, &pr.branch],
+                    "git branch --set-upstream-to",
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "setting the upstream after an approved push failed");
             }
 
             let mut gh = child(&self.gh_bin);
@@ -633,6 +680,14 @@ fn redact_userinfo(line: &str) -> String {
     out
 }
 
+fn short(sha: &str) -> &str {
+    if sha.is_empty() {
+        "none recorded"
+    } else {
+        &sha[..sha.len().min(7)]
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -800,13 +855,66 @@ mod tests {
             body: body.to_string(),
             commits: Vec::new(),
             diffstat: String::new(),
+            head: String::new(),
         }
+    }
+
+    /// As the engine has them at approval time: details filled, `head` recorded.
+    async fn filled(git: &Git, prs: &[PrSpec]) -> Vec<PrSpec> {
+        let mut out = prs.to_vec();
+        for p in &mut out {
+            git.fill_pr(p).await.unwrap();
+        }
+        out
     }
 
     fn approval() -> ApprovedPush {
         ApprovedPush {
             alert: AlertId("git:demo:1".to_string()),
         }
+    }
+
+    /// Review finding D (2026-12-21): a branch that moved after its details were filled is
+    /// not pushed; the owner reviews the new commits first.
+    #[tokio::test]
+    async fn push_refuses_a_branch_that_moved_since_review() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let origin = s.dir.path().join("origin.git");
+        s.git(
+            s.dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                root.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        s.git(
+            &root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        let git = s.git_for(&root);
+        let wa = s.branch(&git, "a-1", "main").await;
+        let reviewed = s.commit(&wa, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+        assert_eq!(prs[0].head, reviewed);
+        assert_eq!(prs[0].commits.len(), 1);
+        s.commit(&wa, "late.txt", "slipped in after review");
+
+        let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+        assert!(err.contains("moved since you reviewed it"), "{err}");
+        assert_eq!(
+            s.git(&origin, &["for-each-ref", "refs/heads/pelhaim"]),
+            "",
+            "nothing reached origin"
+        );
+
+        let mut none = prs.clone();
+        none[0].head.clear();
+        let err = git.push_and_open(&approval(), &none).await.unwrap_err();
+        assert!(err.contains("none recorded"), "{err}");
     }
 
     #[tokio::test]
@@ -849,7 +957,10 @@ mod tests {
                 "body of b",
             ),
         ];
-        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+        let urls = git
+            .push_and_open(&approval(), &filled(&git, &prs).await)
+            .await
+            .unwrap();
 
         assert_eq!(
             urls,
@@ -926,7 +1037,10 @@ mod tests {
         s.commit(&w, "a.txt", "step a");
 
         let err = git
-            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .push_and_open(
+                &approval(),
+                &filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await,
+            )
             .await
             .unwrap_err();
 
@@ -1049,7 +1163,10 @@ mod tests {
 
         let started = std::time::Instant::now();
         let err = git
-            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .push_and_open(
+                &approval(),
+                &filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await,
+            )
             .await
             .unwrap_err();
 
@@ -1071,7 +1188,10 @@ mod tests {
         git.limits.other = SHORT;
 
         let err = git
-            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .push_and_open(
+                &approval(),
+                &filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await,
+            )
             .await
             .unwrap_err();
 

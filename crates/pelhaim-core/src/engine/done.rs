@@ -39,6 +39,7 @@ impl Approval {
                 body: String::new(),
                 commits: Vec::new(),
                 diffstat: String::new(),
+                head: String::new(),
             })
             .collect();
         Approval {
@@ -534,6 +535,7 @@ impl Engine {
                             body: pr_body(&def.detail, st, &def.acceptance),
                             commits: Vec::new(),
                             diffstat: String::new(),
+                            head: String::new(),
                         }
                     })
                     .collect();
@@ -596,6 +598,7 @@ impl Engine {
             .map(|(a, f)| PrSpec {
                 commits: f.commits,
                 diffstat: f.diffstat,
+                head: f.head,
                 ..a.clone()
             })
             .collect();
@@ -770,20 +773,23 @@ impl Engine {
         true
     }
 
-    /// Review Focus 5: the approval goes back to the tray, answerable again;
+    /// Review Focus 5 and finding D (2026-12-21): the details are filled again from what the
+    /// branches hold now, and the approval comes back to the tray with them, answerable;
     /// nothing is retried until the owner approves once more.
     pub(super) fn push_failed(&mut self, alert: &AlertId, reason: &str) -> bool {
         let Some(plan) = self.approval(&alert.0, ApprovalState::Pushing) else {
             return false;
         };
-        self.approval_mut(plan, &alert.0).state = ApprovalState::Raised;
-        if let Some(a) = self.alerts.iter_mut().find(|a| &a.id == alert) {
-            a.state = AlertState::Tray;
-            a.answerable = true;
-            let a = a.clone();
-            self.tray.insert(alert.clone());
-            self.effects.push(Effect::Alert(AlertEvent::Updated(a)));
-        }
+        let approval = self.approval_mut(plan, &alert.0);
+        approval.state = ApprovalState::Filling;
+        let prs = approval.prs.clone();
+        self.expire_where(|a| &a.id == alert);
+        self.tray.insert(alert.clone());
+        self.effects.push(Effect::Job(Job::FillPrs {
+            alert_key: alert.0.clone(),
+            project: self.plans[&plan].plan.project.clone(),
+            prs,
+        }));
         let first = truncate_chars(
             &sanitize_line(reason.lines().next().unwrap_or_default()),
             PUSH_REASON_CHARS,

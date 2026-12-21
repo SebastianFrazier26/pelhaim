@@ -1015,7 +1015,7 @@ fn git_approval_runs_once() {
 
 #[test]
 fn push_failure_keeps_approval_retryable() {
-    let (mut e, alert, prs) = awaiting_git_approval();
+    let (mut e, alert, _) = awaiting_git_approval();
     let (_, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
     assert_eq!(pushes(&fx).len(), 1);
 
@@ -1035,7 +1035,26 @@ fn push_failure_keeps_approval_retryable() {
             reason: "git push: remote rejected\nremote: details".into(),
         },
     );
-    assert!(jobs(&fx).is_empty(), "nothing retries on its own");
+    // Finding D (2026-12-21): the details are filled again before the owner is asked again.
+    let [(key, refill)] = &fills(&fx)[..] else {
+        panic!("one re-fill: {:?}", jobs(&fx))
+    };
+    assert_eq!(key, &alert.0);
+    assert!(pushes(&fx).is_empty(), "nothing is pushed on its own");
+    assert!(
+        !e.snapshot().alerts.iter().any(|a| a.id == alert),
+        "the stale approval is gone until the details are back"
+    );
+    let mut prs = filled(refill);
+    prs[0].commits.push("def5678 A later commit".into());
+    prs[0].head = "f".repeat(40);
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: prs.clone(),
+        },
+    );
     let s = e.snapshot();
     let failures: Vec<String> = s
         .alerts
@@ -1055,6 +1074,7 @@ fn push_failure_keeps_approval_retryable() {
     let back = s.alerts.iter().find(|a| a.id == alert).unwrap();
     assert_eq!(back.state, AlertState::Tray);
     assert!(back.answerable);
+    assert_eq!(back.kind, AlertKind::GitApproval { prs: prs.clone() });
     assert!(pushes(&tick(&mut e, t("10:05:00"))).is_empty());
 
     let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));

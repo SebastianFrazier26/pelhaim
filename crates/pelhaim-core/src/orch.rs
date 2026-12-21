@@ -312,6 +312,10 @@ pub struct PrSpec {
     pub body: String,
     pub commits: Vec<String>,
     pub diffstat: String,
+    /// The branch's commit when the details were filled: what the owner reviews, and the
+    /// only thing an approved push sends (review finding D, 2026-12-21).
+    #[serde(default)]
+    pub head: String,
 }
 
 #[cfg(test)]

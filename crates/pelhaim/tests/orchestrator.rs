@@ -1286,6 +1286,7 @@ fn git_jobs_prepare_fill_and_push_only_the_train_branch() {
         body: "Summary".into(),
         commits: Vec::new(),
         diffstat: String::new(),
+        head: String::new(),
     };
     o.run(Job::FillPrs {
         alert_key: "git:1:0".into(),
@@ -1363,12 +1364,13 @@ fn failed_fill_and_refs_check_name_what_to_retry() {
             body: "b".into(),
             commits: Vec::new(),
             diffstat: String::new(),
+            head: String::new(),
         }],
     });
     match next(&rt, &mut rx) {
         OrchEvent::PrsFillFailed { alert_key, reason } => {
             assert_eq!(alert_key, "git:1:a");
-            assert!(reason.starts_with("git log: "), "{reason}");
+            assert!(reason.starts_with("git rev-parse: "), "{reason}");
         }
         other => panic!("{other:?}"),
     }
@@ -1408,6 +1410,7 @@ fn hung_gh_is_killed_and_reported_as_a_failed_push() {
     std::fs::write(path.join("a.txt"), "a\n").unwrap();
     rig.git(&path, &["add", "a.txt"]);
     rig.git(&path, &["commit", "-q", "-m", "Lay the groundwork"]);
+    let head = rig.git(&path, &["rev-parse", "HEAD"]).trim().to_string();
     std::fs::remove_file(rig.bin.join("gh")).unwrap();
     let pid_file = rig.root().join("gh-sleeper");
     write_exec(
@@ -1442,6 +1445,7 @@ fn hung_gh_is_killed_and_reported_as_a_failed_push() {
             body: "Summary".into(),
             commits: Vec::new(),
             diffstat: String::new(),
+            head,
         }],
     });
     match next(&rt, &mut rx) {
