@@ -1420,14 +1420,24 @@ impl Engine {
                 .iter()
                 .filter_map(|(k, a)| a.opened_branches().map(|b| (k.clone(), b)))
                 .collect();
+            let declined: Vec<String> = ps
+                .approvals
+                .iter()
+                .filter(|(_, a)| a.is_declined())
+                .map(|(k, _)| k.clone())
+                .collect();
             let same = self.saved_plans.get(id).is_some_and(|s| {
-                s.plan == ps.plan && s.approved_at == ps.approved_at && s.prs_opened == opened
+                s.plan == ps.plan
+                    && s.approved_at == ps.approved_at
+                    && s.prs_opened == opened
+                    && s.prs_declined == declined
             });
             if !same {
                 plans.push(SavedPlan {
                     plan: ps.plan.clone(),
                     approved_at: ps.approved_at,
                     prs_opened: opened,
+                    prs_declined: declined,
                 });
             }
             for (step, st) in &ps.steps {
@@ -1483,6 +1493,7 @@ impl Engine {
                         plan: rp.plan.clone(),
                         approved_at: rp.approved_at,
                         prs_opened: rp.prs_opened.clone(),
+                        prs_declined: rp.prs_declined.clone(),
                     },
                 );
                 for row in &rp.stations {
@@ -1500,6 +1511,7 @@ impl Engine {
             approved_at,
             stations,
             prs_opened,
+            prs_declined,
         } = rp;
         let id = plan.id;
         let derived = restored_derived(&plan);
@@ -1546,6 +1558,9 @@ impl Engine {
         let ps = self.plans.get_mut(&id).expect("plan");
         for (key, branches) in prs_opened {
             ps.approvals.insert(key, Approval::opened(branches));
+        }
+        for key in prs_declined {
+            ps.approvals.insert(key, Approval::declined());
         }
         let under_way = matches!(ps.plan.status, PlanStatus::Approved | PlanStatus::Running);
         let rows: Vec<RestoredStation> = stations

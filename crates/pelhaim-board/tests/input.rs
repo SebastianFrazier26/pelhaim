@@ -1178,6 +1178,35 @@ fn git_approval_close_never_approves() {
 }
 
 #[test]
+fn git_approval_decline_answers_option_two() {
+    let (snap, id) = git_snap();
+    let mut view = open_popup(&id);
+    key(&mut view, &snap, UiKey::Char('2'));
+    assert_eq!(
+        key(&mut view, &snap, UiKey::Enter),
+        [local(&id, Choice::Options(vec![1]))]
+    );
+
+    let mut view = open_popup(&id);
+    let c = centre(row_rect(&view, &snap, "[2] Decline"));
+    assert_eq!(
+        click_at(&mut view, &snap, c),
+        [local(&id, Choice::Options(vec![1]))]
+    );
+
+    // Not answerable: Decline is drawn disabled and does nothing.
+    let mut snap = snap;
+    snap.alerts
+        .iter_mut()
+        .find(|a| a.id == id)
+        .unwrap()
+        .answerable = false;
+    let mut view = open_popup(&id);
+    key(&mut view, &snap, UiKey::Char('2'));
+    assert!(key(&mut view, &snap, UiKey::Enter).is_empty());
+}
+
+#[test]
 fn permission_keys_map_to_options() {
     let mut snap = sample_board();
     let id = alert_with(
@@ -1668,6 +1697,7 @@ fn a11y_dialog_names_for_new_kinds() {
     let got = names(&snap, &open_popup(&id));
     assert_eq!(got[0].1, "Pull request alert, SAFEASCENT: 1 pull request");
     assert!(got.contains(&(A11yRole::Checkbox, "1 Approve".into())));
+    assert!(got.contains(&(A11yRole::Checkbox, "2 Decline".into())));
     assert!(got.contains(&(A11yRole::Button, "Not now".into())));
 
     let mut snap = sample_board();

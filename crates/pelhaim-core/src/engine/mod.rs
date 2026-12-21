@@ -293,6 +293,9 @@ pub struct SavedPlan {
     /// to push them again. Branch names only: PR bodies carry agent summaries.
     #[serde(default)]
     pub prs_opened: BTreeMap<String, Vec<String>>,
+    /// PR stacks the owner declined, by alert key, so a restart never asks for them again.
+    #[serde(default)]
+    pub prs_declined: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Default)]
@@ -313,6 +316,8 @@ pub struct RestoredPlan {
     pub stations: Vec<RestoredStation>,
     #[serde(default)]
     pub prs_opened: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub prs_declined: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]

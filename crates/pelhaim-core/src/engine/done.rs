@@ -43,9 +43,21 @@ impl Approval {
         }
     }
 
+    /// A stack the owner declined before a restart: never asked for again.
+    pub(super) fn declined() -> Approval {
+        Approval {
+            prs: Vec::new(),
+            state: ApprovalState::Declined,
+        }
+    }
+
     pub(super) fn opened_branches(&self) -> Option<Vec<String>> {
         (self.state == ApprovalState::Opened)
             .then(|| self.prs.iter().map(|p| p.branch.clone()).collect())
+    }
+
+    pub(super) fn is_declined(&self) -> bool {
+        self.state == ApprovalState::Declined
     }
 }
 
@@ -55,6 +67,12 @@ enum ApprovalState {
     Raised,
     Pushing,
     Opened,
+    Declined,
+}
+
+pub(super) enum GitAnswer {
+    Approve,
+    Decline,
 }
 
 pub(super) enum SignoffAnswer {
@@ -579,11 +597,39 @@ impl Engine {
         true
     }
 
-    /// Review Focus 4: only `[0]` on a raised approval, so a push job is emitted
-    /// once per answer the engine accepts, and the first answer wins.
-    pub(super) fn git_answer_ok(&self, alert: &AlertId, choice: &Choice) -> bool {
-        matches!(choice, Choice::Options(o) if o.as_slice() == [0])
-            && self.approval(&alert.0, ApprovalState::Raised).is_some()
+    /// Review Focus 4: only `[0]` (approve) or `[1]` (decline) on a raised approval, so a
+    /// push job is emitted once per answer the engine accepts, and the first answer wins.
+    pub(super) fn git_answer(&self, alert: &AlertId, choice: &Choice) -> Option<GitAnswer> {
+        self.approval(&alert.0, ApprovalState::Raised)?;
+        match choice {
+            Choice::Options(o) if o.as_slice() == [0] => Some(GitAnswer::Approve),
+            Choice::Options(o) if o.as_slice() == [1] => Some(GitAnswer::Decline),
+            _ => None,
+        }
+    }
+
+    /// Nothing is pushed and the branches stay local; the stack is never asked for again.
+    pub(super) fn apply_git_decline(&mut self, alert: &AlertId, origin: Origin, at: Ts) {
+        let Some(plan) = self.approval(&alert.0, ApprovalState::Raised) else {
+            return;
+        };
+        let project = self.plans[&plan].plan.project.clone();
+        let approval = self.approval_mut(plan, &alert.0);
+        approval.state = ApprovalState::Declined;
+        let branches: Vec<String> = approval.prs.iter().map(|p| p.branch.clone()).collect();
+        let row = DecisionRow {
+            project,
+            title: truncate_chars(
+                &format!("Declined PRs: {}", branches.join(", ")),
+                DECISION_TITLE_CHARS,
+            ),
+            why: format!("nothing pushed; {} branch(es) kept local", branches.len()),
+            who: Who::Owner,
+            origin,
+            source_alert: Some(alert.clone()),
+            at,
+        };
+        self.decide(row, alert);
     }
 
     pub(super) fn apply_git_approval(&mut self, alert: &AlertId, origin: Origin, at: Ts) {

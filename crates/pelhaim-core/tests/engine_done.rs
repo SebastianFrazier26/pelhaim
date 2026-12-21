@@ -982,10 +982,9 @@ fn git_approval_runs_once() {
     let (out, fx) = answer_from(&mut e, &alert, Choice::Options(vec![0]), phone());
     assert_eq!(out, AnswerOutcome::ViewOnlyFromRemote);
     assert!(fx.is_empty());
-    assert_eq!(
-        answer(&mut e, &alert, Choice::Options(vec![1])).0,
-        AnswerOutcome::InvalidChoice
-    );
+    for bad in [Choice::Options(vec![2]), Choice::Text("yes".into())] {
+        assert_eq!(answer(&mut e, &alert, bad).0, AnswerOutcome::InvalidChoice);
+    }
 
     let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
     assert_eq!(out, AnswerOutcome::Accepted);
@@ -1319,4 +1318,51 @@ fn signoff_stays_answerable_after_take_over() {
     );
     assert_eq!(status(&e, "a"), StationStatus::Active);
     assert_eq!(e.snapshot().trains[&train].state, TrainState::Detached);
+}
+
+/// Owner 2026-12-21: `[2] Decline` closes the approval, logs an owner decision, pushes
+/// nothing, keeps the branches local and is never asked again.
+#[test]
+fn declined_pull_request_pushes_nothing_and_is_logged() {
+    let (mut e, alert, prs) = awaiting_git_approval();
+    let (out, fx) = answer_from(&mut e, &alert, Choice::Options(vec![1]), phone());
+    assert_eq!(out, AnswerOutcome::ViewOnlyFromRemote, "as Approve");
+    assert!(fx.is_empty());
+
+    let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![1]));
+    assert_eq!(out, AnswerOutcome::Accepted);
+    assert!(jobs(&fx).is_empty(), "{:?}", jobs(&fx));
+    let rows = decisions(&fx);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, format!("Declined PRs: {}", prs[0].branch));
+    assert_eq!(rows[0].who, Who::Owner);
+    assert_eq!(rows[0].source_alert.as_ref(), Some(&alert));
+    assert!(
+        fx.iter()
+            .any(|f| matches!(f, Effect::ExportDecision(d) if d.id == rows[0].id))
+    );
+    let saved = fx
+        .iter()
+        .find_map(|f| match f {
+            Effect::Persist(OwnerEvent::PlanSaved(p), _) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("the decline is saved with the plan");
+    assert_eq!(saved.prs_declined, vec![alert.0.clone()]);
+    assert!(saved.prs_opened.is_empty());
+
+    let s = e.snapshot();
+    let a = s.alerts.iter().find(|a| a.id == alert).unwrap();
+    assert!(!a.is_open());
+    assert!(matches!(&a.state, AlertState::Answered { answer, .. } if answer == "Decline"));
+    assert_eq!(a.decision, Some(rows[0].id));
+
+    let (out, fx) = answer(&mut e, &alert, Choice::Options(vec![0]));
+    assert!(
+        matches!(out, AnswerOutcome::AlreadyAnswered { .. }),
+        "{out:?}"
+    );
+    assert!(pushes(&fx).is_empty());
+    let fx = tick(&mut e, t("10:05:00"));
+    assert!(jobs(&fx).is_empty(), "never asked again: {:?}", jobs(&fx));
 }

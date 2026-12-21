@@ -81,10 +81,12 @@ impl Run {
                         approved_at: None,
                         stations: Vec::new(),
                         prs_opened: BTreeMap::new(),
+                        prs_declined: Vec::new(),
                     });
                     row.plan = p.plan;
                     row.approved_at = p.approved_at;
                     row.prs_opened = p.prs_opened;
+                    row.prs_declined = p.prs_declined;
                 }
                 OwnerEvent::StationChanged {
                     plan,
@@ -583,6 +585,7 @@ fn restored_draft_reraises_its_review() {
                 approved_at: None,
                 stations: Vec::new(),
                 prs_opened: BTreeMap::new(),
+                prs_declined: Vec::new(),
             }],
             ..RestoredState::default()
         },
@@ -636,4 +639,35 @@ fn opened_prs_are_not_asked_again_after_restart() {
     let mut again = Run::new(p);
     let fx = again.tick(t("10:00:00"));
     assert!(jobs(&fx).iter().any(|j| matches!(j, Job::FillPrs { .. })));
+}
+
+#[test]
+fn declined_prs_are_not_asked_again_after_restart() {
+    let mut r = Run::new(RestoredState::default());
+    approve(&mut r, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    ready(&mut r, "a");
+    launched(&mut r, "a", SessionKey::claude("A"));
+    let station = station_of(&r.e.snapshot(), "a");
+    r.finish(station, t("09:40:00"));
+    let (key, prs) = jobs(&r.fx)
+        .into_iter()
+        .find_map(|j| match j {
+            Job::FillPrs { alert_key, prs, .. } => Some((alert_key, prs)),
+            _ => None,
+        })
+        .expect("PRs asked for");
+    r.orch(OrchEvent::PrsFilled {
+        alert_key: key.clone(),
+        prs,
+    });
+    let alert = pelhaim_core::AlertId(key.clone());
+    assert_eq!(
+        r.answer(&alert, Choice::Options(vec![1]), t("09:50:00")),
+        AnswerOutcome::Accepted
+    );
+    assert_eq!(r.persisted().plans[0].prs_declined, vec![key]);
+
+    let mut again = r.restart();
+    let fx = again.tick(t("10:00:00"));
+    assert!(!jobs(&fx).iter().any(|j| matches!(j, Job::FillPrs { .. })));
 }

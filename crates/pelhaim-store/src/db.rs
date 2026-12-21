@@ -186,6 +186,7 @@ impl Store {
                 plan,
                 approved_at,
                 prs_opened,
+                prs_declined,
             } = serde_json::from_str(&json)?;
             let stations = stmt
                 .query_map(params![plan.id.0], |r| r.get::<_, String>(0))?
@@ -196,6 +197,7 @@ impl Store {
                 approved_at,
                 stations,
                 prs_opened,
+                prs_declined,
             });
         }
         Ok(plans)

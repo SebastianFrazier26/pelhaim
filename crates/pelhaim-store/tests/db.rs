@@ -494,6 +494,7 @@ fn saved(id: u32, status: PlanStatus) -> SavedPlan {
         plan: plan(id, status),
         approved_at: Some(t(5)),
         prs_opened: BTreeMap::new(),
+        prs_declined: Vec::new(),
     }
 }
 
@@ -676,12 +677,14 @@ fn plans_and_stations_round_trip() {
                 approved_at: Some(t(5)),
                 stations: Vec::new(),
                 prs_opened: BTreeMap::new(),
+                prs_declined: Vec::new(),
             },
             RestoredPlan {
                 plan: later.plan,
                 approved_at: later.approved_at,
                 stations: vec![a_active, b],
                 prs_opened: later.prs_opened,
+                prs_declined: later.prs_declined,
             },
         ]
     );

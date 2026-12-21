@@ -1158,6 +1158,7 @@ fn smaller_popups_show_their_fields_and_buttons() {
     assert!(t.contains(&"abc123 Lay the groundwork".to_string()));
     assert!(t.contains(&"2 files changed".to_string()));
     assert_eq!(row_with(&p, "[1] Approve").hit, None);
+    assert_eq!(row_with(&p, "[2] Decline").hit, None);
 }
 
 #[test]

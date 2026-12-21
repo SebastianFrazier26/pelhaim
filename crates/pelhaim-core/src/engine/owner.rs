@@ -1,4 +1,4 @@
-use super::done::{ConflictAnswer, SignoffAnswer};
+use super::done::{ConflictAnswer, GitAnswer, SignoffAnswer};
 use super::launched::ParkAnswer;
 use super::plans::ReviewAnswer;
 use super::{
@@ -34,6 +34,7 @@ enum AfterAnswer {
     Signoff(StationId, SignoffAnswer),
     /// The one place a push/PR job is emitted (§10.1).
     ApprovePush,
+    DeclinePush,
     RetryMerge(StationId),
 }
 
@@ -293,12 +294,11 @@ impl Engine {
                 Some((label, act)) => (label, AfterAnswer::Signoff(*station, act)),
                 None => return AnswerOutcome::InvalidChoice,
             },
-            (AlertKind::GitApproval { .. }, choice) => {
-                if !self.git_answer_ok(&a.alert_id, choice) {
-                    return AnswerOutcome::InvalidChoice;
-                }
-                ("Approve".into(), AfterAnswer::ApprovePush)
-            }
+            (AlertKind::GitApproval { .. }, choice) => match self.git_answer(&a.alert_id, choice) {
+                Some(GitAnswer::Approve) => ("Approve".into(), AfterAnswer::ApprovePush),
+                Some(GitAnswer::Decline) => ("Decline".into(), AfterAnswer::DeclinePush),
+                None => return AnswerOutcome::InvalidChoice,
+            },
             (AlertKind::MergeConflict { station, .. }, choice) => {
                 let station = *station;
                 match self.conflict_answer(station, choice) {
@@ -373,6 +373,7 @@ impl Engine {
                 self.apply_signoff(station, act, &alert_id, a.origin, now)
             }
             AfterAnswer::ApprovePush => self.apply_git_approval(&alert_id, a.origin, now),
+            AfterAnswer::DeclinePush => self.apply_git_decline(&alert_id, a.origin, now),
             AfterAnswer::RetryMerge(station) => {
                 self.retry_station(station, now);
             }
