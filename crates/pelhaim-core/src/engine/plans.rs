@@ -1313,15 +1313,6 @@ const RESTORED_SUMMARY: &str =
 const RESTORED_CHECK: &str = "from before restart";
 const INTERRUPTED: &str = "interrupted by restart";
 
-/// Only what the owner approved is persisted: a draft holds planner text the owner
-/// has not accepted, and a discarded draft never had any (Task 8 ruling, owner to confirm).
-fn persisted(status: PlanStatus) -> bool {
-    matches!(
-        status,
-        PlanStatus::Approved | PlanStatus::Running | PlanStatus::Done
-    )
-}
-
 /// Flags the rules would add to the step on their own, for the review's "derived" mark.
 fn restored_derived(plan: &Plan) -> BTreeMap<String, Vec<(SignoffFlag, FlagReason)>> {
     plan.steps
@@ -1439,7 +1430,10 @@ impl Engine {
         let mut plans = Vec::new();
         let mut rows = Vec::new();
         for (id, ps) in &self.plans {
-            if !persisted(ps.plan.status) {
+            // Owner 2026-12-21: drafts persist, so an open review survives a restart. A draft
+            // discarded before it was ever saved leaves nothing behind; one saved earlier is
+            // saved as Abandoned so it does not come back.
+            if ps.plan.status == PlanStatus::Abandoned && !self.saved_plans.contains_key(id) {
                 continue;
             }
             let opened = ps
@@ -1466,6 +1460,9 @@ impl Engine {
                     prs_opened: opened,
                     prs_declined: declined,
                 });
+            }
+            if ps.plan.status == PlanStatus::Draft {
+                continue;
             }
             for (step, st) in &ps.steps {
                 let number = st
@@ -1513,20 +1510,18 @@ impl Engine {
     /// flight come back Failed with Retry (F32), and sign-offs are asked again.
     pub(super) fn restore_plans(&mut self, restored: Vec<RestoredPlan>) {
         for rp in restored {
-            if persisted(rp.plan.status) {
-                self.saved_plans.insert(
-                    rp.plan.id,
-                    SavedPlan {
-                        plan: rp.plan.clone(),
-                        approved_at: rp.approved_at,
-                        prs_opened: rp.prs_opened.clone(),
-                        prs_declined: rp.prs_declined.clone(),
-                    },
-                );
-                for row in &rp.stations {
-                    self.saved_steps
-                        .insert((rp.plan.id, row.step.clone()), row.clone());
-                }
+            self.saved_plans.insert(
+                rp.plan.id,
+                SavedPlan {
+                    plan: rp.plan.clone(),
+                    approved_at: rp.approved_at,
+                    prs_opened: rp.prs_opened.clone(),
+                    prs_declined: rp.prs_declined.clone(),
+                },
+            );
+            for row in &rp.stations {
+                self.saved_steps
+                    .insert((rp.plan.id, row.step.clone()), row.clone());
             }
             self.restore_plan(rp);
         }

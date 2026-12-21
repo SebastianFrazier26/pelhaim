@@ -558,18 +558,58 @@ fn plan_ids_continue_after_restore() {
     assert!(r.e.snapshot().plans.contains_key(&PlanId(3)));
 }
 
+/// Owner 2026-12-21: a draft persists, and its review comes back after a restart.
 #[test]
-fn drafts_are_not_persisted_until_approved() {
+fn drafts_persist_and_their_review_returns_after_restart() {
     let mut r = Run::new(RestoredState::default());
     draft(&mut r, vec![step("a", "Lay the groundwork", &[], 1.0)]);
-    assert!(r.persisted().plans.is_empty());
-    let alert = review_alert(&r.e.snapshot());
-    r.answer(&alert, Choice::Options(vec![0]), t("09:05:00"));
     let p = r.persisted();
     assert_eq!(p.plans.len(), 1);
-    // Approved, and at once Running: its root step departed.
+    assert_eq!(p.plans[0].plan.status, PlanStatus::Draft);
+    assert_eq!(p.plans[0].approved_at, None);
+    assert!(
+        p.plans[0].stations.is_empty(),
+        "no station rows for a draft"
+    );
+
+    let mut back = r.restart();
+    let s = back.e.snapshot();
+    let review = review_alert(&s);
+    assert_eq!(review.0, "plan:1:r1");
+    assert_eq!(s.plans[&PlanId(1)].plan.status, PlanStatus::Draft);
+    assert_eq!(status(&back.e, "a"), StationStatus::Pending);
+    assert!(
+        jobs(&back.tick(t("09:30:00"))).is_empty(),
+        "nothing departs"
+    );
+
+    // The restored review answers as the original would have.
+    assert_eq!(
+        back.answer(&review, Choice::Options(vec![0]), t("09:31:00")),
+        AnswerOutcome::Accepted
+    );
+    let p = back.persisted();
     assert_eq!(p.plans[0].plan.status, PlanStatus::Running);
-    assert_eq!(p.plans[0].approved_at, Some(t("09:05:00")));
+    assert_eq!(p.plans[0].approved_at, Some(t("09:31:00")));
+}
+
+#[test]
+fn discarded_drafts_do_not_come_back() {
+    let mut r = Run::new(RestoredState::default());
+    let review = draft(&mut r, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    assert_eq!(
+        r.answer(&review, Choice::Options(vec![1]), t("09:05:00")),
+        AnswerOutcome::Accepted
+    );
+    assert_eq!(r.persisted().plans[0].plan.status, PlanStatus::Abandoned);
+    let back = r.restart();
+    let s = back.e.snapshot();
+    assert!(
+        !s.alerts
+            .iter()
+            .any(|a| a.is_open() && matches!(a.kind, AlertKind::PlanReview { .. }))
+    );
+    assert!(s.stations.is_empty());
 }
 
 #[test]
