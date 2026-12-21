@@ -31,6 +31,19 @@ pub struct Snapshot {
     /// `mode` includes launch: what the console's `/mode` reports.
     #[serde(default)]
     pub launch_enabled: bool,
+    /// Owner messages pelhaim holds for trains that are mid-turn, oldest first per train.
+    #[serde(default)]
+    pub queued: Vec<QueuedMessage>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct QueuedMessage {
+    pub id: u64,
+    pub train: TrainId,
+    pub text: String,
+    pub at: Ts,
+    /// Sent as soon as the interrupt it asked for lands, ahead of plain messages.
+    pub redirect: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]

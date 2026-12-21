@@ -164,6 +164,16 @@ pub enum Command {
         train: TrainId,
         at: Ts,
     },
+    /// Interrupts the train's turn, if one runs, and sends `text` once it stops.
+    Redirect {
+        train: TrainId,
+        text: String,
+        at: Ts,
+    },
+    CancelQueued {
+        train: TrainId,
+        id: u64,
+    },
     RetryStation {
         station: StationId,
         at: Ts,
@@ -418,6 +428,7 @@ pub struct Engine {
     plans: BTreeMap<PlanId, PlanState>,
     /// Planner requests in flight, by request id (F3).
     planners: BTreeMap<u32, PlannerReq>,
+    next_msg: u64,
     /// Planner sessions (F23): observe events for these and their subagents are dropped.
     claimed: BTreeSet<SessionKey>,
     /// Sessions pelhaim launched (§8.4): observe input for them is deduped.
@@ -471,6 +482,7 @@ impl Engine {
             auto_lines: BTreeMap::new(),
             plans: BTreeMap::new(),
             planners: BTreeMap::new(),
+            next_msg: 0,
             claimed: BTreeSet::new(),
             launched: BTreeMap::new(),
             agents: BTreeMap::new(),
@@ -576,6 +588,7 @@ impl Engine {
             max_stations: self.cfg.max_stations.max(1) as u32,
             plans: self.plan_views(),
             launch_enabled: self.cfg.launch.is_some(),
+            queued: self.queued_messages(),
         }
     }
 

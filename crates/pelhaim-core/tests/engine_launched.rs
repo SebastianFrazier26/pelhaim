@@ -1378,7 +1378,170 @@ fn send_to_failed_train_is_refused_until_retry() {
             at: t("09:27:00"),
         },
     );
+    // The retried turn is running, so the message waits for it to end.
+    assert!(sends(&fx).is_empty());
+    let fx = orch(
+        &mut e,
+        OrchEvent::TurnEnded {
+            train,
+            final_text: None,
+        },
+    );
     assert_eq!(sends(&fx), [(train, "and this".to_string())]);
+}
+
+fn queued(e: &Engine) -> Vec<(String, bool)> {
+    e.snapshot()
+        .queued
+        .into_iter()
+        .map(|m| (m.text, m.redirect))
+        .collect()
+}
+
+fn send_text(e: &mut Engine, train: TrainId, text: &str) -> Vec<Effect> {
+    cmd(
+        e,
+        Command::SendToTrain {
+            train,
+            text: text.into(),
+            at: t("09:25:00"),
+        },
+    )
+}
+
+fn end_turn(e: &mut Engine, train: TrainId) -> Vec<Effect> {
+    orch(
+        e,
+        OrchEvent::TurnEnded {
+            train,
+            final_text: None,
+        },
+    )
+}
+
+#[test]
+fn messages_to_a_busy_train_queue_and_go_one_per_turn() {
+    let (mut e, train) = running();
+    assert!(sends(&send_text(&mut e, train, "first")).is_empty());
+    assert!(sends(&send_text(&mut e, train, "second")).is_empty());
+    assert_eq!(
+        queued(&e),
+        [("first".to_string(), false), ("second".to_string(), false)]
+    );
+    assert_eq!(
+        sends(&end_turn(&mut e, train)),
+        [(train, "first".to_string())]
+    );
+    assert_eq!(queued(&e), [("second".to_string(), false)]);
+    assert_eq!(
+        sends(&end_turn(&mut e, train)),
+        [(train, "second".to_string())]
+    );
+    assert!(queued(&e).is_empty());
+    assert!(sends(&end_turn(&mut e, train)).is_empty());
+    // Idle now: a message goes straight out.
+    assert_eq!(
+        sends(&send_text(&mut e, train, "third")),
+        [(train, "third".to_string())]
+    );
+}
+
+#[test]
+fn a_queued_message_can_be_cancelled() {
+    let (mut e, train) = running();
+    send_text(&mut e, train, "keep");
+    send_text(&mut e, train, "drop");
+    let id = e.snapshot().queued[1].id;
+    cmd(&mut e, Command::CancelQueued { train, id });
+    assert_eq!(queued(&e), [("keep".to_string(), false)]);
+    assert_eq!(
+        sends(&end_turn(&mut e, train)),
+        [(train, "keep".to_string())]
+    );
+    assert!(sends(&end_turn(&mut e, train)).is_empty());
+}
+
+#[test]
+fn redirect_interrupts_and_sends_when_stopped() {
+    let (mut e, train) = running();
+    send_text(&mut e, train, "later");
+    let fx = cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "do this instead".into(),
+            at: t("09:25:00"),
+        },
+    );
+    assert!(
+        jobs(&fx)
+            .iter()
+            .any(|j| matches!(j, Job::Stop { train: t } if *t == train))
+    );
+    assert!(sends(&fx).is_empty());
+    assert_eq!(
+        queued(&e),
+        [
+            ("do this instead".to_string(), true),
+            ("later".to_string(), false)
+        ]
+    );
+    let fx = orch(
+        &mut e,
+        OrchEvent::Stopped {
+            train,
+            session_alive: true,
+        },
+    );
+    assert_eq!(sends(&fx), [(train, "do this instead".to_string())]);
+    assert_eq!(e.snapshot().trains[&train].state, TrainState::Working);
+    assert_eq!(
+        sends(&end_turn(&mut e, train)),
+        [(train, "later".to_string())]
+    );
+}
+
+#[test]
+fn a_plain_stop_keeps_queued_messages_waiting() {
+    let (mut e, train) = running();
+    send_text(&mut e, train, "later");
+    cmd(
+        &mut e,
+        Command::StopTrain {
+            train,
+            at: t("09:25:00"),
+        },
+    );
+    let fx = orch(
+        &mut e,
+        OrchEvent::Stopped {
+            train,
+            session_alive: true,
+        },
+    );
+    assert!(sends(&fx).is_empty());
+    assert_eq!(queued(&e), [("later".to_string(), false)]);
+    // The owner's next message goes behind it, and the older one is sent first.
+    assert_eq!(
+        sends(&send_text(&mut e, train, "now")),
+        [(train, "later".to_string())]
+    );
+}
+
+#[test]
+fn redirect_to_an_idle_train_sends_at_once() {
+    let (mut e, train) = running();
+    end_turn(&mut e, train);
+    let fx = cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "go".into(),
+            at: t("09:25:00"),
+        },
+    );
+    assert!(!jobs(&fx).iter().any(|j| matches!(j, Job::Stop { .. })));
+    assert_eq!(sends(&fx), [(train, "go".to_string())]);
 }
 
 fn awake(e: &Engine) -> (bool, u32) {

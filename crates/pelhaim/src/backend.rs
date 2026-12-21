@@ -129,6 +129,11 @@ fn stamped(c: Command, now: chrono::DateTime<chrono::Utc>) -> Command {
             text,
             at: now,
         },
+        Command::Redirect { train, text, .. } => Command::Redirect {
+            train,
+            text,
+            at: now,
+        },
         Command::TakeOver { train, force, .. } => Command::TakeOver {
             train,
             force,
@@ -139,7 +144,8 @@ fn stamped(c: Command, now: chrono::DateTime<chrono::Utc>) -> Command {
         c @ (Command::ExportPending
         | Command::PauseKeepAwake { .. }
         | Command::OpenWorktree { .. }
-        | Command::RetryJob { .. }) => c,
+        | Command::RetryJob { .. }
+        | Command::CancelQueued { .. }) => c,
     }
 }
 

@@ -179,8 +179,21 @@ impl Engine {
                     self.refuse_send(train, at);
                     return true;
                 }
-                self.send(train, text)
+                self.enqueue(train, text, false, at);
+                true
             }
+            Command::Redirect { train, text, at } => {
+                if !self.drives(train) {
+                    return false;
+                }
+                if self.station_failed(train) {
+                    self.refuse_send(train, at);
+                    return true;
+                }
+                self.enqueue(train, text, true, at);
+                true
+            }
+            Command::CancelQueued { train, id } => self.cancel_queued(train, id),
             Command::TakeOver { train, force, .. } => {
                 if self.drives(train) {
                     self.effects
