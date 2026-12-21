@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use pelhaim_core::{
     Event, LaunchSpec, OrchEvent, SessionKey, Signal, TrainId, Ts, format_train_number,
-    sanitize_line, truncate_chars,
+    sanitize_line,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,7 +21,9 @@ use crate::observe::{milestones, transcript_tail};
 
 const STEP_COMPLETE: &str = "mcp__pelhaim__step_complete";
 const PARK_DECISION: &str = "mcp__pelhaim__park_decision";
-const SUMMARY_MAX: usize = 120;
+/// Review finding F (2026-12-21): the owner sees the whole command before allowing it. Past
+/// this the alert says how much is hidden, so a cut is never silent.
+pub const SUMMARY_MAX: usize = 20_000;
 const DENY_MESSAGE: &str = "The owner denied this in pelhaim.";
 
 /// S1/S5/S9 and the 2026-11-25 rulings. Only flags confirmed in the spike appear here; the
@@ -397,8 +399,9 @@ impl ClaudeStreamParser {
     }
 }
 
-/// One line for the alert: the field that says what the tool will touch, never a whole
-/// input (a `Write` carries file contents).
+/// The field that says what the tool will touch, never a whole input (a `Write` carries file
+/// contents). Line breaks are kept, each line sanitised, so a multi-line command reads as it
+/// will run.
 fn summarize(input: &Value) -> String {
     let picked = ["command", "file_path", "path", "url", "pattern", "query"]
         .iter()
@@ -410,7 +413,21 @@ fn summarize(input: &Value) -> String {
                 .and_then(|q| str_of(q, "question"))
         })
         .unwrap_or_default();
-    truncate_chars(&sanitize_line(picked), SUMMARY_MAX)
+    let clean: String = picked
+        .lines()
+        .map(sanitize_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let n = clean.chars().count();
+    if n <= SUMMARY_MAX {
+        return clean;
+    }
+    let mut out: String = clean.chars().take(SUMMARY_MAX).collect();
+    out.push_str(&format!(
+        "\n[{} more characters not shown: answer No if you need to see them]",
+        n - SUMMARY_MAX
+    ));
+    out
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

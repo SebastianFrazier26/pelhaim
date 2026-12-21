@@ -1194,3 +1194,31 @@ fn mcp_config_file_shape() {
         .collect();
     assert_eq!(names.len(), 2, "no temp files left behind: {names:?}");
 }
+
+/// Review finding F (2026-12-21): a long or multi-line command reaches the alert whole.
+#[test]
+fn permission_summary_keeps_the_whole_command() {
+    let long = format!("echo start && {} && echo TAIL_END", "true".repeat(100));
+    let multi = "cat <<EOF > x\nline two\nEOF";
+    for (cmd, want) in [(long.as_str(), long.clone()), (multi, multi.to_string())] {
+        let lines: Vec<String> = fixture_lines("permission.jsonl")
+            .into_iter()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(&l).unwrap();
+                if v["request"]["input"]["command"].is_string() {
+                    v["request"]["input"]["command"] = Value::String(cmd.into());
+                }
+                v.to_string()
+            })
+            .collect();
+        let (events, _) = parse(TrainId(5), "s1", &lines);
+        let got = events
+            .iter()
+            .find_map(|e| match e {
+                OrchEvent::PermissionRequested { input_summary, .. } => Some(input_summary.clone()),
+                _ => None,
+            })
+            .expect("a permission request");
+        assert_eq!(got, want);
+    }
+}
