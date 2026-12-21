@@ -350,7 +350,8 @@ fn resume_keys_verdict(out: &Captured) -> String {
     }
 }
 
-/// The `checks` array of the JSON object on stdout (the whole output, else its last line).
+/// The checks of the JSON object on stdout (the whole output, else its last line). Codex
+/// 0.158.0 keys `checks` by id; the spike notes had an array of objects with an `id`.
 fn doctor_json(stdout: &str) -> Option<Vec<Value>> {
     let parsed = serde_json::from_str::<Value>(stdout.trim())
         .ok()
@@ -360,7 +361,21 @@ fn doctor_json(stdout: &str) -> Option<Vec<Value>> {
                 .rev()
                 .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
         })?;
-    parsed.get("checks")?.as_array().cloned()
+    match parsed.get("checks")? {
+        Value::Array(a) => Some(a.clone()),
+        Value::Object(o) => Some(
+            o.iter()
+                .map(|(id, c)| {
+                    let mut c = c.clone();
+                    if let Value::Object(m) = &mut c {
+                        m.entry("id").or_insert_with(|| Value::String(id.clone()));
+                    }
+                    c
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
 }
 
 fn strings(v: &Value) -> Box<dyn Iterator<Item = &str> + '_> {
@@ -655,6 +670,102 @@ mod tests {
         let text = option_text(help, "--permission-prompts");
         assert!(text.ends_with("\"host\")"), "{text}");
         assert!(!text.contains("--plugin-dir"), "{text}");
+    }
+
+    fn codex_doctor(load_status: &str, load_details: &Value) -> Captured {
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "overallStatus": "warning",
+            "codexVersion": "0.158.0",
+            "checks": {
+                "config.load": {
+                    "id": "config.load",
+                    "category": "config",
+                    "status": load_status,
+                    "summary": "config loaded",
+                    "details": load_details,
+                    "remediation": null,
+                    "durationMs": 3
+                },
+                "mcp.config": {
+                    "id": "mcp.config",
+                    "category": "mcp",
+                    "status": "warning",
+                    "summary": "an MCP server could not be reached",
+                    "details": {"server": "example"},
+                    "remediation": "check the server",
+                    "durationMs": 12
+                },
+                "state.rollout_db_parity": {
+                    "id": "state.rollout_db_parity",
+                    "category": "state",
+                    "status": "warning",
+                    "summary": "rollout files and state db differ",
+                    "details": {},
+                    "remediation": null,
+                    "durationMs": 1
+                }
+            }
+        });
+        Captured {
+            code: Some(0),
+            stdout: doc.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    /// The shape and the three outcomes recorded against codex 0.158.0 (synthetic values).
+    #[test]
+    fn resume_keys_on_codex_0_158_doctor_shape() {
+        let none = serde_json::json!({});
+        assert_eq!(resume_keys_verdict(&codex_doctor("ok", &none)), KEYS_OK);
+
+        let ignored = |key: &str| {
+            serde_json::json!({
+                "startup warning": format!(
+                    "Codex is ignoring 1 unrecognized configuration setting. Check for typos \
+                     or deprecated settings.\n  session-flags: `{key}` is ignored."
+                ),
+                "startup warnings": "1"
+            })
+        };
+        let verdict = resume_keys_verdict(&codex_doctor("warning", &ignored("approvals_reviewer")));
+        assert!(
+            verdict.starts_with("codex resume approval keys not recognised (approvals_reviewer)"),
+            "{verdict}"
+        );
+        assert_eq!(
+            resume_keys_verdict(&codex_doctor("warning", &ignored("some_other_key"))),
+            KEYS_OK,
+            "a warning about another key says nothing about ours"
+        );
+        assert_eq!(
+            resume_keys_verdict(&codex_doctor("warning", &ignored("approvals_reviewerX"))),
+            KEYS_OK,
+            "a key that only starts like ours is not ours"
+        );
+
+        let mut failed = codex_doctor("fail", &none);
+        failed.code = Some(1);
+        failed.stdout = failed
+            .stdout
+            .replace("\"config loaded\"", "\"config could not be loaded\"");
+        assert!(
+            resume_keys_verdict(&failed).starts_with("codex resume approval keys not recognised"),
+        );
+
+        let without_load = Captured {
+            code: Some(0),
+            stdout: r#"{"checks": {"auth.login": {"status": "ok", "details": {}}}}"#.into(),
+            stderr: String::new(),
+        };
+        assert_eq!(resume_keys_verdict(&without_load), KEYS_UNVERIFIED);
+        let keyed_without_id = Captured {
+            code: Some(0),
+            stdout: r#"{"checks": {"config.load": {"status": "ok", "details": {}}}}"#.into(),
+            stderr: String::new(),
+        };
+        assert_eq!(resume_keys_verdict(&keyed_without_id), KEYS_OK);
     }
 
     #[test]

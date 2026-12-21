@@ -152,7 +152,7 @@ Nothing below has been run against the real tools. Each is an item an earlier ta
   - That the TOML-quoted `-c` values pelhaim passes behave like the spike's shell-quoted ones. (Task 13)
   - Codex's exit code and output on SIGINT. (Task 13)
   - Whether a resumed Codex thread keeps its model without `-m`. (Task 13)
-  - Doctor's resume-key check against a real `codex doctor --json`: the JSON shape (`checks[].id`, `status`, `details`) comes from the spike notes, and the "no `doctor` command" case (exit 2 with clap's "unrecognized subcommand") is a guess. (Task 17)
+  - Doctor's resume-key check: the "no `doctor` command" case (exit 2 with clap's "unrecognized subcommand") is a guess. (Task 17) The JSON shape was checked against codex 0.158.0 on 2026-12-20: `checks` is an object keyed by id (the spike notes had an array), and doctor now reads both.
   - Doctor's flag checks read the real `--help` texts for the first time here; the test help texts are synthetic. (Task 17)
 - **gh and git**
   - `gh pr create`'s real output (the URL on its last line), `GH_PROMPT_DISABLED` (from `gh help environment` only), and `remote.<name>.push` remapping (from memory of the git docs). (Task 9)
