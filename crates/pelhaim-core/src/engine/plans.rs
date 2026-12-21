@@ -453,6 +453,7 @@ impl Engine {
             }
             OrchEvent::PrsOpened { alert, urls } => self.prs_opened(&alert, urls),
             OrchEvent::PushFailed { alert, reason } => self.push_failed(&alert, &reason),
+            OrchEvent::PushBlocked { train } => self.push_blocked(train),
             OrchEvent::JobFailed {
                 what,
                 train,

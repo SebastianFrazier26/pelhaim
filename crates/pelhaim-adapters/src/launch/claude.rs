@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use pelhaim_core::{
-    Event, LaunchSpec, OrchEvent, SessionKey, Signal, TrainId, Ts, format_train_number,
-    sanitize_line,
+    Event, LaunchSpec, OrchEvent, PUSH_BLOCKED_MARK, SessionKey, Signal, TrainId, Ts,
+    format_train_number, sanitize_line,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -337,7 +337,15 @@ impl ClaudeStreamParser {
     }
 
     fn user(&mut self, record: &Value, now: Ts) -> Vec<OrchEvent> {
-        record
+        let blocked = record
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|b| str_of(b, "type") == Some("tool_result"))
+            .any(|b| result_text(b).contains(PUSH_BLOCKED_MARK));
+        let mut out: Vec<OrchEvent> = record
             .get("message")
             .and_then(|m| m.get("content"))
             .and_then(Value::as_array)
@@ -353,7 +361,11 @@ impl ClaudeStreamParser {
                     at: now,
                 })
             })
-            .collect()
+            .collect();
+        if blocked {
+            out.push(OrchEvent::PushBlocked { train: self.train });
+        }
+        out
     }
 
     fn result(&mut self, record: &Value) -> Vec<OrchEvent> {
@@ -433,6 +445,19 @@ fn summarize(input: &Value) -> String {
         n - SUMMARY_MAX
     ));
     out
+}
+
+/// A tool result's text: a string, or the text blocks of a list.
+fn result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| str_of(p, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

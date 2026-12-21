@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use pelhaim_core::{
-    Event, LaunchSpec, OrchEvent, SessionKey, TrainId, Ts, sanitize_line, truncate_chars,
+    Event, LaunchSpec, OrchEvent, PUSH_BLOCKED_MARK, SessionKey, TrainId, Ts, sanitize_line,
+    truncate_chars,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -288,6 +289,9 @@ impl CodexStreamParser {
             launched_only: false,
             at: now,
         }));
+        if str_of(item, "aggregated_output").is_some_and(|o| o.contains(PUSH_BLOCKED_MARK)) {
+            out.push(OrchEvent::PushBlocked { train: self.train });
+        }
         out
     }
 

@@ -210,6 +210,11 @@ pub enum OrchEvent {
         alert: AlertId,
         reason: String,
     },
+    /// A train's own push or `gh` attempt hit the 2026-12-21 block (its tool output carried
+    /// `PUSH_BLOCKED_MARK`).
+    PushBlocked {
+        train: TrainId,
+    },
     TakenOver {
         train: TrainId,
     },
@@ -271,6 +276,9 @@ impl RetryableJob {
         })
     }
 }
+
+/// In every refusal the train push block produces (`pelhaim::train_env`).
+pub const PUSH_BLOCKED_MARK: &str = "pelhaim-push-blocked";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub enum Signal {

@@ -1826,3 +1826,29 @@ fn request_push_raises_the_approval_and_the_train_hears_the_answer() {
         jobs(&fx)
     );
 }
+
+/// Owner ruling 2026-12-21: a blocked attempt shows on the train, once per turn, and does not
+/// fail its station.
+#[test]
+fn a_blocked_push_shows_on_the_train_once_per_turn() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    orch(&mut e, OrchEvent::PushBlocked { train });
+    orch(&mut e, OrchEvent::PushBlocked { train });
+    let s = e.snapshot();
+    let blocked: Vec<_> = s
+        .alerts
+        .iter()
+        .filter(|a| a.id.0.starts_with("push-blocked:"))
+        .collect();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].train, Some(train));
+    let AlertKind::Failure { reason } = &blocked[0].kind else {
+        panic!("{:?}", blocked[0].kind)
+    };
+    assert!(
+        reason.contains("tried to push or publish by itself; blocked"),
+        "{reason}"
+    );
+    assert_eq!(status(&e, "a"), StationStatus::Active);
+}

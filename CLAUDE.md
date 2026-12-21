@@ -35,7 +35,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 - `pelhaim-board`: palette, pixel font, layout, scene (display list + hits), input handling, a11y tree.
 - `pelhaim-gpu`: wgpu renderer, winit app (`run_app`, `UiBackend`), offscreen render.
 - `pelhaim-remote`: the `RemoteApi` seam and compact snapshot.
-- `crates/pelhaim/src`: `cli` (clap), `config`, `env`, `run` (wiring, `BoardMode`, headless dump, `decisions`), `doctor` (also launch flags, Codex resume keys, `gh auth`, project repos), `backend` (UI → engine), `engine_task` (`EngineHandle`, `JobRunner`), `store_worker`, `keep_awake`; M2: `orchestrator` (runs the engine's jobs), `policy` (`[approval]` → permission argv), `git` (worktrees, merges, refs, approved push and PR), `checks`, `prompts` (train and planner prompts, `PLAN_SCHEMA`), `plan_file` (plan ⇄ TOML), `terminal` (take-over and editor scripts), `mcp_step` (the `step_complete` MCP server).
+- `crates/pelhaim/src`: `cli` (clap), `config`, `env`, `run` (wiring, `BoardMode`, headless dump, `decisions`), `doctor` (also launch flags, Codex resume keys, `gh auth`, project repos), `backend` (UI → engine), `engine_task` (`EngineHandle`, `JobRunner`), `store_worker`, `keep_awake`; M2: `orchestrator` (runs the engine's jobs), `policy` (`[approval]` → permission argv), `git` (worktrees, merges, refs, approved push and PR), `checks`, `prompts` (train and planner prompts, `PLAN_SCHEMA`), `plan_file` (plan ⇄ TOML), `terminal` (take-over and editor scripts), `mcp_step` (the `step_complete` / `request_push` MCP server), `train_env` (the push block every train runs under).
 - `pelhaim-fakes`: `pelhaim-fake-cli`, a scripted stand-in for `claude`, `codex` and `gh` (`install(dir, names)` writes wrappers; scripts in `<dir>/scripts/`, logs `argv-*.log`, `stdin-*.log`, `events-*.log`; canned `--help` / `--version` / `doctor` replies in `<dir>/scripts/<name>/`). See its `src/main.rs`.
 
 ## Fixtures and tests
@@ -52,6 +52,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 - No transcript text is persisted or logged.
 - No `unsafe` (workspace lint `unsafe_code = "deny"`).
 - Never pass a dangerous permission flag (`--dangerously-skip-permissions`, `bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`) and add no config key for one. Permission argv comes only from `policy`; `git push` and `gh pr create` run only from an answered GitApproval (`ApprovedPush`); pelhaim never runs `gh pr merge` and never commits to, merges into or pushes the base branch.
+- Owner ruling 2026-12-21: nothing is pushed and no PR is opened unless the owner presses Approve. Every train is spawned with the environment from `train_env::prepare` (dead push URLs, no git credential helpers, invalid gh tokens, empty `GH_CONFIG_DIR`, a refusing `gh` first on `PATH`, no `SSH_AUTH_SOCK`); never launch a train without it. A train asks for a push only through `request_push`. This is a strong hurdle, not a sandbox: see the design doc §7.8.
 - Add dependencies with `cargo add`; commit `Cargo.lock`.
 
 ## Comments and CHANGELOG

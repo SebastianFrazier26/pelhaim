@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// Appears in every refusal this produces, so pelhaim can spot a blocked attempt in a train's
 /// tool output and show it on the board.
-pub const BLOCKED_MARK: &str = "pelhaim-push-blocked";
+pub const BLOCKED_MARK: &str = pelhaim_core::PUSH_BLOCKED_MARK;
 /// Every push URL is rewritten to start with this path, which can never be a repository.
 pub const DEAD_URL: &str = "/dev/null/pelhaim-push-blocked/";
 pub const BLOCKED_TOKEN: &str = "pelhaim-push-blocked-no-credentials";

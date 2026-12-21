@@ -1251,3 +1251,31 @@ fn parser_reads_request_push_tool_use() {
         "{events:?}"
     );
 }
+
+/// Owner ruling 2026-12-21: a tool result carrying the block's mark is reported.
+#[test]
+fn parser_reports_a_blocked_push() {
+    let rec = |content: serde_json::Value| {
+        serde_json::json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_1","content":content}]}})
+        .to_string()
+    };
+    for c in [
+        serde_json::json!("fatal: '/dev/null/pelhaim-push-blocked/x' does not appear"),
+        serde_json::json!([{"type":"text","text":"pelhaim-push-blocked: gh is not available"}]),
+    ] {
+        let (events, _) = parse(TrainId(5), "s1", &[rec(c)]);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, OrchEvent::PushBlocked { train } if *train == TrainId(5))),
+            "{events:?}"
+        );
+    }
+    let (events, _) = parse(TrainId(5), "s1", &[rec(serde_json::json!("all good"))]);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, OrchEvent::PushBlocked { .. }))
+    );
+}
