@@ -625,7 +625,7 @@ So a train's motion means activity, never invented progress.
 
 **[Agent's call]**. This is the part the owner should check most carefully.
 
-- **Source of truth:** the `decisions` table in SQLite. `DECISION-LOG.md` is an *export target*, written only on an explicit click (`write = "on_click"`).
+- **Source of truth:** the `decisions` table in SQLite. `DECISION-LOG.md` is an *export target*. With `write = "on_click"` an observed alert's decision is written on an explicit `[Log decision]` click; in launch mode the decisions pelhaim records itself (plan approval, an answered question, a sign-off, a pull-request approval, a parked default) are written as soon as they are recorded (owner, 2026-12-20, below). `write = "off"` writes nothing.
 - **Format:** entries follow the file's own rules, read today:
   - newest first, at the top of that project's `### Decided` list;
   - a bold one-line title with the date;
@@ -640,6 +640,7 @@ So a train's motion means activity, never invented progress.
   5. If the hash changed between read and rename, retry once, then raise an alert instead of writing.
 - **Why so careful:** the file today is also maintained by the owner's Claude Code orchestrator, so two writers exist. See Risks R6.
 - **[Owner], 2026-11-23:** keep SQLite as the source of truth, with this careful two-writer export, for as long as pelhaim runs alongside the Claude Code orchestrator.
+  - **[Owner], 2026-12-20:** in launch mode, the decisions pelhaim records itself are written to `DECISION-LOG.md` as soon as they are recorded, not on a click. The careful two-writer export above still applies to every write. Holding them for a click would need them told apart from clicked-but-unexported rows, which the startup export also writes.
   - **Later:** once pelhaim fully replaces the orchestrator, a single writer becomes possible. pelhaim would then be the only writer and could export automatically after each logged decision. Switching is an owner decision, made when it happens. Until then `write = "auto"` does not exist.
 - **Open decisions:** pelhaim reads each project's `### Open decisions (need you)` list too, and shows the count as a small yellow badge on the line label. This is read-only.
 
@@ -1004,7 +1005,7 @@ These are the owner's global norms, made concrete enough to build in M2. Each is
 2. **Every decision is logged.**
    - Every answered `Question`, `Signoff`, `PlanReview` and `GitApproval` alert creates a `Decision` row automatically, with "Who" set to Owner.
    - Every parked agent default creates a row with "Who" = "agent default, not yet confirmed".
-   - The markdown export stays on-click while two writers exist (§7.6). Unexported rows show as a count badge on the console strip.
+   - These rows are written to `DECISION-LOG.md` as soon as they are recorded, with the two-writer export of §7.6 (owner, 2026-12-20; `write = "off"` writes nothing). Rows not yet written (a failed write) show as a count badge on the console strip.
 3. **Nothing is pushed or merged without the owner.**
    - Push and PR creation only happen through a `GitApproval` alert. Merging to main never happens (§7.8).
    - The planner cannot produce a step whose action is "push", "merge" or "deploy to prod". Such a step must be flagged `merge` or `prod`, and pelhaim itself performs only the push or PR part, after approval.
@@ -1647,7 +1648,7 @@ Each has a default so work isn't blocked.
 | R3 | The custom renderer eats time: text input, IME, a11y | Medium / medium | Bounded scope (one input widget); egui-for-console fallback (§9.2); scene snapshots keep layout work testable |
 | R4 | Direct-mode tool execution without an OS sandbox | Medium / high | Now higher, since auto mode allows in-worktree exec without asking (owner, 2026-11-23). Mitigations: the §10.1 classifier sends outside-worktree, network, secrets and destructive work to the owner; worktree isolation; argv-not-shell; env scrub; no network tool; OS sandbox on the roadmap |
 | R5 | Legibility vs the look: matte colours and a pixel font hurt readability | Medium / medium | `high_contrast` palette; tune the palette on the owner's real display; a11y names; state marks |
-| R6 | Two writers on `DECISION-LOG.md` (pelhaim plus the owner's Claude orchestrator) | Medium / medium | Write only on click; re-read and check hash before an atomic rename; backup; refuse and alert on conflict. A single writer becomes possible once pelhaim fully replaces the orchestrator (owner, 2026-11-23). |
+| R6 | Two writers on `DECISION-LOG.md` (pelhaim plus the owner's Claude orchestrator) | Medium / medium | Write on click (observe) or as pelhaim records the decision (launch, owner 2026-12-20); re-read and check hash before an atomic rename; backup; refuse and alert on conflict. A single writer becomes possible once pelhaim fully replaces the orchestrator (owner, 2026-11-23). |
 | R7 | Scope: three modes is a lot | High / medium | Strict milestone gates; M1 alone must be worth using daily |
 | R8 | Privacy: transcripts contain secrets and private data | Medium / high | No transcript copies in observe; no bodies in logs; synthetic fixtures only; no telemetry |
 | R9 | Cost runaway in Launch and Direct (parallel trains) | Medium / medium | `max_concurrent`; `--max-budget-usd` for Claude; per-train budgets in Direct; counters on tags |
