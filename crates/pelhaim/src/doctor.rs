@@ -270,14 +270,18 @@ fn help_lists(help: &str, flag: &str) -> bool {
     has_token(help, flag)
 }
 
-/// The option's own line and its wrapped description, up to the next option.
+/// The option's own line and its wrapped description, up to the next option. A wrapped
+/// line is one indented deeper than the option's: a wrapped line can itself start with a
+/// flag (`--print: "host" …` in claude 2.1.353).
 fn option_text(help: &str, option: &str) -> String {
+    let indent = |l: &str| l.len() - l.trim_start().len();
     let mut lines = help.lines().skip_while(|l| !has_token(l, option));
     let Some(first) = lines.next() else {
         return String::new();
     };
+    let own = indent(first);
     std::iter::once(first)
-        .chain(lines.take_while(|l| !l.trim_start().starts_with('-')))
+        .chain(lines.take_while(|l| !l.trim().is_empty() && indent(l) > own))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -641,6 +645,16 @@ mod tests {
             !help_lists(elsewhere, PERMISSION_PROMPT_TOOL),
             "only the --permission-prompts description counts"
         );
+    }
+
+    #[test]
+    fn wrapped_description_line_starting_with_a_flag() {
+        let help =
+            include_str!("../tests/fixtures/doctor/claude-2.1.353-help-permission-prompts.txt");
+        assert!(help_lists(help, PERMISSION_PROMPT_TOOL));
+        let text = option_text(help, "--permission-prompts");
+        assert!(text.ends_with("\"host\")"), "{text}");
+        assert!(!text.contains("--plugin-dir"), "{text}");
     }
 
     #[test]
