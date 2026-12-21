@@ -470,6 +470,14 @@ fn hung_planner_is_killed_at_its_limit_and_fails() {
             {"await_file": "never"}
         ]),
     );
+    // macOS may stall a new script's first exec to scan it, which under a loaded test run
+    // can outlast the limit before the planner has started its child.
+    let _ = StdCommand::new(rig.fake.join("claude"))
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let warm_runs = rig.log("argv-claude.log").len();
     let mut cfg = rig.cfg.clone();
     cfg.launch.planner_timeout = DurationStr(Duration::from_secs(3));
     let rt = runtime();
@@ -491,7 +499,7 @@ fn hung_planner_is_killed_at_its_limit_and_fails() {
         .trim()
         .parse()
         .unwrap();
-    let pids = [launched_pid(&rig, "claude", 0), bg];
+    let pids = [launched_pid(&rig, "claude", warm_runs), bg];
     wait_until("the planner's group to die", || {
         pids.iter().all(|&p| !alive(p))
     });
