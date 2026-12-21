@@ -1,5 +1,6 @@
 mod alerts;
 mod done;
+pub use done::{PR_SUMMARY_CHARS, TRUNCATED};
 pub mod eta;
 mod keep_awake;
 mod launched;

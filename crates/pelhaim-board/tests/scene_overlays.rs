@@ -1238,8 +1238,13 @@ fn agent_text_in_popups_is_bounded_and_sanitised() {
     ));
     for id in ["perm-long", "stopped-long"] {
         let p = plan(&snap, &with_popup(id));
+        let width = if id == "perm-long" {
+            popup::wide_chars()
+        } else {
+            popup::body_chars()
+        };
         for r in texts(&p) {
-            assert!(r.chars().count() <= popup::body_chars(), "{r:?}");
+            assert!(r.chars().count() <= width, "{r:?}");
             assert!(!r.contains('\x1b'), "{r:?}");
         }
         assert!(p.rect.h <= OV.1 * popup::HEIGHT_CAP + 1.0, "{id}");
@@ -1248,4 +1253,104 @@ fn agent_text_in_popups_is_bounded_and_sanitised() {
             "buttons survive the cap"
         );
     }
+}
+
+fn git_approval(body: &str) -> Alert {
+    launched_alert(
+        "git-long",
+        AlertKind::GitApproval {
+            prs: vec![pelhaim_core::PrSpec {
+                branch: "pelhaim/proj/a-1001".into(),
+                base: "main".into(),
+                title: "proj: Lay the groundwork".into(),
+                body: body.into(),
+                commits: vec!["abc1234 Lay the groundwork".into()],
+                diffstat: " 2 files changed, 9 insertions(+)".into(),
+            }],
+        },
+    )
+}
+
+/// Review finding B (2026-12-21): what will be posted publicly is shown in full, paged.
+#[test]
+fn pr_approval_shows_title_and_every_body_line_by_paging() {
+    let mut snap = sample_board();
+    let body: String = (1..=60).map(|i| format!("body line {i}\n")).collect();
+    snap.alerts.push(Alert {
+        train: None,
+        ..git_approval(&body)
+    });
+    let mut view = with_popup("git-long");
+    let p = plan(&snap, &view);
+    let t = texts(&p);
+    assert!(
+        t.contains(&"Title: proj: Lay the groundwork".to_string()),
+        "{t:#?}"
+    );
+    assert!(t.iter().any(|r| r.starts_with("lines 1-")), "{t:#?}");
+    assert!(t.contains(&"body line 1".to_string()));
+    assert!(
+        !t.contains(&"body line 60".to_string()),
+        "paged, not all at once"
+    );
+    assert!(
+        t.iter().any(|r| r.starts_with("[1] Approve")),
+        "buttons stay"
+    );
+    assert!(p.rect.h <= OV.1 * popup::HEIGHT_CAP + 1.0);
+
+    let mut seen: std::collections::BTreeSet<String> = t.into_iter().collect();
+    for _ in 0..20 {
+        let ps = view.popup.as_mut().unwrap();
+        ps.scroll = (ps.scroll + 10).min(popup::paged_len(&snap, ps) - 1);
+        seen.extend(texts(&plan(&snap, &view)));
+    }
+    for i in 1..=60 {
+        assert!(
+            seen.contains(&format!("body line {i}")),
+            "line {i} never shown"
+        );
+    }
+    assert!(seen.contains("abc1234 Lay the groundwork"));
+    assert!(seen.iter().any(|r| r.ends_with("(end)")), "{seen:#?}");
+}
+
+#[test]
+fn a_short_pr_needs_no_paging() {
+    let mut snap = sample_board();
+    snap.alerts.push(Alert {
+        train: None,
+        ..git_approval("Short body.")
+    });
+    let t = texts(&plan(&snap, &with_popup("git-long")));
+    assert!(t.contains(&"Short body.".to_string()));
+    assert!(!t.iter().any(|r| r.starts_with("lines ")), "{t:#?}");
+}
+
+/// Review finding F (2026-12-21): a long command is shown whole, paged, never cut.
+#[test]
+fn permission_shows_the_whole_command() {
+    let mut snap = sample_board();
+    let cmd: String = (0..40).map(|i| format!("step{i} && ")).collect::<String>() + "TAIL_END";
+    snap.alerts.push(launched_alert(
+        "perm-whole",
+        AlertKind::Permission {
+            tool: "Bash".into(),
+            input_summary: cmd.clone(),
+            request_id: "r".into(),
+        },
+    ));
+    let mut view = with_popup("perm-whole");
+    let mut seen = String::new();
+    for _ in 0..10 {
+        for r in texts(&plan(&snap, &view)) {
+            if !r.starts_with("lines ") && !r.starts_with('[') {
+                seen.push_str(&r);
+                seen.push(' ');
+            }
+        }
+        let ps = view.popup.as_mut().unwrap();
+        ps.scroll = (ps.scroll + 10).min(popup::paged_len(&snap, ps).saturating_sub(1));
+    }
+    assert!(seen.contains("TAIL_END"), "{seen}");
 }

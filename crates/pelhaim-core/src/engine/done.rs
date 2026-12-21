@@ -11,9 +11,13 @@ use crate::model::{
 };
 use crate::orch::{CheckResult, Job, PrSpec, RetryableJob};
 use crate::plan::{Check, PlanStatus, SignoffFlag, layout, requires_signoff};
+use crate::text::neutralize_mentions;
 use crate::text::{sanitize_line, truncate_chars};
 
 const PR_FOOTER: &str = "🤖 Opened by pelhaim after owner approval.";
+/// The agent's `step_complete` summary is posted publicly in the PR body, so it is capped.
+pub const PR_SUMMARY_CHARS: usize = 2000;
+pub const TRUNCATED: &str = " (truncated)";
 const PUSH_REASON_CHARS: usize = 200;
 const NOTE_ANSWER_CHARS: usize = 120;
 
@@ -523,7 +527,10 @@ impl Engine {
                         PrSpec {
                             branch: r.branch.clone(),
                             base: r.base.clone(),
-                            title: format!("{}: {}", ps.plan.project, def.title),
+                            title: neutralize_mentions(&format!(
+                                "{}: {}",
+                                ps.plan.project, def.title
+                            )),
                             body: pr_body(&def.detail, st, &def.acceptance),
                             commits: Vec::new(),
                             diffstat: String::new(),
@@ -817,7 +824,14 @@ impl Engine {
 fn pr_body(detail: &str, st: &super::plans::StepState, acceptance: &[Check]) -> String {
     let mut body = detail.trim().to_string();
     if let Some(c) = &st.completion {
-        body.push_str(&format!("\n\nSummary: {}", c.summary));
+        let summary = c.summary.trim();
+        body.push_str("\n\nSummary: ");
+        if summary.chars().count() > PR_SUMMARY_CHARS {
+            body.extend(summary.chars().take(PR_SUMMARY_CHARS));
+            body.push_str(TRUNCATED);
+        } else {
+            body.push_str(summary);
+        }
     }
     body.push_str("\n\nChecks:");
     let mut any = false;
@@ -834,6 +848,8 @@ fn pr_body(detail: &str, st: &super::plans::StepState, acceptance: &[Check]) -> 
     if !any {
         body.push_str("\n- none");
     }
+    // Planner and agent text alike: nobody is notified by words the owner did not write.
+    let mut body = neutralize_mentions(&body);
     body.push_str("\n\n");
     body.push_str(PR_FOOTER);
     body

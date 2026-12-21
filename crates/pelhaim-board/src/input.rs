@@ -47,6 +47,8 @@ pub struct PopupState {
     pub alert: AlertId,
     pub highlighted: Option<usize>,
     pub picking_project: bool,
+    /// First paged row shown (a PR's title and body, a command to permit).
+    pub scroll: usize,
 }
 
 impl PopupState {
@@ -55,6 +57,7 @@ impl PopupState {
             alert,
             highlighted: None,
             picking_project: false,
+            scroll: 0,
         }
     }
 }
@@ -127,6 +130,8 @@ pub enum UiKey {
     End,
     Up,
     Down,
+    PageUp,
+    PageDown,
     Space,
 }
 
@@ -170,6 +175,7 @@ pub enum UiAction {
 }
 
 pub const KEY_ZOOM: f32 = 1.25;
+pub const POPUP_PAGE: usize = 10;
 pub const DECISION_CARDS: usize = 10;
 
 pub fn sync(view: &mut ViewState, snap: &Snapshot) {
@@ -503,6 +509,15 @@ fn board_key(
             view.frozen = view.paused.then(|| Arc::new(snap.clone()));
         }
         UiKey::Tab => return cycle_alerts(view, snap, m.shift),
+        UiKey::PageDown | UiKey::PageUp if view.popup.is_some() => {
+            let ps = view.popup.as_mut().expect("popup");
+            let last = popup::paged_len(snap, ps).saturating_sub(1);
+            ps.scroll = if k == UiKey::PageDown {
+                (ps.scroll + POPUP_PAGE).min(last)
+            } else {
+                ps.scroll.saturating_sub(POPUP_PAGE)
+            };
+        }
         UiKey::Enter if view.popup.is_some() => return send_popup(view, snap),
         UiKey::Enter => {
             if let Some(t) = view.selected.filter(|t| snap.trains.contains_key(t)) {

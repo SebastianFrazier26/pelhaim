@@ -37,6 +37,28 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// GitHub notifies `@name` (and `@org/team`) wherever it starts a word. Each such `@`
+/// becomes the fullwidth `＠` (U+FF20), which GitHub does not parse and the owner can still
+/// read; an address like `a@b.org` is left alone.
+pub fn neutralize_mentions(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '`'));
+        let names = chars
+            .peek()
+            .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '-' || *n == '_');
+        if c == '@' && starts_word && names {
+            out.push('\u{FF20}');
+        } else {
+            out.push(c);
+        }
+        prev = Some(c);
+    }
+    out
+}
+
 pub fn title_from_prompt(text: &str) -> String {
     let mut lines = text.lines();
     if let TagParse::Tagged(_) = parse_tag(text) {
@@ -120,5 +142,13 @@ mod tests {
         assert_eq!(truncate_chars("abc", 1), "…");
         assert_eq!(truncate_chars("abc", 0), "");
         assert_eq!(truncate_chars("", 0), "");
+    }
+
+    #[test]
+    fn mentions_are_neutralised_but_addresses_and_code_are_not() {
+        assert_eq!(
+            neutralize_mentions("@a hi (@b-c), x@y.z, `@code`, @ alone, @@d"),
+            "\u{FF20}a hi (\u{FF20}b-c), x@y.z, `@code`, @ alone, @\u{FF20}d"
+        );
     }
 }

@@ -1678,3 +1678,29 @@ fn failed_refs_check_is_retried_from_its_failure() {
     assert!(jobs(&retry(&mut e, &unknown)).is_empty());
     assert!(jobs(&retry(&mut e, &AlertId("station-failed:1".into()))).is_empty());
 }
+
+#[test]
+fn pr_text_neutralises_mentions_and_caps_the_agent_summary() {
+    let mut e = one(step("a", "Ping @octocat about it", &[], 1.0));
+    let station = sid(&e, "a");
+    let long = format!(
+        "Done, cc @someone and @org/team. Mail a@b.org. {}",
+        "x".repeat(3000)
+    );
+    let fx = pelhaim_core::testkit::finish_station_with(&mut e, station, t("10:00:00"), &long);
+    let [(_, prs)] = &fills(&fx)[..] else {
+        panic!("one FillPrs: {fx:?}")
+    };
+    let pr = &prs[0];
+    assert_eq!(pr.title, "proj: Ping \u{FF20}octocat about it");
+    assert!(!pr.body.contains("@someone") && !pr.body.contains("@org/team"));
+    assert!(pr.body.contains("\u{FF20}someone and \u{FF20}org/team"));
+    assert!(pr.body.contains("a@b.org"), "addresses stay");
+    let summary = pr.body.split("Summary: ").nth(1).unwrap();
+    let summary = summary.split("\n\nChecks:").next().unwrap();
+    assert!(summary.ends_with(" (truncated)"), "{summary}");
+    assert_eq!(
+        summary.chars().count(),
+        pelhaim_core::engine::PR_SUMMARY_CHARS + " (truncated)".chars().count()
+    );
+}

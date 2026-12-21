@@ -293,6 +293,16 @@ pub fn link(e: &mut Engine, child: &SessionKey, parent: &SessionKey, call: &str)
 /// declares it complete and every check it runs passes. It ends Done, or
 /// AwaitingSignoff for a flagged step.
 pub fn finish_station(e: &mut Engine, station: StationId, at: Ts) -> Vec<Effect> {
+    finish_station_with(e, station, at, "Done.")
+}
+
+/// `finish_station` with the agent's own completion summary.
+pub fn finish_station_with(
+    e: &mut Engine,
+    station: StationId,
+    at: Ts,
+    summary: &str,
+) -> Vec<Effect> {
     let mut fx = tick(e, at);
     let s = e.snapshot();
     let step = s.stations[&station]
@@ -314,7 +324,7 @@ pub fn finish_station(e: &mut Engine, station: StationId, at: Ts) -> Vec<Effect>
         train,
         signal: Signal::StepComplete {
             station: step,
-            summary: "Done.".into(),
+            summary: summary.into(),
             notes: None,
         },
     }));

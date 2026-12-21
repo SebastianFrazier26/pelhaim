@@ -32,6 +32,8 @@ pub fn map_key(key: &Key, mods: ModifiersState, platform: Platform) -> Option<(U
             NamedKey::ArrowDown => UiKey::Down,
             NamedKey::Home => UiKey::Home,
             NamedKey::End => UiKey::End,
+            NamedKey::PageUp => UiKey::PageUp,
+            NamedKey::PageDown => UiKey::PageDown,
             NamedKey::Space => UiKey::Space,
             _ => return None,
         },

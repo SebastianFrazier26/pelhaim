@@ -38,4 +38,4 @@ pub use snapshot::{LineView, PlanView, Snapshot};
 pub use tag::{
     DISPATCH_SLUG, TagParse, closest_slug, is_valid_slug, levenshtein, parse_tag, slugify,
 };
-pub use text::{sanitize_line, title_from_prompt, truncate_chars};
+pub use text::{neutralize_mentions, sanitize_line, title_from_prompt, truncate_chars};
