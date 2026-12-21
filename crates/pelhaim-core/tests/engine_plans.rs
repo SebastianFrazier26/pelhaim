@@ -217,6 +217,35 @@ fn plan_goal_emits_job_and_no_train() {
     assert!(!s.lines[0].active);
 }
 
+/// Owner, 2026-12-21: a planner killed at `planner_timeout` fails its request, so DISPATCH
+/// stops counting it and a Failure says why.
+#[test]
+fn failed_planner_stops_counting_on_dispatch() {
+    let mut e = eng();
+    let req = request(&plan_goal(&mut e, "proj", "Ship the parser"));
+    assert_eq!(e.snapshot().lines[0].running, 1);
+
+    orch(
+        &mut e,
+        OrchEvent::PlannerFailed {
+            req: req.id,
+            reason: "timed out after 10m".into(),
+        },
+    );
+    let s = e.snapshot();
+    assert_eq!(s.lines[0].running, 0);
+    assert!(!s.lines[0].active);
+    let failure = s
+        .alerts
+        .iter()
+        .find_map(|a| match &a.kind {
+            AlertKind::Failure { reason } if a.is_open() => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("a Failure");
+    assert_eq!(failure, "The planner failed: timed out after 10m");
+}
+
 #[test]
 fn launched_trains_do_not_count_on_dispatch() {
     let mut e = eng();

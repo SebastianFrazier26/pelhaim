@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use pelhaim::cli::{Cli, Cmd, ToolArg};
-use pelhaim::config::{Config, Mode, ProjectEntry, Rule};
+use pelhaim::config::{Config, DurationStr, Mode, ProjectEntry, Rule};
 use pelhaim::env::MapEnv;
 use pelhaim::keep_awake::Holder;
 use pelhaim::orchestrator::Orchestrator;
@@ -454,6 +454,47 @@ fn planner_job_claims_then_drafts() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Owner, 2026-12-21: a planner still running at `planner_timeout` is killed with its
+/// process group and its request fails, which takes it off DISPATCH.
+#[test]
+fn hung_planner_is_killed_at_its_limit_and_fails() {
+    let rig = Rig::new();
+    let root = rig.root();
+    rig.script(
+        "planner",
+        json!([
+            {"run": ["/bin/sh", "-c", format!("echo $$ > '{}/planner-bg.pid'; exec /bin/sleep 600", root.display())],
+             "background": true},
+            {"await_file": "never"}
+        ]),
+    );
+    let mut cfg = rig.cfg.clone();
+    cfg.launch.planner_timeout = DurationStr(Duration::from_secs(3));
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator_with(&cfg, &rt);
+    o.run(plan_job(1));
+
+    assert!(matches!(
+        next(&rt, &mut rx),
+        OrchEvent::PlannerStarted { req: 1, .. }
+    ));
+    match next(&rt, &mut rx) {
+        OrchEvent::PlannerFailed { req: 1, reason } => {
+            assert_eq!(reason, "timed out after 3s");
+        }
+        other => panic!("{other:?}"),
+    }
+    let bg: u32 = std::fs::read_to_string(root.join("planner-bg.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pids = [launched_pid(&rig, "claude", 0), bg];
+    wait_until("the planner's group to die", || {
+        pids.iter().all(|&p| !alive(p))
+    });
 }
 
 #[test]

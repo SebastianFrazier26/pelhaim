@@ -153,6 +153,7 @@ codex_bin = "codex"
 max_concurrent = 4
 max_check_attempts = 3
 check_timeout = "20m"
+planner_timeout = "10m"          # a planner still drafting after this is killed and fails
 # max_budget_usd = 2.5           # passed to claude --max-budget-usd
 takeover_terminal = ["open", "-a", "Terminal"]
 

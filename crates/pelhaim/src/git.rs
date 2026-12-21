@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::group::GroupGuard;
+use crate::group::{GroupGuard, limit_text};
 
 const ERROR_LINE_MAX: usize = 200;
 
@@ -559,17 +559,6 @@ async fn output_within(
                 format!("timed out after {}", limit_text(limit)),
             ))
         }
-    }
-}
-
-fn limit_text(d: Duration) -> String {
-    let secs = d.as_secs();
-    if d.subsec_nanos() != 0 || secs == 0 {
-        format!("{}ms", d.as_millis())
-    } else if secs.is_multiple_of(60) {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{secs}s")
     }
 }
 

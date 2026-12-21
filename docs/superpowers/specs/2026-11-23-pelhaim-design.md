@@ -417,6 +417,7 @@ sessions = []
 claude_bin = "claude"
 codex_bin  = "codex"
 max_concurrent = 4                    # global; per-project override allowed
+planner_timeout = "10m"               # a planner still drafting after this is killed; its request fails (owner, 2026-12-21)
 takeover_terminal = ["open", "-a", "iTerm", "--args"]   # argv template; see §8.2.4
 
 [direct]

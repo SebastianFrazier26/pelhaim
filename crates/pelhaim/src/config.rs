@@ -117,6 +117,8 @@ pub struct LaunchCfg {
     pub max_concurrent: u32,
     pub max_check_attempts: u32,
     pub check_timeout: DurationStr,
+    /// A planner still running after this is killed and its request fails.
+    pub planner_timeout: DurationStr,
     pub max_budget_usd: Option<f64>,
     pub takeover_terminal: Vec<String>,
 }
@@ -129,6 +131,7 @@ impl Default for LaunchCfg {
             max_concurrent: 4,
             max_check_attempts: 3,
             check_timeout: DurationStr(Duration::from_secs(20 * 60)),
+            planner_timeout: DurationStr(Duration::from_secs(10 * 60)),
             max_budget_usd: None,
             takeover_terminal: ["open", "-a", "Terminal"].map(String::from).to_vec(),
         }
@@ -1080,6 +1083,7 @@ mod tests {
         assert_eq!(c.launch.max_concurrent, 4);
         assert_eq!(c.launch.max_check_attempts, 3);
         assert_eq!(c.launch.check_timeout.0, Duration::from_secs(20 * 60));
+        assert_eq!(c.launch.planner_timeout.0, Duration::from_secs(10 * 60));
         assert_eq!(c.launch.takeover_terminal, ["open", "-a", "Terminal"]);
         assert_eq!(c.git.branch_prefix, "pelhaim/");
         let a = c.approval;
@@ -1128,6 +1132,7 @@ mod tests {
                 max_concurrent: 2,
                 max_check_attempts: 5,
                 check_timeout: DurationStr(Duration::from_secs(45 * 60)),
+                planner_timeout: DurationStr(Duration::from_secs(15 * 60)),
                 max_budget_usd: Some(2.5),
                 takeover_terminal: ["open", "-a", "iTerm", "--args"].map(String::from).to_vec(),
             }
@@ -1193,6 +1198,8 @@ mod tests {
             ),
             ("[launch]\nmax_budget_usd = -1.0\n", "launch.max_budget_usd"),
             ("[launch]\ncheck_timeout = \"off\"\n", "off"),
+            ("[launch]\nplanner_timeout = \"off\"\n", "off"),
+            ("[launch]\nplanner_timeout = \"soon\"\n", "soon"),
         ];
         for (toml, key) in cases {
             let msg = err_text(toml);

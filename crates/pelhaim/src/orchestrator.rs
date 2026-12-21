@@ -21,7 +21,7 @@ use crate::config::Config;
 use crate::engine_task::JobRunner;
 use crate::env::{Env, expand_tilde};
 use crate::git::{ApprovedPush, Git, GitLimits, WorktreeOutcome};
-use crate::group::GroupGuard;
+use crate::group::{GroupGuard, limit_text};
 use crate::plan_file;
 use crate::policy;
 use crate::prompts::{PLAN_SCHEMA, planner_prompt, steps_from_planner, train_prompt};
@@ -799,8 +799,16 @@ async fn run_planner(
         }
         out
     };
-    let ((), out) = tokio::join!(write, read);
-    let status = child.wait().await.map_err(|e| e.to_string())?;
+    let limit = sh.cfg.launch.planner_timeout.0;
+    let run = async {
+        let ((), out) = tokio::join!(write, read);
+        (out, child.wait().await)
+    };
+    // On timeout `group` drops on return, before `child`, so the whole group is killed.
+    let Ok((out, status)) = tokio::time::timeout(limit, run).await else {
+        return Err(format!("timed out after {}", limit_text(limit)));
+    };
+    let status = status.map_err(|e| e.to_string())?;
     group.0 = None;
     let text = String::from_utf8_lossy(&out);
     let result = text

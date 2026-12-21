@@ -23,6 +23,7 @@ codex_bin = "/opt/bin/codex"
 max_concurrent = 2
 max_check_attempts = 5
 check_timeout = "45m"
+planner_timeout = "15m"
 max_budget_usd = 2.5
 takeover_terminal = ["open", "-a", "iTerm", "--args"]
 
