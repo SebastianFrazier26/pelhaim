@@ -1297,6 +1297,79 @@ fn git_jobs_prepare_fill_and_push_only_the_train_branch() {
     assert_eq!(rig.log("argv-gh.log").len(), 1);
 }
 
+/// Owner, 2026-12-21: a hung `gh` is killed at its limit and reported as a failed push, which
+/// puts the approval back in the tray so approving again retries.
+#[test]
+fn hung_gh_is_killed_and_reported_as_a_failed_push() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let req = pelhaim_core::WorktreeReq {
+        station: StationId(1),
+        project: "proj".into(),
+        branch: "pelhaim/proj/a-41".into(),
+        path_leaf: "a-41".into(),
+        base: "main".into(),
+        merge: Vec::new(),
+    };
+    o.run(Job::PrepareWorktree(req));
+    let OrchEvent::WorktreeReady { path, .. } = next(&rt, &mut rx) else {
+        panic!("no worktree");
+    };
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    rig.git(&path, &["add", "a.txt"]);
+    rig.git(&path, &["commit", "-q", "-m", "Lay the groundwork"]);
+    std::fs::remove_file(rig.bin.join("gh")).unwrap();
+    let pid_file = rig.root().join("gh-sleeper");
+    write_exec(
+        &rig.bin.join("gh"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\nsleep 30 & echo $! > '{}'\nwait\n",
+            pid_file.display()
+        ),
+    );
+    // macOS may stall a new script's first exec to scan it, which under a loaded test run
+    // can outlast the limit before the script has written its pid.
+    assert!(
+        StdCommand::new(rig.bin.join("gh"))
+            .arg("warm")
+            .status()
+            .unwrap()
+            .success()
+    );
+    o.set_git_limits(pelhaim::git::GitLimits {
+        push: Duration::from_secs(60),
+        other: Duration::from_secs(2),
+    });
+
+    let alert = pelhaim_core::AlertId("git:1:0".into());
+    o.run(Job::PushAndOpenPrs {
+        alert: alert.clone(),
+        project: "proj".into(),
+        prs: vec![pelhaim_core::PrSpec {
+            branch: "pelhaim/proj/a-41".into(),
+            base: "main".into(),
+            title: "Lay the groundwork".into(),
+            body: "Summary".into(),
+            commits: Vec::new(),
+            diffstat: String::new(),
+        }],
+    });
+    match next(&rt, &mut rx) {
+        OrchEvent::PushFailed { alert: a, reason } => {
+            assert_eq!(a, alert);
+            assert_eq!(reason, "gh pr create: timed out after 2s");
+        }
+        other => panic!("{other:?}"),
+    }
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until("the hung gh's group to die", || !alive(pid));
+}
+
 /// F32 retry of a station whose process is still up (it failed on an error event or on its
 /// checks): the old process is stopped before the new one resumes the same session, and its
 /// exit is never reported, so it cannot fail the relaunched station.

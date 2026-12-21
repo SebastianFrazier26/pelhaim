@@ -20,7 +20,8 @@ use crate::checks::run_checks;
 use crate::config::Config;
 use crate::engine_task::JobRunner;
 use crate::env::{Env, expand_tilde};
-use crate::git::{ApprovedPush, Git, WorktreeOutcome};
+use crate::git::{ApprovedPush, Git, GitLimits, WorktreeOutcome};
+use crate::group::GroupGuard;
 use crate::plan_file;
 use crate::policy;
 use crate::prompts::{PLAN_SCHEMA, planner_prompt, steps_from_planner, train_prompt};
@@ -64,6 +65,7 @@ struct Shared {
     shell: String,
     grace: Mutex<Option<Grace>>,
     edit_poll: Mutex<Duration>,
+    git_limits: Mutex<GitLimits>,
     live: Mutex<HashMap<TrainId, Live>>,
 }
 
@@ -126,6 +128,7 @@ impl Orchestrator {
             shell: env.var("SHELL").unwrap_or_else(|| "/bin/sh".to_string()),
             grace: Mutex::new(None),
             edit_poll: Mutex::new(EDIT_POLL),
+            git_limits: Mutex::new(GitLimits::default()),
             live: Mutex::new(HashMap::new()),
         });
         let (events, mut rx) = mpsc::channel::<OrchEvent>(EVENTS);
@@ -196,6 +199,12 @@ impl Orchestrator {
     #[doc(hidden)]
     pub fn set_edit_poll(&mut self, every: Duration) {
         *lock(&self.shared.edit_poll) = every;
+    }
+
+    /// Test hook: the time limits on `git` and `gh` calls (10 and 2 minutes by default).
+    #[doc(hidden)]
+    pub fn set_git_limits(&mut self, limits: GitLimits) {
+        *lock(&self.shared.git_limits) = limits;
     }
 
     /// Test hook (rulings 2026-11-25): reaches a train's handle, e.g. for `fail_next_shutdown`.
@@ -311,6 +320,7 @@ impl Shared {
             branch_prefix: self.cfg.git.branch_prefix.clone(),
             git_bin: self.git_bin.clone(),
             gh_bin: self.gh_bin.clone(),
+            limits: *lock(&self.git_limits),
         })
     }
 
@@ -704,22 +714,6 @@ async fn push_and_open(
         Err(reason) => OrchEvent::PushFailed { alert, reason },
     };
     send(ev, e).await;
-}
-
-/// SIGKILLs the process group it guards while the leader is unreaped; `kill_on_drop` alone
-/// reaches only the leader.
-struct GroupGuard(Option<u32>);
-
-impl Drop for GroupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.0
-            && let Ok(raw) = i32::try_from(pid)
-            && let Some(pgid) = rustix::process::Pid::from_raw(raw)
-        {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        }
-    }
 }
 
 async fn plan(sh: &Shared, ev: &mpsc::Sender<OrchEvent>, req: PlanRequest) {

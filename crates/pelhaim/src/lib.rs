@@ -6,6 +6,7 @@ pub mod doctor;
 pub mod engine_task;
 pub mod env;
 pub mod git;
+mod group;
 pub mod keep_awake;
 pub mod mcp_step;
 pub mod orchestrator;

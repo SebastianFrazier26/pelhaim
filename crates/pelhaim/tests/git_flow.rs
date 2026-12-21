@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use pelhaim::git::{Git, WorktreeOutcome};
+use pelhaim::git::{Git, GitLimits, WorktreeOutcome};
 use pelhaim_core::{PrSpec, RefSnapshot, StationId, WorktreeReq};
 use tempfile::TempDir;
 
@@ -150,6 +150,7 @@ impl Sandbox {
             branch_prefix: "pelhaim/".to_string(),
             git_bin: self.git_bin.clone(),
             gh_bin: self.path().join("gh-must-not-run"),
+            limits: GitLimits::default(),
         }
     }
 

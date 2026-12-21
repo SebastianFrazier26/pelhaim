@@ -3,11 +3,14 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use pelhaim_core::{AlertId, PrSpec, RefSnapshot, WorktreeReq};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+use crate::group::GroupGuard;
 
 const ERROR_LINE_MAX: usize = 200;
 
@@ -20,6 +23,25 @@ pub struct Git {
     pub branch_prefix: String,
     pub git_bin: PathBuf,
     pub gh_bin: PathBuf,
+    pub limits: GitLimits,
+}
+
+/// Owner, 2026-12-21: a hung `git` or `gh` must not block its job until pelhaim quits. A
+/// call that outlives its limit has its process group killed and fails like any other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GitLimits {
+    pub push: Duration,
+    /// Every other `git` call and `gh pr create`.
+    pub other: Duration,
+}
+
+impl Default for GitLimits {
+    fn default() -> Self {
+        Self {
+            push: Duration::from_secs(10 * 60),
+            other: Duration::from_secs(2 * 60),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -265,8 +287,11 @@ impl Git {
             // A bare `<branch>` refspec can be remapped by `remote.origin.push`; spelling out
             // the destination keeps the push off every ref but the train's own.
             let refspec = format!("refs/heads/{0}:refs/heads/{0}", pr.branch);
-            let out = self
-                .git(&self.root, ["push", "-u", "origin", &refspec])
+            let mut push = child(&self.git_bin);
+            push.arg("-C")
+                .arg(&self.root)
+                .args(["push", "-u", "origin", &refspec]);
+            let out = output_within(push, self.limits.push, None)
                 .await
                 .map_err(|e| format!("git push: {e}"))?;
             if !out.status.success() {
@@ -277,18 +302,10 @@ impl Git {
             gh.current_dir(&self.root)
                 .env("GH_PROMPT_DISABLED", "1")
                 .args(["pr", "create", "--base", &pr.base, "--head", &pr.branch])
-                .args(["--title", &pr.title, "--body-file", "-"])
-                .stdin(Stdio::piped());
-            let mut running = gh.spawn().map_err(|e| format!("gh pr create: {e}"))?;
-            let stdin = running.stdin.take();
-            // Written while gh runs, so a gh that prints before reading cannot deadlock us.
-            let write = async {
-                if let Some(mut s) = stdin {
-                    let _ = s.write_all(pr.body.as_bytes()).await;
-                }
-            };
-            let ((), out) = tokio::join!(write, running.wait_with_output());
-            let out = out.map_err(|e| format!("gh pr create: {e}"))?;
+                .args(["--title", &pr.title, "--body-file", "-"]);
+            let out = output_within(gh, self.limits.other, Some(pr.body.as_bytes()))
+                .await
+                .map_err(|e| format!("gh pr create: {e}"))?;
             if !out.status.success() {
                 return Err(format!("gh pr create: {}", failure_line(&out)));
             }
@@ -466,7 +483,7 @@ impl Git {
     {
         let mut c = child(&self.git_bin);
         c.arg("-C").arg(dir).args(args);
-        c.output().await
+        output_within(c, self.limits.other, None).await
     }
 
     /// Stdout on success, else `"<what>: <first error line>"`.
@@ -502,6 +519,58 @@ fn child(program: &Path) -> Command {
     #[cfg(unix)]
     c.process_group(0);
     c
+}
+
+/// `Command::output` with a time limit; `input`, if any, goes to stdin. On timeout the
+/// whole process group is killed (the command runs in its own, see `child`).
+async fn output_within(
+    mut cmd: Command,
+    limit: Duration,
+    input: Option<&[u8]>,
+) -> io::Result<Output> {
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut running = cmd.spawn()?;
+    let pid = running.id();
+    let stdin = running.stdin.take();
+    let run = std::pin::pin!(async move {
+        // Written while the child runs, so one that prints before reading cannot deadlock us.
+        let write = async {
+            if let (Some(mut s), Some(bytes)) = (stdin, input) {
+                let _ = s.write_all(bytes).await;
+            }
+        };
+        let ((), out) = tokio::join!(write, running.wait_with_output());
+        out
+    });
+    // Declared after `run` so it drops first, while the unreaped leader still holds the
+    // group id.
+    let mut group = GroupGuard(pid);
+    tokio::select! {
+        out = run => {
+            group.0 = None;
+            out
+        }
+        () = tokio::time::sleep(limit) => {
+            group.kill();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out after {}", limit_text(limit)),
+            ))
+        }
+    }
+}
+
+fn limit_text(d: Duration) -> String {
+    let secs = d.as_secs();
+    if d.subsec_nanos() != 0 || secs == 0 {
+        format!("{}ms", d.as_millis())
+    } else if secs.is_multiple_of(60) {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 /// Not empty, no leading `-` (it would parse as an option) or `+` (a forced refspec),
@@ -700,6 +769,7 @@ mod tests {
                 branch_prefix: "pelhaim/".to_string(),
                 git_bin: self.git_bin(),
                 gh_bin: self.gh_bin(),
+                limits: GitLimits::default(),
             }
         }
 
@@ -907,6 +977,154 @@ mod tests {
             "nothing reached origin"
         );
         assert_eq!(s.gh_runs(), 0);
+    }
+
+    const SHORT: Duration = Duration::from_secs(2);
+
+    impl Sandbox {
+        /// A `git` (or with `gh`, a `gh`) that, when `cond` holds, starts a sleeping
+        /// grandchild, records its pid in `slow-pid` and waits; otherwise runs as before.
+        fn slow(&self, gh: bool, cond: &str) {
+            let (bin, then) = if gh {
+                (self.gh_bin(), "exit 0".to_string())
+            } else {
+                (
+                    self.git_bin(),
+                    format!(
+                        "exec '{}' \"$@\"",
+                        self.dir.path().join("git-real").display()
+                    ),
+                )
+            };
+            if !gh {
+                std::fs::rename(self.git_bin(), self.dir.path().join("git-real")).unwrap();
+            }
+            write_script(
+                &bin,
+                &format!(
+                    "#!/bin/sh\n[ \"$1\" = warm ] && exit 0\n\
+                     if {cond}; then sleep 30 & echo $! > '{d}/slow-pid'; wait; fi\n{then}\n",
+                    d = self.dir.path().display()
+                ),
+            );
+            // macOS may stall a new script's first exec to scan it, which under a loaded
+            // test run can outlast the limit before the script has written its pid.
+            assert!(Command::new(&bin).arg("warm").status().unwrap().success());
+        }
+
+        fn sleeper_dies(&self) {
+            let pid = self.read("slow-pid").trim().to_string();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            // A killed sleeper is a zombie until launchd or init reaps it, and `kill -0`
+            // still finds a zombie, so this polls.
+            while Command::new("/bin/kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sleeper {pid} outlived the timeout"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn origin(&self, root: &Path) {
+            let origin = self.dir.path().join("origin.git");
+            self.git(
+                self.dir.path(),
+                &["init", "-q", "--bare", origin.to_str().unwrap()],
+            );
+            self.git(root, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn hung_push_is_killed_with_its_group_and_gh_never_runs() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let mut git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        s.commit(&w, "a.txt", "step a");
+        s.slow(false, "[ \"$3\" = push ]");
+        git.limits.push = SHORT;
+
+        let started = std::time::Instant::now();
+        let err = git
+            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, "git push: timed out after 2s");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        s.sleeper_dies();
+        assert_eq!(s.gh_runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn hung_gh_pr_create_times_out() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let mut git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        s.commit(&w, "a.txt", "step a");
+        s.slow(true, "true");
+        git.limits.other = SHORT;
+
+        let err = git
+            .push_and_open(&approval(), &[pr("pelhaim/demo/a-1", "main", "t", "b")])
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, "gh pr create: timed out after 2s");
+        s.sleeper_dies();
+    }
+
+    #[tokio::test]
+    async fn hung_worktree_add_fails_the_prepare() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let mut git = s.git_for(&root);
+        s.slow(false, "[ \"$3 $4\" = \"worktree add\" ]");
+        // Not SHORT: the fast calls before `worktree add` run under this limit too, and a
+        // first `/usr/bin/git` (an xcrun shim on macOS) can take that long.
+        git.limits.other = Duration::from_secs(3);
+        let req = WorktreeReq {
+            station: StationId(1),
+            project: "demo".to_string(),
+            branch: "pelhaim/demo/a-1".to_string(),
+            path_leaf: "a-1".to_string(),
+            base: "main".to_string(),
+            merge: Vec::new(),
+        };
+
+        let out = git.prepare(&req, &s.dir.path().join("worktrees")).await;
+
+        assert_eq!(
+            out,
+            WorktreeOutcome::Failed("git worktree add: timed out after 3s".to_string())
+        );
+        s.sleeper_dies();
+    }
+
+    #[test]
+    fn limits_read_as_config_durations() {
+        assert_eq!(limit_text(Duration::from_secs(600)), "10m");
+        assert_eq!(limit_text(Duration::from_secs(90)), "90s");
+        assert_eq!(limit_text(Duration::from_secs(3)), "3s");
+        assert_eq!(limit_text(Duration::from_millis(500)), "500ms");
+        assert_eq!(
+            GitLimits::default(),
+            GitLimits {
+                push: Duration::from_secs(600),
+                other: Duration::from_secs(120),
+            }
+        );
     }
 
     #[test]
