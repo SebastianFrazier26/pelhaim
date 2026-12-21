@@ -361,10 +361,14 @@ impl Engine {
             source_alert: Some(AlertId(format!("{}:answer", alert.0))),
             at,
         });
-        if let ParkAnswer::Override(text) = a
-            && let Some(t) = train.filter(|&t| self.drives(t))
-        {
-            self.send(t, format!("Owner overrides the parked default: {text}"));
+        if let ParkAnswer::Override(text) = a {
+            match train.filter(|&t| self.drives(t)) {
+                Some(t) if self.station_failed(t) => self.refuse_send(t, self.now),
+                Some(t) => {
+                    self.send(t, format!("Owner overrides the parked default: {text}"));
+                }
+                None => {}
+            }
         }
     }
 

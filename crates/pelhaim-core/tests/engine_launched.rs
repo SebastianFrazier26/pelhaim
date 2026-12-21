@@ -1320,3 +1320,63 @@ fn job_failed_is_a_visible_failure() {
         AlertKind::Failure { reason } if reason.contains("send") && reason.contains("no process")))
     );
 }
+
+/// Owner 2026-12-21: a failed train takes no sends until its station is retried; the
+/// refusal is a Failure the owner sees, and Retry clears it.
+#[test]
+fn send_to_failed_train_is_refused_until_retry() {
+    let (mut e, train) = running();
+    orch(
+        &mut e,
+        OrchEvent::Exited {
+            train,
+            code: Some(2),
+        },
+    );
+    assert_eq!(status(&e, "a"), StationStatus::Failed);
+
+    let fx = cmd(
+        &mut e,
+        Command::SendToTrain {
+            train,
+            text: "try again".into(),
+            at: t("09:25:00"),
+        },
+    );
+    assert!(jobs(&fx).is_empty(), "{:?}", jobs(&fx));
+    let refused = AlertId(format!("send-refused:{}", train.0));
+    let s = e.snapshot();
+    let a = open_alerts(&s)
+        .into_iter()
+        .find(|a| a.id == refused)
+        .expect("the refusal is shown");
+    let AlertKind::Failure { reason } = &a.kind else {
+        panic!("{a:?}")
+    };
+    assert!(reason.contains("Retry the station"), "{reason}");
+    assert_eq!(a.train, Some(train));
+    assert_eq!(status(&e, "a"), StationStatus::Failed);
+
+    let station = station_of(&e.snapshot(), "a");
+    let fx = cmd(
+        &mut e,
+        Command::RetryStation {
+            station,
+            at: t("09:26:00"),
+        },
+    );
+    assert!(jobs(&fx).iter().any(|j| matches!(j, Job::Launch(_))));
+    assert!(
+        !open_alerts(&e.snapshot()).iter().any(|a| a.id == refused),
+        "Retry clears the refusal"
+    );
+    let fx = cmd(
+        &mut e,
+        Command::SendToTrain {
+            train,
+            text: "and this".into(),
+            at: t("09:27:00"),
+        },
+    );
+    assert_eq!(sends(&fx), [(train, "and this".to_string())]);
+}

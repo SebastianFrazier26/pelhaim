@@ -257,7 +257,10 @@ impl Engine {
                     ("Mark complete".into(), AfterAnswer::MarkComplete(train))
                 }
                 (Choice::Text(t), Some(train))
-                    if *can_send && !t.trim().is_empty() && self.drives(train) =>
+                    if *can_send
+                        && !t.trim().is_empty()
+                        && self.drives(train)
+                        && !self.station_failed(train) =>
                 {
                     (typed(t), AfterAnswer::Send(train, t.clone()))
                 }

@@ -16,7 +16,7 @@ use crate::model::{
     Alert, AlertKind, AlertState, Counters, LineKey, Origin, Position, RuntimeRef, Station,
     StationStatus, TagResolution, Track, Train, TrainState, Who, Worktree,
 };
-use crate::number::train_number;
+use crate::number::{format_train_number, train_number};
 use crate::orch::{CheckResult, Job, LaunchSpec, OrchEvent, PlanRequest, RefSnapshot, WorktreeReq};
 use crate::plan::{
     Check, FlagReason, Plan, PlanStatus, PlanStep, SignoffFlag, apply_derived_flags, derive_flags,
@@ -165,8 +165,15 @@ impl Engine {
                 self.launch_one(project, tool, prompt, estimate_secs, at);
                 true
             }
-            Command::SendToTrain { train, text, .. } => {
-                self.drives(train) && self.send(train, text)
+            Command::SendToTrain { train, text, at } => {
+                if !self.drives(train) {
+                    return false;
+                }
+                if self.station_failed(train) {
+                    self.refuse_send(train, at);
+                    return true;
+                }
+                self.send(train, text)
             }
             Command::TakeOver { train, force, .. } => {
                 if self.drives(train) {
@@ -206,6 +213,23 @@ impl Engine {
                 RuntimeRef::LaunchedClaude { .. } | RuntimeRef::LaunchedCodex { .. }
             ) && t.state != TrainState::Detached
         })
+    }
+
+    /// Owner 2026-12-21: a failed train takes nothing until its station is retried.
+    pub(super) fn station_failed(&self, train: TrainId) -> bool {
+        self.step_of_train(train).is_some_and(|(plan, step)| {
+            self.step_status(plan, &step) == Some(StationStatus::Failed)
+        })
+    }
+
+    pub(super) fn refuse_send(&mut self, train: TrainId, at: Ts) {
+        let t = &self.trains[&train];
+        let line = self.tracks[&t.track].line.clone();
+        let reason = format!(
+            "Not sent: train {}'s station has failed. Retry the station first.",
+            format_train_number(t.number)
+        );
+        self.raise_failure(send_refused_id(train), Some(train), line, reason, at);
     }
 
     /// Owner D: only a configured project with a `path` can plan or launch.
@@ -900,7 +924,10 @@ impl Engine {
         let Some((plan, step)) = self.step_of_station(station, StationStatus::Failed) else {
             return false;
         };
-        self.expire_where(|a| a.id == failure_id(Some(station)));
+        let train = self.plans[&plan].steps[&step].train;
+        self.expire_where(|a| {
+            a.id == failure_id(Some(station)) || train.is_some_and(|t| a.id == send_refused_id(t))
+        });
         let st = self.step_mut(plan, &step);
         st.check_failures = 0;
         st.completion = None;
@@ -1718,6 +1745,10 @@ fn plan_errors(plan: &Plan) -> Vec<String> {
         .iter()
         .map(ToString::to_string)
         .collect()
+}
+
+fn send_refused_id(train: TrainId) -> AlertId {
+    AlertId(format!("send-refused:{}", train.0))
 }
 
 fn failure_id(station: Option<StationId>) -> AlertId {
