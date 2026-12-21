@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pelhaim_board::{
-    CardRow, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
+    CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
     ViewState, build_scene, palette,
 };
 use pelhaim_core::testkit::sample_board;
-use pelhaim_core::{AlertId, Snapshot, TrainId};
+use pelhaim_core::{AlertId, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
 use pelhaim_gpu::{adapter_info, render_offscreen};
 
 const W: u32 = 1600;
@@ -192,4 +192,49 @@ fn console_golden() {
     view.console.preedit = Some("ica".into());
     let px = render_scene(&sample_board(), &view, 0.0);
     check_golden("console", &px);
+}
+
+/// M3a: a launched train's inset with Message / Redirect, two queued messages, and the
+/// console addressed to the train for a redirect.
+#[test]
+fn inset_launched_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    let train = TrainId(7);
+    let t = snap.trains.get_mut(&train).expect("train 7");
+    t.runtime = RuntimeRef::LaunchedClaude {
+        session_id: "S".into(),
+    };
+    t.state = TrainState::Working;
+    snap.queued = vec![
+        QueuedMessage {
+            id: 1,
+            train,
+            text: "also update the README".into(),
+            at: snap.now,
+            redirect: false,
+        },
+        QueuedMessage {
+            id: 2,
+            train,
+            text: "run the tests before anything else".into(),
+            at: snap.now,
+            redirect: true,
+        },
+    ];
+    let mut view = ViewState {
+        inset: Some(InsetState {
+            train,
+            opened_s: 0.0,
+        }),
+        compose: Some(Compose {
+            train,
+            redirect: true,
+        }),
+        console_focused: true,
+        ..ViewState::default()
+    };
+    view.console.insert("stop and fix the failing test");
+    let px = render_scene(&snap, &view, 1.0);
+    check_golden("inset_launched", &px);
 }

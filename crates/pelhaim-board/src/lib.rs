@@ -16,7 +16,7 @@ pub use color::{Rgba, oklab_l, oklab_mute};
 pub use console_cmd::{ConsoleCmd, parse_console};
 pub use display::{DisplayList, P, Prim, R};
 pub use input::{
-    InsetState, Mods, PopupState, UiAction, UiInput, UiKey, ViewState, on_input, sync,
+    Compose, InsetState, Mods, PopupState, UiAction, UiInput, UiKey, ViewState, on_input, sync,
 };
 pub use palette::{
     BlockState, LineColor, Palette, PaletteKind, assign_line_colors, block_color, line_color,

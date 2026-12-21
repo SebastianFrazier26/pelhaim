@@ -40,6 +40,14 @@ pub struct ViewState {
     pub field: Option<AlertId>,
     /// The inset's selected agent; `None` means its first row.
     pub inset_agent: Option<TrainId>,
+    /// The console is addressed to one train, so its number is never typed.
+    pub compose: Option<Compose>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Compose {
+    pub train: TrainId,
+    pub redirect: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -85,6 +93,7 @@ impl Default for ViewState {
             shown: BTreeSet::new(),
             field: None,
             inset_agent: None,
+            compose: None,
         }
     }
 }
@@ -264,8 +273,17 @@ fn console_key(
         UiKey::Esc => {
             view.console_focused = false;
             view.field = None;
+            view.compose = None;
         }
         UiKey::Enter => {
+            if let Some(to) = view.compose {
+                if c.text().trim().is_empty() {
+                    return vec![];
+                }
+                let s = c.take();
+                view.compose = None;
+                return compose_send(view, snap, to, s);
+            }
             let s = c.take();
             if let Some(id) = field_alert(view, snap) {
                 // A note may start with `/` or `@`: the field takes the raw text.
@@ -391,6 +409,80 @@ fn run_command(
 
 pub const HINT: &str = "type /plan <project> <goal>, or @<train> <text>";
 
+/// Addresses the console to `train`, if pelhaim drives it.
+pub fn start_compose(view: &mut ViewState, snap: &Snapshot, train: TrainId, redirect: bool) {
+    if !snap.trains.get(&train).is_some_and(inset::drives) {
+        return;
+    }
+    view.compose = Some(Compose { train, redirect });
+    view.field = None;
+    view.console_focused = true;
+}
+
+fn compose_send(view: &mut ViewState, snap: &Snapshot, to: Compose, text: String) -> Vec<UiAction> {
+    let Some(t) = snap.trains.get(&to.train).filter(|t| inset::drives(t)) else {
+        view.radio_log.push(CardRow {
+            mark: Mark::Failed,
+            text: "not sent: pelhaim no longer drives that train".into(),
+        });
+        view.radio_log_open = true;
+        return vec![];
+    };
+    let n = format_train_number(t.number);
+    let (word, cmd) = if to.redirect {
+        (
+            "redirect",
+            Command::Redirect {
+                train: to.train,
+                text: text.clone(),
+                at: snap.now,
+            },
+        )
+    } else {
+        (
+            "to",
+            Command::SendToTrain {
+                train: to.train,
+                text: text.clone(),
+                at: snap.now,
+            },
+        )
+    };
+    view.radio_log.push(CardRow {
+        mark: Mark::Plain,
+        text: format!("▸ {word} {n}: {}", pelhaim_core::sanitize_line(&text)),
+    });
+    vec![UiAction::Command(cmd)]
+}
+
+/// The agent a Message or Redirect from the board goes to: the inset's selected agent, else
+/// the selected line train's first agent pelhaim drives.
+fn compose_target(view: &ViewState, snap: &Snapshot) -> Option<TrainId> {
+    if let Some(i) = &view.inset {
+        return inset::selected_agent(snap, i.train, view.inset_agent)
+            .filter(|id| snap.trains.get(id).is_some_and(inset::drives));
+    }
+    let sel = view.selected?;
+    let members = line_train_of(snap, sel).map_or_else(|| vec![sel], |lt| lt.members.clone());
+    members
+        .into_iter()
+        .find(|id| snap.trains.get(id).is_some_and(inset::drives))
+}
+
+/// `X` in the inset cancels the selected agent's newest queued message.
+fn cancel_newest(view: &ViewState, snap: &Snapshot) -> Vec<UiAction> {
+    let Some(train) = compose_target(view, snap) else {
+        return vec![];
+    };
+    snap.queued
+        .iter()
+        .rev()
+        .find(|q| q.train == train)
+        .map(|q| UiAction::Command(Command::CancelQueued { train, id: q.id }))
+        .into_iter()
+        .collect()
+}
+
 /// A launched train pelhaim still drives (not taken over), by its shown number.
 fn driven_train(snap: &Snapshot, number: &str) -> Option<TrainId> {
     snap.trains
@@ -457,6 +549,16 @@ fn board_key(
             UiKey::Up => return select_agent(view, snap, -1),
             UiKey::Down => return select_agent(view, snap, 1),
             UiKey::Char(c) => {
+                match c.to_ascii_lowercase() {
+                    'm' | 'd' => {
+                        if let Some(t) = compose_target(view, snap) {
+                            start_compose(view, snap, t, c.eq_ignore_ascii_case(&'d'));
+                        }
+                        return vec![];
+                    }
+                    'x' => return cancel_newest(view, snap),
+                    _ => {}
+                }
                 let act = match c.to_ascii_lowercase() {
                     't' => Some(InsetAction::TakeOver),
                     's' => Some(InsetAction::Stop),
@@ -488,6 +590,11 @@ fn board_key(
                 .is_some_and(|ps| option_enabled(snap, ps, i));
             if let Some(ps) = view.popup.as_mut().filter(|_| ok) {
                 ps.highlighted = Some(i);
+            }
+        }
+        UiKey::Char(c @ ('m' | 'M' | 'd' | 'D')) if view.popup.is_none() => {
+            if let Some(t) = compose_target(view, snap) {
+                start_compose(view, snap, t, c.eq_ignore_ascii_case(&'d'));
             }
         }
         UiKey::Char('0') => view.set_view(fit(layout.content, viewport)),
@@ -798,6 +905,15 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
                 InsetAction::Agent(id) => {
                     view.inset_agent = Some(id);
                     vec![]
+                }
+                InsetAction::Message | InsetAction::Redirect => {
+                    if let Some(t) = compose_target(view, snap) {
+                        start_compose(view, snap, t, a == InsetAction::Redirect);
+                    }
+                    vec![]
+                }
+                InsetAction::CancelQueued(train, id) => {
+                    vec![UiAction::Command(Command::CancelQueued { train, id })]
                 }
                 InsetAction::TakeOver
                 | InsetAction::Stop

@@ -108,6 +108,10 @@ pub enum InsetAction {
     Stop,
     Retry,
     OpenWorktree,
+    Message,
+    Redirect,
+    /// Cancels one queued message: `(train, message id)`.
+    CancelQueued(TrainId, u64),
 }
 
 pub fn build_scene(inp: &SceneInput) -> Scene {

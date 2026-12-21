@@ -412,6 +412,8 @@ fn inset_nodes(
             InsetAction::Stop => "Stop",
             InsetAction::Retry => "Retry",
             InsetAction::OpenWorktree => "Open worktree",
+            InsetAction::Message => "Message",
+            InsetAction::Redirect => "Redirect",
             _ => continue,
         };
         let nid = format!("inset:{}", word.to_ascii_lowercase().replace(' ', "-"));

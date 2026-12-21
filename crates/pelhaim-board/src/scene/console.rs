@@ -11,6 +11,19 @@ use crate::input::ViewState;
 use crate::textinput::TextInput;
 
 pub const PROMPT: &str = "DISPATCH ▸ ";
+
+/// `TO 1148 ▸` or `REDIRECT 1148 ▸` while the console is addressed to a train.
+pub fn prompt(snap: &Snapshot, view: &ViewState) -> String {
+    let Some(c) = view.compose else {
+        return PROMPT.into();
+    };
+    let n = snap
+        .trains
+        .get(&c.train)
+        .map_or_else(|| "?".into(), |t| format_train_number(t.number));
+    let word = if c.redirect { "REDIRECT" } else { "TO" };
+    format!("{word} {n} ▸ ")
+}
 const PAD_X: f32 = 8.0;
 const PAD_Y: f32 = 5.0;
 const ROW: f32 = 12.0;
@@ -100,7 +113,7 @@ pub fn geom(inp: &SceneInput) -> ConsoleGeom {
     let lamp_w = lamp::width(&inp.snap.keep_awake, inp.snap.now);
     let status_w: f32 = items.iter().map(|(s, _)| item_w(s) + ITEM_GAP).sum::<f32>() + lamp_w;
     let status_x = ov.w - PAD_X - status_w;
-    let input_x = PAD_X + text_width(PROMPT, Cut::C7x9, 1.0);
+    let input_x = PAD_X + text_width(&prompt(inp.snap, inp.view), Cut::C7x9, 1.0);
     let input_w = (status_x - STATUS_GAP - input_x).max(0.0);
     let width_chars = ov.chars_in(input_w, Cut::C7x9).max(1);
     let rows = inp.view.console.rows(width_chars);
@@ -150,7 +163,19 @@ pub fn draw(out: &mut Scene, inp: &SceneInput) {
         p.frame_dash,
     );
     let text_top = g.input.y + 1.5;
-    ov.text(&mut out.list, PROMPT, PAD_X, text_top, Cut::C7x9, p.idle);
+    let prompt_color = if inp.view.compose.is_some_and(|c| c.redirect) {
+        p.wait
+    } else {
+        p.idle
+    };
+    ov.text(
+        &mut out.list,
+        &prompt(inp.snap, inp.view),
+        PAD_X,
+        text_top,
+        Cut::C7x9,
+        prompt_color,
+    );
     draw_input(out, &ov, &g, &inp.view.console, inp.view.console_focused);
     let c = &inp.view.console;
     if c.text().is_empty()
