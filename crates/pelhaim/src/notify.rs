@@ -281,8 +281,7 @@ mod tests {
         std::fs::write(
             &bin,
             format!(
-                "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\" >> '{}'; done\necho >> '{}'\n",
-                log.display(),
+                "#!/bin/sh\nl=\nfor a in \"$@\"; do l=\"$l$a|\"; done\nprintf '%s\\n' \"$l\" >> '{}'\n",
                 log.display()
             ),
         )
@@ -291,10 +290,13 @@ mod tests {
         (bin, log)
     }
 
+    /// One call is one line, written by one `printf`; a line still being written (no
+    /// newline yet) is not a call (re-review 2026-12-21: it made a test flaky under load).
     fn calls(log: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(log)
             .unwrap_or_default()
-            .lines()
+            .split_inclusive('\n')
+            .filter_map(|l| l.strip_suffix('\n'))
             .map(|l| l.rsplit('|').nth(1).unwrap_or_default().to_string())
             .collect()
     }
