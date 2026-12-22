@@ -34,6 +34,10 @@ pub(super) struct Agent {
     owner_turn: bool,
     /// Its station is Done and the orchestrator reported its process gone.
     ended: bool,
+    /// A redirect's interrupt is in flight. Its `Stopped` can land after the turn ended on
+    /// its own; until it does nothing is sent, or that late `Stopped` would mark the
+    /// redirect's own turn as stopped and idle.
+    interrupting: bool,
     /// Owner messages held until the turn ends (or, for a redirect, until the interrupt
     /// lands): once written to the CLI they could no longer be cancelled.
     outbox: VecDeque<QueuedMessage>,
@@ -188,7 +192,9 @@ impl Engine {
         if !self.trains.contains_key(&train) {
             return false;
         }
-        self.agent(train).ended = true;
+        let a = self.agent(train);
+        a.ended = true;
+        a.interrupting = false;
         true
     }
 
@@ -218,6 +224,7 @@ impl Engine {
         a.signalled = false;
         a.dormant = false;
         a.ended = false;
+        a.interrupting = false;
         if let Some(label) = a.paused.take() {
             self.train_mut(train).label = label;
         }
@@ -260,7 +267,8 @@ impl Engine {
             a.outbox.push_back(msg);
         }
         if a.in_turn && !a.dormant {
-            if redirect {
+            if redirect && !a.interrupting {
+                a.interrupting = true;
                 self.effects.push(Effect::Job(Job::Stop { train }));
             }
         } else {
@@ -285,6 +293,7 @@ impl Engine {
         let Some(text) = self
             .agents
             .get(&train)
+            .filter(|a| !a.interrupting)
             .and_then(|a| a.outbox.front())
             .map(|m| m.text.clone())
         else {
@@ -653,6 +662,8 @@ impl Engine {
         if !self.drives(train) {
             return false;
         }
+        // An exit, not a `Stopped`: no interrupt is left to wait for.
+        self.agent(train).interrupting = false;
         let Some((plan, step)) = self.active_step(train) else {
             return false;
         };
@@ -681,6 +692,7 @@ impl Engine {
         let a = self.agent(train);
         let (path, label) = (a.path.clone(), a.paused.take());
         a.in_turn = false;
+        a.interrupting = false;
         let t = self.train_mut(train);
         if let Some(label) = label {
             t.label = label;
@@ -754,6 +766,7 @@ impl Engine {
         let a = self.agent(train);
         a.in_turn = false;
         a.signalled = false;
+        a.interrupting = false;
         if !session_alive {
             self.fail_step(plan, &step, PAUSED_LABEL.into(), self.now);
             return true;

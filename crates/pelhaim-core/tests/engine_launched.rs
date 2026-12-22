@@ -1501,6 +1501,98 @@ fn redirect_interrupts_and_sends_when_stopped() {
     );
 }
 
+/// Review H: the turn ends on its own just before the redirect's interrupt lands. The
+/// redirect waits for that late `Stopped`, so the train is not left showing "stopped by
+/// owner" and idle while the redirect's turn runs, and later messages still queue.
+#[test]
+fn redirect_racing_a_turn_end_waits_for_the_late_stop() {
+    let (mut e, train) = running();
+    let fx = cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "do this instead".into(),
+            at: t("09:25:00"),
+        },
+    );
+    assert_eq!(
+        jobs(&fx)
+            .iter()
+            .filter(|j| matches!(j, Job::Stop { .. }))
+            .count(),
+        1
+    );
+    assert!(sends(&end_turn(&mut e, train)).is_empty());
+    // Not yet Stopped: a plain message and a second redirect queue, and no second interrupt.
+    assert!(sends(&send_text(&mut e, train, "later")).is_empty());
+    let fx = cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "and this".into(),
+            at: t("09:25:30"),
+        },
+    );
+    assert!(jobs(&fx).is_empty(), "{:?}", jobs(&fx));
+    assert_eq!(
+        queued(&e),
+        [
+            ("do this instead".to_string(), true),
+            ("and this".to_string(), true),
+            ("later".to_string(), false)
+        ]
+    );
+
+    let fx = orch(
+        &mut e,
+        OrchEvent::Stopped {
+            train,
+            session_alive: true,
+        },
+    );
+    assert_eq!(sends(&fx), [(train, "do this instead".to_string())]);
+    let s = e.snapshot();
+    assert_eq!(s.trains[&train].state, TrainState::Working);
+    assert_ne!(s.trains[&train].label, "stopped by owner");
+    // The redirect's turn is running: the next message waits for it.
+    assert!(sends(&send_text(&mut e, train, "last")).is_empty());
+    assert_eq!(
+        sends(&end_turn(&mut e, train)),
+        [(train, "and this".to_string())]
+    );
+}
+
+/// An exit instead of the interrupt's `Stopped` leaves nothing to wait for.
+#[test]
+fn an_exit_clears_a_pending_redirect_interrupt() {
+    let (mut e, train) = running();
+    cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "go".into(),
+            at: t("09:25:00"),
+        },
+    );
+    end_turn(&mut e, train);
+    orch(
+        &mut e,
+        OrchEvent::Exited {
+            train,
+            code: Some(0),
+        },
+    );
+    let fx = cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "again".into(),
+            at: t("09:26:00"),
+        },
+    );
+    assert_eq!(sends(&fx), [(train, "go".to_string())]);
+}
+
 #[test]
 fn a_plain_stop_keeps_queued_messages_waiting() {
     let (mut e, train) = running();
