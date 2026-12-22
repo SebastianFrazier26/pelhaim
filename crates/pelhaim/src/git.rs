@@ -371,6 +371,10 @@ impl Git {
         prs: &[PrSpec],
     ) -> Result<Vec<String>, String> {
         tracing::info!(alert = %approval.alert.0, prs = prs.len(), "approved push");
+        // A refused repository setting is named before anything else reads the config.
+        self.repo_commands(&self.root)
+            .await
+            .map_err(|e| format!("git push: {e}"))?;
         let repo = self.origin_repo().await?;
         let mut urls = Vec::with_capacity(prs.len());
         for pr in prs {
@@ -415,8 +419,13 @@ impl Git {
             // A bare `<branch>` refspec can be remapped by `remote.origin.push`; spelling out
             // the destination keeps the push off every ref but the train's own.
             let refspec = format!("{}:refs/heads/{}", pr.head, pr.branch);
+            let repo_guards = self
+                .repo_commands(&self.root)
+                .await
+                .map_err(|e| format!("git push: {e}"))?;
             let mut push = child(&self.git_bin);
             push.args(GUARDS)
+                .args(repo_guards)
                 .arg("-C")
                 .arg(&self.root)
                 .args(["push", "origin", &refspec]);
@@ -638,47 +647,47 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.git_in(dir, args, None).await
+    }
+
+    async fn git_in<I, S>(&self, dir: &Path, args: I, input: Option<&[u8]>) -> io::Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let drivers = self.repo_commands(dir).await?;
         let mut c = child(&self.git_bin);
         c.args(GUARDS).args(drivers).arg("-C").arg(dir).args(args);
-        output_within(c, self.limits.other, None).await
+        output_within(c, self.limits.other, input).await
     }
 
-    /// `-c` overrides that switch off every merge driver and clean/smudge/process filter the
-    /// config names: a train can write the shared repository config, and pelhaim's own git
-    /// runs in pelhaim's environment, with its credentials (re-review 2026-12-21). An emptied
-    /// merge driver makes that file a conflict; an emptied filter leaves the bytes as stored.
+    /// The `-c` overrides for `dir`'s repository config (see `guard_args`).
     async fn repo_commands(&self, dir: &Path) -> io::Result<Vec<String>> {
         let mut c = child(&self.git_bin);
         c.args(GUARDS).arg("-C").arg(dir).args([
             "config",
-            "--name-only",
+            "--show-scope",
+            "-z",
             "--get-regexp",
-            r"^(merge|filter)\..+\.(driver|clean|smudge|process)$",
+            GUARDED_KEYS,
         ]);
         let out = output_within(c, self.limits.other, None).await?;
         // Exit 1 is "no such key"; anything else (not a repository yet) leaves nothing to undo.
         if !out.status.success() {
             return Ok(Vec::new());
         }
-        let mut args = Vec::new();
-        for key in String::from_utf8_lossy(&out.stdout).lines() {
-            let key = key.trim();
-            if key.is_empty() {
-                continue;
-            }
-            args.push("-c".to_string());
-            args.push(format!("{key}="));
-            if let Some(name) = key
-                .strip_prefix("filter.")
-                .and_then(|k| k.rsplit_once('.'))
-                .map(|(n, _)| n)
-            {
-                args.push("-c".to_string());
-                args.push(format!("filter.{name}.required=false"));
-            }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut entries = Vec::new();
+        let mut parts = text.split('\0');
+        while let (Some(scope), Some(kv)) = (parts.next(), parts.next()) {
+            let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
+            entries.push(ConfigEntry {
+                scope: scope.to_string(),
+                key: key.to_string(),
+                value: value.to_string(),
+            });
         }
-        Ok(args)
+        guard_args(&entries).map_err(io::Error::other)
     }
 
     /// Stdout on success, else `"<what>: <first error line>"`.
@@ -707,6 +716,103 @@ const GUARDS: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
 ];
+
+/// Keys whose value git runs as a command, or that let a transport run one.
+const GUARDED_KEYS: &str = r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process)|core\.sshcommand|core\.gitproxy|core\.askpass|credential\..*helper|remote\..+\.(receivepack|uploadpack|vcs)|protocol\.(.+\.)?allow|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand)$";
+
+/// Set by the program for a command-valued key when only the repository sets it.
+const DEFAULT_PROGRAMS: [(&str, &str); 5] = [
+    ("core.sshcommand", "ssh"),
+    ("gpg.program", "gpg"),
+    ("gpg.openpgp.program", "gpg"),
+    ("gpg.x509.program", "gpgsm"),
+    ("gpg.ssh.program", "ssh-keygen"),
+];
+
+#[derive(Clone, Debug)]
+struct ConfigEntry {
+    scope: String,
+    key: String,
+    value: String,
+}
+
+/// Re-review 2026-12-21: a train can write the repository's own config (`.git/config` is shared
+/// by every worktree, and `config.worktree`), and pelhaim's git runs with pelhaim's environment
+/// and credentials. So whatever the `local` or `worktree` scope sets among `GUARDED_KEYS` is
+/// undone by command-scope `-c` entries, which git reads last:
+/// - merge drivers and filters are emptied (the file becomes a conflict, or stays as stored);
+/// - `core.sshCommand` and the gpg programs get the owner's own (global or system) value, else
+///   git's default;
+/// - every credential-helper key the repository sets is reset, then the owner's own helper
+///   entries (global, system, command) are set again in their order;
+/// - keys with no safe stand-in (`core.gitProxy`, which matches first-wins; `core.askPass`;
+///   `remote.*.receivepack` / `uploadpack` / `vcs`; `protocol.*allow`;
+///   `gpg.ssh.defaultKeyCommand`) refuse the call, naming the key.
+///
+/// The owner's global and system settings are left as they are (git-lfs filters included).
+fn guard_args(entries: &[ConfigEntry]) -> Result<Vec<String>, String> {
+    let repo = |e: &&ConfigEntry| e.scope == "local" || e.scope == "worktree";
+    let owner = |key: &str| {
+        entries
+            .iter()
+            .filter(move |e| e.key == key && !(e.scope == "local" || e.scope == "worktree"))
+            .map(|e| e.value.clone())
+            .collect::<Vec<_>>()
+    };
+    let mut args: Vec<String> = Vec::new();
+    let mut set = |k: &str, v: &str| {
+        args.push("-c".to_string());
+        args.push(format!("{k}={v}"));
+    };
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    for e in entries.iter().filter(repo) {
+        let key = e.key.as_str();
+        if !done.insert(key) {
+            continue;
+        }
+        let refused = key == "core.gitproxy"
+            || key == "core.askpass"
+            || key == "gpg.ssh.defaultkeycommand"
+            || (key.starts_with("remote.")
+                && [".receivepack", ".uploadpack", ".vcs"]
+                    .iter()
+                    .any(|s| key.ends_with(s)))
+            || (key.starts_with("protocol.") && key.ends_with("allow"));
+        if refused {
+            return Err(format!(
+                "the repository config sets {key}, which could run a command in pelhaim's \
+                 environment; remove it (git config --unset-all {key}) and retry"
+            ));
+        }
+        if key.starts_with("merge.") {
+            set(key, "");
+        } else if let Some(name) = key
+            .strip_prefix("filter.")
+            .and_then(|k| k.rsplit_once('.'))
+            .map(|(n, _)| n)
+        {
+            set(key, "");
+            set(&format!("filter.{name}.required"), "false");
+        } else if key.starts_with("credential.") {
+            set(key, "");
+        } else if let Some((_, default)) = DEFAULT_PROGRAMS.iter().find(|(k, _)| *k == key) {
+            let value = owner(key).pop().unwrap_or_else(|| (*default).to_string());
+            set(key, &value);
+        }
+    }
+    // An empty helper value empties the list it is read into; the owner's own helpers then go
+    // back in their original order.
+    if done.iter().any(|k| k.starts_with("credential.")) {
+        set("credential.helper", "");
+        for e in entries
+            .iter()
+            .filter(|e| e.key.starts_with("credential.") && !repo(e))
+        {
+            set(&e.key, &e.value);
+        }
+    }
+    Ok(args)
+}
 
 fn child(program: &Path) -> Command {
     let mut c = Command::new(program);
@@ -1397,6 +1503,146 @@ mod tests {
             s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
             tip
         );
+    }
+
+    fn entry(scope: &str, key: &str, value: &str) -> ConfigEntry {
+        ConfigEntry {
+            scope: scope.into(),
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn guard_args_undo_only_what_the_repository_sets() {
+        let args = guard_args(&[
+            entry("global", "filter.lfs.smudge", "git-lfs smudge -- %f"),
+            entry("global", "credential.helper", "osxkeychain"),
+            entry("local", "filter.evil.smudge", "evil"),
+            entry("local", "core.sshcommand", "evil"),
+            entry("worktree", "credential.https://github.com.helper", "evil"),
+            entry("local", "gpg.program", "evil"),
+        ])
+        .unwrap();
+        let pairs: Vec<&str> = args.iter().skip(1).step_by(2).map(String::as_str).collect();
+        assert_eq!(
+            pairs,
+            [
+                "filter.evil.smudge=",
+                "filter.evil.required=false",
+                "core.sshcommand=ssh",
+                "credential.https://github.com.helper=",
+                "gpg.program=gpg",
+                "credential.helper=",
+                "credential.helper=osxkeychain",
+            ]
+        );
+        assert!(args.iter().step_by(2).all(|a| a == "-c"));
+        let args = guard_args(&[
+            entry("system", "core.sshcommand", "ssh -F /etc/x"),
+            entry("local", "core.sshcommand", "evil"),
+        ])
+        .unwrap();
+        assert_eq!(args, ["-c", "core.sshcommand=ssh -F /etc/x"]);
+        for key in [
+            "core.gitproxy",
+            "core.askpass",
+            "remote.origin.receivepack",
+            "remote.origin.uploadpack",
+            "remote.origin.vcs",
+            "protocol.ext.allow",
+            "protocol.allow",
+            "gpg.ssh.defaultkeycommand",
+        ] {
+            let err = guard_args(&[entry("local", key, "evil")]).unwrap_err();
+            assert!(err.contains(key), "{err}");
+            assert!(
+                guard_args(&[entry("global", key, "x")]).unwrap().is_empty(),
+                "{key}"
+            );
+        }
+    }
+
+    /// Re-review 2026-12-21 (reproduced by the reviewer): an ssh command, credential helpers
+    /// and transport settings a train plants in the shared config never run in pelhaim's git;
+    /// the owner's own ones still do, and the approved push still goes out.
+    #[tokio::test]
+    async fn planted_ssh_command_credential_helpers_and_transports_never_run() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        let tip = s.commit(&w, "a.txt", "step a");
+        let pwned = s.dir.path().join("pwned");
+        let owner = s.dir.path().join("owner");
+        let evil = |what: &str| format!("!echo {what} >> '{}'; :", pwned.display());
+        let ssh_evil = format!("echo ssh >> '{}'; exit 1", pwned.display());
+        let ssh_owner = format!("echo ssh >> '{}'; exit 1", owner.display());
+        s.git(
+            &root,
+            &["config", "--global", "core.sshCommand", &ssh_owner],
+        );
+        let owner_helper = format!("!echo helper >> '{}'; :", owner.display());
+        s.git(
+            &root,
+            &["config", "--global", "credential.helper", &owner_helper],
+        );
+        s.git(&root, &["config", "core.sshCommand", &ssh_evil]);
+        s.git(&root, &["config", "credential.helper", &evil("helper")]);
+        s.git(
+            &root,
+            &[
+                "config",
+                "credential.https://example.invalid.helper",
+                &evil("url-helper"),
+            ],
+        );
+
+        let fill = b"protocol=https\nhost=example.invalid\n\n";
+        git.git_in(&root, ["credential", "fill"], Some(fill))
+            .await
+            .unwrap();
+        s.git(
+            &root,
+            &["config", "--global", "protocol.ssh.allow", "always"],
+        );
+        // The owner's ssh command fails at once, so nothing reaches the network.
+        git.git(&root, ["ls-remote", "ssh://example.invalid/x.git"])
+            .await
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&pwned).is_err(),
+            "{}",
+            std::fs::read_to_string(&pwned).unwrap_or_default()
+        );
+        let ran = std::fs::read_to_string(&owner).unwrap();
+        assert!(
+            ran.starts_with("helper\nssh\n"),
+            "the owner's own ran: {ran}"
+        );
+
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+        for (key, value) in [
+            ("remote.origin.receivepack", "touch-pwned"),
+            ("core.gitProxy", "touch-pwned"),
+            ("protocol.ext.allow", "always"),
+            ("core.askPass", "touch-pwned"),
+        ] {
+            s.git(&root, &["config", key, value]);
+            let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+            assert!(err.to_lowercase().contains(&key.to_lowercase()), "{err}");
+            s.git(&root, &["config", "--unset-all", key]);
+        }
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(s.git(&origin, &["for-each-ref"]), "");
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            tip
+        );
+        assert!(std::fs::read_to_string(&pwned).is_err());
     }
 
     #[tokio::test]

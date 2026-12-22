@@ -120,6 +120,7 @@ pub fn codex_permission_args(p: &Policy) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ApprovalOverride, ProjectEntry, ProjectOverride};
 
     #[test]
     fn send_pack_and_gh_by_path_are_denied() {
@@ -131,7 +132,6 @@ mod tests {
             assert!(CLAUDE_DISALLOWED.contains(&t), "{t}");
         }
     }
-    use crate::config::{ApprovalOverride, ProjectEntry, ProjectOverride};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

@@ -69,6 +69,14 @@ impl Approval {
     }
 }
 
+fn asked_open_prs(a: &Approval) -> Vec<String> {
+    a.prs
+        .iter()
+        .map(|p| p.open_pr.clone())
+        .filter(|u| !u.is_empty())
+        .collect()
+}
+
 /// Per branch with an opened pull request: the commits pushed for it and the PR's URL
 /// (empty after a restart, which keeps only the branch names).
 fn pushed(approvals: &BTreeMap<String, Approval>) -> BTreeMap<String, (BTreeSet<String>, String)> {
@@ -732,11 +740,19 @@ impl Engine {
                     .is_some_and(|(heads, _)| heads.contains(&p.head))
             })
             .collect();
-        let approval = self.approval_mut(plan, key);
         if prs.is_empty() {
-            approval.state = ApprovalState::Opened;
+            let urls: Vec<String> = asked_open_prs(&self.plans[&plan].approvals[key]);
+            self.approval_mut(plan, key).state = ApprovalState::Opened;
+            self.tell_requester(
+                key,
+                format!(
+                    "pelhaim: nothing new to push; your branch is already pushed as it is. Its pull request: {}",
+                    urls.join(" ")
+                ),
+            );
             return true;
         }
+        let approval = self.approval_mut(plan, key);
         approval.prs = prs.clone();
         approval.state = ApprovalState::Raised;
         let alert = self.plan_alert(
