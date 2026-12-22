@@ -502,7 +502,15 @@ impl Git {
                 .args(repo_guards)
                 .arg("-C")
                 .arg(&self.root)
-                .args(["push", "origin", &refspec]);
+                // Re-review 2026-12-21: a repository-set `push.followTags` would also publish
+                // the train's annotated tags; only the reviewed branch commit goes.
+                .args([
+                    "push",
+                    "--no-follow-tags",
+                    "--no-recurse-submodules",
+                    "origin",
+                    &refspec,
+                ]);
             let out = output_within(push, self.limits.push, None)
                 .await
                 .map_err(|e| format!("git push: {e}"))?;
@@ -1447,6 +1455,31 @@ mod tests {
         assert!(!names_repo("gitlab.com/demo/demo", "github.com/demo/demo"));
     }
 
+    /// Re-review 2026-12-21 (reproduced by the reviewer): with a repository-set
+    /// `push.followTags`, a train's annotated tag never rides along on the approved push.
+    #[tokio::test]
+    async fn the_approved_push_sends_no_tags() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        let tip = s.commit(&w, "a.txt", "step a");
+        s.git(&w, &["tag", "-a", "v9.9.9", "-m", "release me"]);
+        s.git(&root, &["config", "push.followTags", "true"]);
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+
+        assert_eq!(urls.len(), 1);
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            tip
+        );
+        assert_eq!(s.git(&origin, &["tag", "--list"]), "");
+    }
+
     #[test]
     fn repository_rewrites_and_alternate_refs_command_are_refused() {
         for key in [
@@ -2022,7 +2055,7 @@ mod tests {
         let mut git = s.git_for(&root);
         let w = s.branch(&git, "a-1", "main").await;
         s.commit(&w, "a.txt", "step a");
-        s.slow(false, "echo \" $* \" | grep -q ' push origin '");
+        s.slow(false, "echo \" $* \" | grep -q ' push --no-follow-tags '");
         git.limits.push = SHORT;
 
         let started = std::time::Instant::now();
