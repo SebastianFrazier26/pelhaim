@@ -282,14 +282,21 @@ impl Engine {
         if !self.drives(train) || self.station_failed(train) {
             return false;
         }
-        let Some(msg) = self
+        let Some(text) = self
             .agents
-            .get_mut(&train)
-            .and_then(|a| a.outbox.pop_front())
+            .get(&train)
+            .and_then(|a| a.outbox.front())
+            .map(|m| m.text.clone())
         else {
             return false;
         };
-        self.send(train, msg.text)
+        // Popped only once sent: a message the train cannot take stays queued, visible
+        // and cancellable, instead of vanishing.
+        let sent = self.send(train, text);
+        if sent {
+            self.agent(train).outbox.pop_front();
+        }
+        sent
     }
 
     pub(super) fn queued_messages(&self) -> Vec<QueuedMessage> {

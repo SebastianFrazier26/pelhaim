@@ -902,3 +902,28 @@ fn finished_plan_stations_come_back_done_after_restart() {
             .any(|j| matches!(j, Job::PrepareWorktree(_) | Job::Launch(_)))
     );
 }
+
+/// Review I: a message the train cannot take (a restored train with no Active station to
+/// resume) stays queued instead of being dropped.
+#[test]
+fn a_message_a_restored_train_cannot_take_stays_queued() {
+    let mut r = Run::new(RestoredState::default());
+    let mut a = step("a", "Lay the groundwork", &[], 1.0);
+    a.signoff = vec![SignoffFlag::Decision];
+    approve(&mut r, vec![a]);
+    ready(&mut r, "a");
+    launched(&mut r, "a", SessionKey::claude("A"));
+    let station = station_of(&r.e.snapshot(), "a");
+    r.finish(station, t("09:40:00"));
+
+    let mut r = r.restart();
+    let train = agent_of(&r.e.snapshot(), "a").id;
+    let fx = r.cmd(Command::SendToTrain {
+        train,
+        text: "one more thing".into(),
+        at: t("10:00:00"),
+    });
+    assert!(jobs(&fx).is_empty(), "{:?}", jobs(&fx));
+    let queued: Vec<_> = r.e.snapshot().queued.into_iter().map(|m| m.text).collect();
+    assert_eq!(queued, ["one more thing"]);
+}
