@@ -1885,7 +1885,7 @@ fn a_request_push_with_nothing_new_tells_the_train() {
     let [(key, prs)] = &fills(&fx)[..] else {
         panic!("{:?}", jobs(&fx))
     };
-    let fx = orch(
+    orch(
         &mut e,
         OrchEvent::PrsFilled {
             alert_key: key.clone(),
@@ -1893,12 +1893,13 @@ fn a_request_push_with_nothing_new_tells_the_train() {
         },
     );
     assert!(!e.snapshot().alerts.iter().any(|a| a.id.0 == *key));
+    // The train is mid-turn, so the answer waits in its queue (M3a).
+    let queued = e.snapshot().queued;
     assert!(
-        sends(&fx)
+        queued
             .iter()
-            .any(|(t, s)| *t == train && s.contains("nothing new") && s.contains("pr/1")),
-        "{:?}",
-        sends(&fx)
+            .any(|q| q.train == train && q.text.contains("nothing new") && q.text.contains("pr/1")),
+        "{queued:?}"
     );
 }
 
