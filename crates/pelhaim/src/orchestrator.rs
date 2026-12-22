@@ -339,6 +339,7 @@ impl Shared {
             git_bin: self.git_bin.clone(),
             gh_bin: self.gh_bin.clone(),
             limits: *lock(&self.git_limits),
+            repo: p.repo.clone(),
         })
     }
 
