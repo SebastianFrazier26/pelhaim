@@ -763,7 +763,7 @@ fn v2_file(path: &Path) {
 /// Review finding C (2026-12-21): the file as it was is kept before an upgrade, and an
 /// existing backup is never overwritten.
 #[test]
-fn upgrade_keeps_a_backup_of_the_old_schema_once() {
+fn every_upgrade_keeps_its_own_backup_of_the_old_schema() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     v2_file(&path);
@@ -778,7 +778,8 @@ fn upgrade_keeps_a_backup_of_the_old_schema_once() {
         .unwrap();
     assert_eq!(n, 1, "with the old rows");
 
-    // A second v2 file upgraded beside it leaves the first backup alone.
+    // A second v2 file (after a rollback, say) gets its own fresh backup beside the first,
+    // which is left alone.
     std::fs::remove_file(&path).unwrap();
     for s in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{s}", path.display()));
@@ -787,6 +788,16 @@ fn upgrade_keeps_a_backup_of_the_old_schema_once() {
     v2_file(&path);
     Store::open(&path).unwrap();
     assert_eq!(std::fs::read(&bak).unwrap(), b"kept");
+    let second = dir.path().join("pelhaim.db.schema2.2.bak");
+    assert_eq!(
+        user_version(&second),
+        2,
+        "a new backup of the newer v2 file"
+    );
+    assert_eq!(
+        pelhaim_store::new_backup_path(&path, 2),
+        dir.path().join("pelhaim.db.schema2.3.bak")
+    );
 }
 
 #[test]

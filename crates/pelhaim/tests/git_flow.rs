@@ -556,6 +556,8 @@ async fn fill_pr_lists_commits_and_diffstat() {
         commits: Vec::new(),
         diffstat: String::new(),
         head: String::new(),
+        push_url: String::new(),
+        open_pr: String::new(),
     };
     git.fill_pr(&mut pr).await.unwrap();
 

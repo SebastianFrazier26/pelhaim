@@ -29,13 +29,17 @@ pub const BASE_ENV_ALLOW: [&str; 10] = [
 /// output pipes open before the output is cut off.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
+/// `train_env` is laid over the scrubbed environment last: checks run code the train wrote,
+/// so they get the same push block as the train (re-review 2026-12-21), whatever
+/// `check_env` lets through.
 pub async fn run_checks(
     worktree: &Path,
     checks: &[Vec<String>],
     timeout: Duration,
     env_allow: &[String],
+    train_env: &[(String, Option<OsString>)],
 ) -> Vec<CheckResult> {
-    let env = scrubbed_env(std::env::vars_os(), env_allow);
+    let env = overlay(scrubbed_env(std::env::vars_os(), env_allow), train_env);
     let mut results = Vec::with_capacity(checks.len());
     for argv in checks {
         results.push(run_one(worktree, argv, timeout, &env).await);
@@ -53,6 +57,19 @@ fn scrubbed_env(
         })
     })
     .collect()
+}
+
+fn overlay(
+    mut env: Vec<(OsString, OsString)>,
+    train_env: &[(String, Option<OsString>)],
+) -> Vec<(OsString, OsString)> {
+    for (k, v) in train_env {
+        env.retain(|(have, _)| have.to_str() != Some(k.as_str()));
+        if let Some(v) = v {
+            env.push((k.into(), v.clone()));
+        }
+    }
+    env
 }
 
 fn failed(argv: &[String], why: String) -> CheckResult {
@@ -210,7 +227,7 @@ mod tests {
             argv(&["sh", "-c", "echo still ran"]),
         ];
 
-        let r = run_checks(dir.path(), &checks, LONG, &[]).await;
+        let r = run_checks(dir.path(), &checks, LONG, &[], &[]).await;
 
         assert_eq!(r.len(), 3, "every check runs, in order");
         assert_eq!(r[0].argv, checks[0]);
@@ -242,7 +259,7 @@ mod tests {
         ];
 
         let t0 = Instant::now();
-        let r = run_checks(dir.path(), &checks, Duration::from_secs(2), &[]).await;
+        let r = run_checks(dir.path(), &checks, Duration::from_secs(2), &[], &[]).await;
 
         assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
         assert!(r[0].timed_out && !r[0].passed, "{:?}", r[0]);
@@ -284,6 +301,7 @@ mod tests {
                 &[argv(&["env"])],
                 LONG,
                 &["PELHAIM_TEST_PROJECT_VAR".to_string()],
+                &[],
             )
             .await;
             assert!(r[0].passed, "{:?}", r[0]);
@@ -367,7 +385,7 @@ mod tests {
         let body = format!("{}END", "€".repeat(30_000));
         std::fs::write(dir.path().join("big.txt"), &body).unwrap();
 
-        let r = run_checks(dir.path(), &[argv(&["cat", "big.txt"])], LONG, &[]).await;
+        let r = run_checks(dir.path(), &[argv(&["cat", "big.txt"])], LONG, &[], &[]).await;
 
         let tail = &r[0].output_tail;
         assert!(r[0].passed);
@@ -396,7 +414,7 @@ mod tests {
             argv(&["sh", "-c", "exit 0"]),
         ];
 
-        let r = run_checks(dir.path(), &checks, LONG, &[]).await;
+        let r = run_checks(dir.path(), &checks, LONG, &[], &[]).await;
 
         for failed in &r[..2] {
             assert!(!failed.passed && !failed.timed_out, "{failed:?}");
@@ -408,5 +426,28 @@ mod tests {
                 .contains("pelhaim-no-such-program-anywhere")
         );
         assert!(r[2].passed);
+    }
+
+    #[test]
+    fn the_train_environment_overrides_what_check_env_lets_through() {
+        let scrubbed = vec![
+            ("PATH".into(), "/usr/bin".into()),
+            ("GH_TOKEN".into(), "real".into()),
+            ("SSH_AUTH_SOCK".into(), "/tmp/agent".into()),
+        ];
+        let train: Vec<(String, Option<OsString>)> = vec![
+            ("PATH".into(), Some("/shim:/usr/bin".into())),
+            ("GH_TOKEN".into(), Some("blocked".into())),
+            ("SSH_AUTH_SOCK".into(), None),
+            ("GIT_CONFIG_COUNT".into(), Some("1".into())),
+        ];
+        let mut got = overlay(scrubbed, &train);
+        got.sort();
+        let want: Vec<(OsString, OsString)> = vec![
+            ("GH_TOKEN".into(), "blocked".into()),
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("PATH".into(), "/shim:/usr/bin".into()),
+        ];
+        assert_eq!(got, want);
     }
 }

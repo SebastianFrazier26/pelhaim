@@ -292,6 +292,7 @@ fn filled(prs: &[PrSpec]) -> Vec<PrSpec> {
         .map(|p| PrSpec {
             commits: vec![format!("abc1234 Work on {}", p.branch)],
             diffstat: "1 file changed, 3 insertions(+)".into(),
+            head: "1111111111111111111111111111111111111111".into(),
             ..p.clone()
         })
         .collect()
@@ -1818,12 +1819,85 @@ fn request_push_raises_the_approval_and_the_train_hears_the_answer() {
     assert!(sends(&fx).is_empty());
     assert!(told(&e, "approved"));
 
+    // Re-review 2026-12-21: at the end the branch is offered again, marked as already open;
+    // with no commit since the push nothing is raised.
     let fx = finish(&mut e, "a", t("10:00:00"));
-    assert!(
-        fills(&fx).is_empty(),
-        "no second PR for the opened branch: {:?}",
-        jobs(&fx)
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("the end-of-plan fill: {:?}", jobs(&fx))
+    };
+    assert_eq!(prs[0].open_pr, "https://example.invalid/pr/1");
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
     );
+    assert!(
+        !e.snapshot()
+            .alerts
+            .iter()
+            .any(|a| a.id.0 == *key && a.is_open()),
+        "nothing new to push"
+    );
+}
+
+/// Re-review 2026-12-21: commits made after a `request_push` are offered for a push at the
+/// end of the plan, and the approval says the PR is already open.
+#[test]
+fn commits_after_a_request_push_are_offered_at_the_end() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "early".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!()
+    };
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    let alert = AlertId(key.clone());
+    answer(&mut e, &alert, Choice::Options(vec![0]));
+    orch(
+        &mut e,
+        OrchEvent::PrsOpened {
+            alert,
+            urls: vec!["https://example.invalid/pr/1".into()],
+        },
+    );
+
+    let fx = finish(&mut e, "a", t("10:00:00"));
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("{:?}", jobs(&fx))
+    };
+    let mut later = filled(prs);
+    later[0].head = "2222222222222222222222222222222222222222".into();
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: later,
+        },
+    );
+    let a = open_alert(&e.snapshot(), |k| {
+        matches!(k, AlertKind::GitApproval { .. })
+    });
+    assert_eq!(a.id.0, *key);
+    let AlertKind::GitApproval { prs } = &a.kind else {
+        unreachable!()
+    };
+    assert_eq!(prs[0].open_pr, "https://example.invalid/pr/1");
+    let (_, fx) = answer(&mut e, &a.id, Choice::Options(vec![0]));
+    assert_eq!(pushes(&fx).len(), 1);
 }
 
 /// Owner ruling 2026-12-21: a blocked attempt shows on the train, once per turn, and does not

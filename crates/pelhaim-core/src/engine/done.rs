@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::owner::{DECISION_TITLE_CHARS, DecisionRow};
@@ -41,6 +41,8 @@ impl Approval {
                 commits: Vec::new(),
                 diffstat: String::new(),
                 head: String::new(),
+                push_url: String::new(),
+                open_pr: String::new(),
             })
             .collect();
         Approval {
@@ -65,6 +67,27 @@ impl Approval {
     pub(super) fn is_declined(&self) -> bool {
         self.state == ApprovalState::Declined
     }
+}
+
+/// Per branch with an opened pull request: the commits pushed for it and the PR's URL
+/// (empty after a restart, which keeps only the branch names).
+fn pushed(approvals: &BTreeMap<String, Approval>) -> BTreeMap<String, (BTreeSet<String>, String)> {
+    let mut out: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
+    for a in approvals
+        .values()
+        .filter(|a| a.state == ApprovalState::Opened)
+    {
+        for p in &a.prs {
+            let e = out.entry(p.branch.clone()).or_default();
+            if !p.head.is_empty() {
+                e.0.insert(p.head.clone());
+            }
+            if !p.open_pr.is_empty() {
+                e.1 = p.open_pr.clone();
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -512,12 +535,10 @@ impl Engine {
                             .and(st.req.as_ref().map(|r| (s, st, r)))
                     })
                     .collect();
-                let Some(mut reqs) = reqs else { continue };
-                // A branch a train already had pushed through `request_push` has its PR.
-                reqs.retain(|(_, _, r)| !opened.contains(r.branch.as_str()));
-                if reqs.is_empty() {
-                    continue;
-                }
+                // Re-review 2026-12-21: a branch already pushed through `request_push` stays in
+                // the stack, so commits made after that push are offered too; `prs_filled`
+                // drops it again if nothing new is on it.
+                let Some(reqs) = reqs else { continue };
                 let ours: BTreeSet<&str> = reqs.iter().map(|(_, _, r)| r.branch.as_str()).collect();
                 let based = reqs.iter().all(|(_, _, r)| {
                     &r.base == base_branch
@@ -527,10 +548,15 @@ impl Engine {
                 if !based {
                     continue;
                 }
+                let pushed = pushed(&ps.approvals);
                 let prs = reqs
                     .iter()
                     .map(|(s, st, r)| {
                         let def = ps.plan.steps.iter().find(|d| &d.id == *s).expect("step");
+                        let open_pr = pushed
+                            .get(&r.branch)
+                            .map(|p| p.1.clone())
+                            .unwrap_or_default();
                         PrSpec {
                             branch: r.branch.clone(),
                             base: r.base.clone(),
@@ -542,6 +568,8 @@ impl Engine {
                             commits: Vec::new(),
                             diffstat: String::new(),
                             head: String::new(),
+                            push_url: String::new(),
+                            open_pr,
                         }
                     })
                     .collect();
@@ -598,6 +626,10 @@ impl Engine {
         ));
         body.push_str("\n\n");
         body.push_str(PR_FOOTER);
+        let open_pr = pushed(&ps.approvals)
+            .remove(&req.branch)
+            .map(|p| p.1)
+            .unwrap_or_default();
         let prs = vec![PrSpec {
             branch: req.branch.clone(),
             base: req.base.clone(),
@@ -606,6 +638,8 @@ impl Engine {
             commits: Vec::new(),
             diffstat: String::new(),
             head: String::new(),
+            push_url: String::new(),
+            open_pr,
         }];
         let project = ps.plan.project.clone();
         self.plans.get_mut(&plan).expect("plan").approvals.insert(
@@ -684,10 +718,25 @@ impl Engine {
                 commits: f.commits,
                 diffstat: f.diffstat,
                 head: f.head,
+                push_url: f.push_url,
                 ..a.clone()
             })
             .collect();
+        // A branch whose open PR already holds this very commit has nothing to push.
+        let pushed = pushed(&self.plans[&plan].approvals);
+        let prs: Vec<PrSpec> = prs
+            .into_iter()
+            .filter(|p| {
+                !pushed
+                    .get(&p.branch)
+                    .is_some_and(|(heads, _)| heads.contains(&p.head))
+            })
+            .collect();
         let approval = self.approval_mut(plan, key);
+        if prs.is_empty() {
+            approval.state = ApprovalState::Opened;
+            return true;
+        }
         approval.prs = prs.clone();
         approval.state = ApprovalState::Raised;
         let alert = self.plan_alert(
@@ -849,7 +898,11 @@ impl Engine {
         let Some(plan) = self.approval(&alert.0, ApprovalState::Pushing) else {
             return false;
         };
-        self.approval_mut(plan, &alert.0).state = ApprovalState::Opened;
+        let approval = self.approval_mut(plan, &alert.0);
+        approval.state = ApprovalState::Opened;
+        for (p, url) in approval.prs.iter_mut().zip(&urls) {
+            p.open_pr = url.clone();
+        }
         self.tell_requester(
             &alert.0,
             format!(

@@ -611,8 +611,24 @@ async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
                 (Err(why), _) => return job_failed(&ev, "run checks", None, why).await,
                 (_, Err(e)) => return job_failed(&ev, "run checks", None, e.to_string()).await,
             };
+            let push_urls = git.push_urls().await;
+            let dir = sh
+                .data_dir
+                .join("checks")
+                .join(&project)
+                .join(format!("station-{}", station.0))
+                .join("env");
+            // Re-review 2026-12-21: checks run code the train wrote, so they run under the
+            // same push block; without it no check runs.
+            let train_env = match crate::train_env::prepare(&dir, &sh.train_base, &push_urls) {
+                Ok(env) => env,
+                Err(e) => {
+                    let why = format!("check environment: {e}");
+                    return job_failed(&ev, "run checks", None, why).await;
+                }
+            };
             let timeout = sh.cfg.launch.check_timeout.0;
-            let results = run_checks(&worktree, &checks, timeout, &check_env).await;
+            let results = run_checks(&worktree, &checks, timeout, &check_env, &train_env).await;
             // F39: a missing diffstat only leaves the sign-off popup without one.
             let diffstat = git.diffstat(&worktree, &base).await.unwrap_or_else(|e| {
                 tracing::warn!(station = station.0, "no diffstat: {e}");
