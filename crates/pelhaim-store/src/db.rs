@@ -314,18 +314,33 @@ pub fn backup_path(db: &Path, version: i64) -> std::path::PathBuf {
     p.into()
 }
 
+/// `pelhaim.db.schema<N>.bak`, or with an existing one `pelhaim.db.schema<N>.2.bak` and so on:
+/// the first free name.
+pub fn new_backup_path(db: &Path, version: i64) -> std::path::PathBuf {
+    let first = backup_path(db, version);
+    if !first.exists() {
+        return first;
+    }
+    (2..)
+        .map(|n| {
+            let mut p = db.as_os_str().to_owned();
+            p.push(format!(".schema{version}.{n}.bak"));
+            std::path::PathBuf::from(p)
+        })
+        .find(|p| !p.exists())
+        .expect("a free backup name")
+}
+
 /// Review finding C (2026-12-21): an older pelhaim refuses a database this one upgraded, so
 /// the old file is copied first (`VACUUM INTO` includes what is still in the WAL). An
-/// existing backup is never overwritten: it is the oldest copy of that schema.
+/// existing backup is never overwritten, and never stands in for a new one: after a
+/// rollback it would be stale (re-review 2026-12-21).
 fn backup_before_upgrade(conn: &Connection, db: &Path) -> Result<(), StoreError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if !(1..SCHEMA_VERSION).contains(&version) {
         return Ok(());
     }
-    let bak = backup_path(db, version);
-    if bak.exists() {
-        return Ok(());
-    }
+    let bak = new_backup_path(db, version);
     let target = bak
         .to_str()
         .ok_or_else(|| std::io::Error::other("backup path is not UTF-8"))?;
