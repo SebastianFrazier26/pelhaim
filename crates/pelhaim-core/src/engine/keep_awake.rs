@@ -1,6 +1,6 @@
 use super::{Effect, Engine, KeepAwakeAction};
 use crate::event::Ts;
-use crate::model::{KeepAwakeStatus, TrainState};
+use crate::model::{KeepAwakeStatus, RuntimeRef, StationStatus, Train, TrainState};
 
 /// §8.6: the delay avoids flapping between steps.
 const RELEASE_AFTER_SECS: i64 = 60;
@@ -22,13 +22,42 @@ impl KeepAwake {
 }
 
 impl Engine {
+    /// §8.6: launched trains hold while Working or Checking; observed ones only
+    /// with `include_observed`.
     fn awake_count(&self) -> u32 {
-        let holds = |s: &TrainState| match s {
-            TrainState::Working => self.cfg.include_observed,
+        let launched = |t: &Train| {
+            matches!(
+                t.runtime,
+                RuntimeRef::LaunchedClaude { .. } | RuntimeRef::LaunchedCodex { .. }
+            )
+        };
+        let holds = |t: &Train| match &t.state {
+            TrainState::Working => self.cfg.include_observed || launched(t),
+            TrainState::Checking => true,
             TrainState::Waiting(_) | TrainState::ProbablyWaiting => self.cfg.remote_enabled,
+            // A taken-over train keeps Detached while pelhaim checks its step, and while
+            // the owner's session works: a turn left open by a closed terminal ages out
+            // with the stall heuristic's timeout.
+            TrainState::Detached => {
+                self.step_of_train(t.id).is_some_and(|(plan, step)| {
+                    self.step_status(plan, &step) == Some(StationStatus::Checking)
+                }) || (self.owner_working(t.id) && self.fresh(t))
+            }
             _ => false,
         };
-        self.trains.values().filter(|t| holds(&t.state)).count() as u32
+        self.trains.values().filter(|t| holds(t)).count() as u32
+    }
+
+    fn fresh(&self, t: &Train) -> bool {
+        let Some(after) = self
+            .cfg
+            .stall_after
+            .and_then(|d| chrono::TimeDelta::from_std(d).ok())
+        else {
+            return true;
+        };
+        self.effective_last_write(t.id)
+            .is_some_and(|last| self.now - last < after)
     }
 
     /// Runs after every input. Holds as soon as the count rises; releases and

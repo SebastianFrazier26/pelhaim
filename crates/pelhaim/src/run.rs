@@ -18,10 +18,12 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::backend::Backend;
+use crate::cli::Cmd;
 use crate::config::{Config, Loaded, Motion, Palette};
-use crate::engine_task::{EngineHandle, input_channel};
+use crate::engine_task::{EngineHandle, JobRunner, input_channel};
 use crate::env::Env;
 use crate::keep_awake::{Holder, Os, detect};
+use crate::orchestrator::Orchestrator;
 use crate::store_worker::StoreWorker;
 
 pub const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,10 +96,10 @@ pub fn app_options(cfg: &Config) -> AppOptions {
 
 pub fn init_tracing(env: &dyn Env) -> anyhow::Result<()> {
     let dir = Config::data_dir(env).join("logs");
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    pelhaim_store::private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("pelhaim.log");
+    pelhaim_store::private_file(&path).with_context(|| format!("opening {}", path.display()))?;
     let file = std::fs::OpenOptions::new()
-        .create(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
@@ -109,6 +111,102 @@ pub fn init_tracing(env: &dyn Env) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("starting the log: {e}"))
 }
 
+/// Which board a command opens (spec §6.7, F21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardMode {
+    /// `pelhaim observe`: observe only, whatever the config says.
+    Observe,
+    /// `pelhaim`: the configured modes.
+    Configured,
+    Plan {
+        project: String,
+        goal: String,
+    },
+    Launch {
+        project: String,
+        tool: Tool,
+        estimate_secs: Option<u32>,
+        prompt: String,
+    },
+}
+
+impl BoardMode {
+    /// `doctor`, `decisions` and `mcp-step` open no board; they map to `Configured`, and
+    /// `main` never asks.
+    pub fn from_cli(cmd: Option<Cmd>) -> BoardMode {
+        match cmd {
+            Some(Cmd::Observe) => BoardMode::Observe,
+            Some(Cmd::Plan { project, goal }) => BoardMode::Plan { project, goal },
+            Some(Cmd::Launch {
+                project,
+                tool,
+                estimate,
+                prompt,
+            }) => BoardMode::Launch {
+                project,
+                tool: tool.into(),
+                estimate_secs: estimate,
+                prompt,
+            },
+            None | Some(Cmd::Doctor | Cmd::Decisions { .. } | Cmd::McpStep { .. }) => {
+                BoardMode::Configured
+            }
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            BoardMode::Observe => "observe",
+            BoardMode::Configured => "configured",
+            BoardMode::Plan { .. } => "plan",
+            BoardMode::Launch { .. } => "launch",
+        }
+    }
+
+    pub fn orchestrates(&self, cfg: &Config) -> bool {
+        !matches!(self, BoardMode::Observe) && cfg.launch_enabled()
+    }
+
+    fn project(&self) -> Option<&str> {
+        match self {
+            BoardMode::Plan { project, .. } | BoardMode::Launch { project, .. } => Some(project),
+            BoardMode::Observe | BoardMode::Configured => None,
+        }
+    }
+
+    fn first_command(&self, at: chrono::DateTime<chrono::Utc>) -> Option<Command> {
+        match self.clone() {
+            BoardMode::Plan { project, goal } => Some(Command::PlanGoal { project, goal, at }),
+            BoardMode::Launch {
+                project,
+                tool,
+                estimate_secs,
+                prompt,
+            } => Some(Command::LaunchOne {
+                project,
+                tool,
+                prompt,
+                estimate_secs,
+                at,
+            }),
+            BoardMode::Observe | BoardMode::Configured => None,
+        }
+    }
+}
+
+/// F40: `plan` and `launch` refuse before any window opens, with one message per cause.
+pub fn preflight(cfg: &Config, project: &str) -> Result<(), String> {
+    if !cfg.launch_enabled() {
+        return Err(
+            "launch mode is off: add \"launch\" to mode in the config, or run pelhaim observe"
+                .into(),
+        );
+    }
+    cfg.launch_project(project)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 /// Spawns the store worker and the engine task, then asks for every decision a crash or
 /// restart left unexported.
 pub fn start_engine(
@@ -117,6 +215,22 @@ pub fn start_engine(
     env: &dyn Env,
     holder: Holder,
 ) -> anyhow::Result<EngineHandle> {
+    start_board_engine(rt, cfg, env, holder, &BoardMode::Observe)
+}
+
+/// As `start_engine`, with the orchestrator attached when `mode` orchestrates; then sends
+/// the mode's first command (`PlanGoal` or `LaunchOne`).
+pub fn start_board_engine(
+    rt: &tokio::runtime::Handle,
+    cfg: &Config,
+    env: &dyn Env,
+    holder: Holder,
+    mode: &BoardMode,
+) -> anyhow::Result<EngineHandle> {
+    let orchestrates = mode.orchestrates(cfg);
+    if let Some(project) = mode.project() {
+        preflight(cfg, project).map_err(anyhow::Error::msg)?;
+    }
     let db = db_path(env);
     let store = Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
     let restored = store.load().context("loading the store")?;
@@ -125,7 +239,11 @@ pub fn start_engine(
         decisions = restored.decisions.len(),
         "store loaded"
     );
-    let engine = Engine::new(cfg.engine_config(local_offset(), env), restored);
+    let mut engine_cfg = cfg.engine_config(local_offset(), env);
+    if orchestrates {
+        engine_cfg.launch = cfg.launch_engine_config();
+    }
+    let engine = Engine::new(engine_cfg, restored);
     let (tx, rx) = input_channel();
     let worker = StoreWorker::spawn(
         store,
@@ -133,8 +251,24 @@ pub fn start_engine(
         log_projects(cfg),
         tx.clone(),
     );
-    let handle = EngineHandle::spawn(rt, engine, worker, holder, (tx, rx));
+    let jobs: Option<Box<dyn JobRunner>> = if orchestrates {
+        let exe = std::env::current_exe().context("finding pelhaim's own executable")?;
+        tracing::info!("orchestrator started");
+        Some(Box::new(Orchestrator::new(
+            cfg,
+            env,
+            exe,
+            tx.clone(),
+            rt.clone(),
+        )))
+    } else {
+        None
+    };
+    let handle = EngineHandle::spawn_with_jobs(rt, engine, worker, holder, (tx, rx), jobs);
     handle.send(Input::Command(Command::ExportPending));
+    if let Some(c) = mode.first_command(chrono::Utc::now()) {
+        handle.send(Input::Command(c));
+    }
     Ok(handle)
 }
 
@@ -179,11 +313,23 @@ pub fn spawn_observers(
 }
 
 pub fn observe(loaded: &Loaded, env: &dyn Env) -> anyhow::Result<()> {
+    board(loaded, env, &BoardMode::Observe)
+}
+
+/// Opens the board window; returns when it closes. Dropping the engine there drops the
+/// orchestrator, killing every child it spawned.
+pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result<()> {
     let cfg = &loaded.config;
+    let _lock = pelhaim_store::lock_data_dir(&Config::data_dir(env))?;
     let rt = runtime()?;
-    let handle = start_engine(rt.handle(), cfg, env, holder(cfg, env))?;
+    let handle = start_board_engine(rt.handle(), cfg, env, holder(cfg, env), mode)?;
     let commands = spawn_observers(rt.handle(), adapters(cfg, env, false), &handle);
-    tracing::info!(projects = cfg.project.len(), "observe started");
+    // The mode's name only: a goal or prompt is owner text and never goes to the log.
+    tracing::info!(
+        projects = cfg.project.len(),
+        mode = mode.name(),
+        "board started"
+    );
     let backend = Backend::new(handle, rt.handle().clone());
     let result = pelhaim_gpu::run_app(Box::new(backend), app_options(cfg));
     drop(commands);
@@ -284,9 +430,14 @@ pub fn scene_dump(snap: &Snapshot, opts: &AppOptions) -> SceneDump {
 pub fn dump_scene(loaded: &Loaded, env: &dyn Env, out: &Path) -> anyhow::Result<()> {
     let cfg = &loaded.config;
     let db = db_path(env);
-    let restored = Store::open(&db)
-        .and_then(|s| s.load())
-        .with_context(|| format!("loading {}", db.display()))?;
+    // Read-only: a dump never creates, writes or upgrades the store.
+    let restored = if db.exists() {
+        Store::open_read_only(&db)
+            .and_then(|s| s.load())
+            .with_context(|| format!("loading {}", db.display()))?
+    } else {
+        Default::default()
+    };
     let mut engine = Engine::new(cfg.engine_config(local_offset(), env), restored);
     let events = runtime()?.block_on(catch_up(adapters(cfg, env, true), CATCH_UP_TIMEOUT))?;
     tracing::info!(events = events.len(), "headless catch-up done");
@@ -329,7 +480,7 @@ pub fn decisions(loaded: &Loaded, env: &dyn Env, open: bool) -> anyhow::Result<S
     if !db.exists() {
         return Ok("no decisions logged yet\n".into());
     }
-    let rows = Store::open(&db)
+    let rows = Store::open_read_only(&db)
         .and_then(|s| s.decisions(DECISIONS_SHOWN))
         .with_context(|| format!("reading {}", db.display()))?;
     if rows.is_empty() {
@@ -420,6 +571,10 @@ mod tests {
             repo: None,
             order: 1,
             log_section: None,
+            base_branch: "main".into(),
+            check: None,
+            check_env: Vec::new(),
+            park_when_blocked: false,
             color: None,
         });
         let phone = Origin::Remote {

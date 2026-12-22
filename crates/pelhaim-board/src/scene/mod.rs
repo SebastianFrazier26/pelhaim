@@ -7,7 +7,7 @@ pub mod popup;
 mod tags;
 pub mod tray;
 
-use pelhaim_core::{AlertId, AlertKind, LineKey, Snapshot, Train, TrainId, TrainState};
+use pelhaim_core::{AlertId, AlertKind, LineKey, Snapshot, StationId, Train, TrainId, TrainState};
 
 use crate::color::Rgba;
 use crate::display::{DisplayList, P, Prim, R};
@@ -18,9 +18,9 @@ use crate::palette::{
 };
 use crate::view::View;
 
-pub use fold::{LineTrain, line_train_of, line_trains, state_rank};
+pub use fold::{LineStops, LineTrain, line_stops, line_train_of, line_trains, state_rank};
 pub use lines::{Layout, LineBox, LineGeom, board_layout};
-pub use tags::tag_rect;
+pub use tags::{tag_rect, tag_text};
 
 /// The left margin a tag hanging off the line start keeps.
 pub const TRACK_X0: f32 = 8.0;
@@ -65,6 +65,8 @@ impl Scene {
 pub enum Hit {
     /// A line train's tag, by its lead session's train.
     Train(TrainId),
+    /// A planned station's mark.
+    Station(StationId),
     Alert {
         id: AlertId,
         button: AlertButton,
@@ -84,6 +86,15 @@ pub enum AlertButton {
     Close,
     CopySessionId,
     ProjectPick(usize),
+    /// PlanReview `[E] Edit`: the plan as TOML in `$EDITOR`.
+    Edit,
+    /// The popup's text field (a note, a nudge, an override), typed in the console.
+    Field,
+    /// GitApproval `[N] Not now`: back to the tray, exactly like ✕.
+    NotNow,
+    RetryStation,
+    /// A failed fill of pull requests or refs check: `Command::RetryJob`.
+    RetryJob,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,6 +102,12 @@ pub enum InsetAction {
     OpenCwd,
     CopySessionId,
     Close,
+    /// Selects one of the line's agents; the actions below act on the selection.
+    Agent(TrainId),
+    TakeOver,
+    Stop,
+    Retry,
+    OpenWorktree,
 }
 
 pub fn build_scene(inp: &SceneInput) -> Scene {
@@ -214,16 +231,19 @@ impl Paint {
     }
 }
 
-/// Stalled reads as waiting (yellow): the owner is the one who has to look.
+/// Stalled reads as waiting (yellow): the owner is the one who has to look. Task 15: a
+/// Checking agent is working, a sign-off waits on you, and a taken-over agent is fork magenta.
 pub fn block_state(s: &TrainState) -> BlockState {
     match s {
-        TrainState::Working => BlockState::Work,
-        TrainState::Waiting(_) | TrainState::ProbablyWaiting | TrainState::Stalled => {
-            BlockState::Wait
-        }
+        TrainState::Working | TrainState::Checking => BlockState::Work,
+        TrainState::Waiting(_)
+        | TrainState::ProbablyWaiting
+        | TrainState::Stalled
+        | TrainState::DoneAwaitingSignoff(_) => BlockState::Wait,
         TrainState::Failed(_) => BlockState::Fail,
         TrainState::Done => BlockState::Done,
         TrainState::Idle => BlockState::Idle,
+        TrainState::Detached => BlockState::Fork,
     }
 }
 
@@ -447,6 +467,9 @@ pub fn state_text(s: &TrainState, snap: &Snapshot) -> String {
         TrainState::Failed(r) => format!("failed: {r}"),
         TrainState::Done => "done".into(),
         TrainState::Stalled => "stalled".into(),
+        TrainState::Checking => "checking".into(),
+        TrainState::DoneAwaitingSignoff(_) => "done, waiting for your sign-off".into(),
+        TrainState::Detached => "taken over in a terminal".into(),
     }
 }
 

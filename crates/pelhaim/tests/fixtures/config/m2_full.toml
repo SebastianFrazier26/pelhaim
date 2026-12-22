@@ -1,0 +1,47 @@
+# Synthetic M2 config: every launch, approval and git key set away from its default.
+mode = ["observe", "launch"]
+
+[[project]]
+slug = "safeascent"
+name = "SafeAscent"
+path = "~/Developer/safeascent"
+order = 1
+base_branch = "master"
+check = ["cargo", "test", "--workspace"]
+check_env = ["DATABASE_URL", "RUST_LOG"]
+park_when_blocked = true
+
+[[project]]
+slug = "ethica"
+name = "ethica"
+path = "~/Developer/ethica"
+order = 2
+
+[launch]
+claude_bin = "/opt/bin/claude"
+codex_bin = "/opt/bin/codex"
+max_concurrent = 2
+max_check_attempts = 5
+check_timeout = "45m"
+planner_timeout = "15m"
+max_budget_usd = 2.5
+takeover_terminal = ["open", "-a", "iTerm", "--args"]
+
+[approval]
+read_only = "allow"
+worktree_write = "allow"
+worktree_exec = "ask"
+git_train_branch = "allow"
+outside_worktree = "deny"
+network = "allow"
+secrets = "deny"
+destructive = "deny"
+
+[project_overrides.safeascent.approval]
+network = "deny"
+destructive = "allow"
+
+[git]
+branch_prefix = "trains/"
+worktree_root = "~/wt"
+remove_worktrees = true

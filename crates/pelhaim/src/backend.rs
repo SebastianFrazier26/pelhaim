@@ -35,6 +35,7 @@ impl UiBackend for Backend {
     fn perform(&self, a: UiAction) {
         let at = chrono::Utc::now();
         match a {
+            UiAction::Command(c) => self.command(stamped(c, at)),
             UiAction::Answer(answer) => {
                 let local = Answer {
                     origin: Origin::Local,
@@ -81,6 +82,67 @@ impl UiBackend for Backend {
     }
 }
 
+/// The board stamps commands with its snapshot's `now`, which can lag; the engine and the
+/// decision log get the time the owner acted.
+fn stamped(c: Command, now: chrono::DateTime<chrono::Utc>) -> Command {
+    match c {
+        Command::Assign {
+            session, target, ..
+        } => Command::Assign {
+            session,
+            target,
+            at: now,
+        },
+        Command::Dismiss { alert, .. } => Command::Dismiss { alert, at: now },
+        Command::Reopen { alert, .. } => Command::Reopen { alert, at: now },
+        Command::LogDecision { alert, project, .. } => Command::LogDecision {
+            alert,
+            project,
+            at: now,
+        },
+        Command::PlanGoal { project, goal, .. } => Command::PlanGoal {
+            project,
+            goal,
+            at: now,
+        },
+        Command::RevisePlan { plan, feedback, .. } => Command::RevisePlan {
+            plan,
+            feedback,
+            at: now,
+        },
+        Command::EditPlan { plan, .. } => Command::EditPlan { plan, at: now },
+        Command::LaunchOne {
+            project,
+            tool,
+            prompt,
+            estimate_secs,
+            ..
+        } => Command::LaunchOne {
+            project,
+            tool,
+            prompt,
+            estimate_secs,
+            at: now,
+        },
+        Command::SendToTrain { train, text, .. } => Command::SendToTrain {
+            train,
+            text,
+            at: now,
+        },
+        Command::TakeOver { train, force, .. } => Command::TakeOver {
+            train,
+            force,
+            at: now,
+        },
+        Command::StopTrain { train, .. } => Command::StopTrain { train, at: now },
+        Command::RetryStation { station, .. } => Command::RetryStation { station, at: now },
+        c @ (Command::ExportPending
+        | Command::PauseKeepAwake { .. }
+        | Command::OpenWorktree { .. }
+        | Command::RetryJob { .. }) => c,
+    }
+}
+
 /// Argv only, never a shell. macOS uses the absolute `open` for the same reason as caffeinate:
 /// an earlier `open` on PATH must not stand in for the system one.
 fn reveal(dir: &Path) {
@@ -115,6 +177,59 @@ mod tests {
     use pelhaim_core::testkit::cfg;
     use pelhaim_store::Store;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn board_commands_are_restamped_with_the_real_time() {
+        use pelhaim_core::testkit::ts;
+        use pelhaim_core::{StationId, TrainId};
+        let then = ts("2026-12-17T09:00:00Z");
+        let now = ts("2026-12-17T09:00:07Z");
+        assert_eq!(
+            stamped(
+                Command::PlanGoal {
+                    project: "proj".into(),
+                    goal: "Ship it".into(),
+                    at: then,
+                },
+                now
+            ),
+            Command::PlanGoal {
+                project: "proj".into(),
+                goal: "Ship it".into(),
+                at: now,
+            }
+        );
+        assert_eq!(
+            stamped(
+                Command::TakeOver {
+                    train: TrainId(3),
+                    force: true,
+                    at: then,
+                },
+                now
+            ),
+            Command::TakeOver {
+                train: TrainId(3),
+                force: true,
+                at: now,
+            }
+        );
+        assert_eq!(
+            stamped(
+                Command::RetryStation {
+                    station: StationId(2),
+                    at: then,
+                },
+                now
+            ),
+            Command::RetryStation {
+                station: StationId(2),
+                at: now,
+            }
+        );
+        let open = Command::OpenWorktree { train: TrainId(3) };
+        assert_eq!(stamped(open.clone(), now), open);
+    }
 
     #[test]
     fn reveal_only_existing_dirs() {

@@ -1,9 +1,15 @@
-use pelhaim_core::{AlertKind, AlertState, Snapshot, TagResolution, Train, format_train_number};
+use pelhaim_core::{
+    Alert, AlertKind, AlertState, Snapshot, Station, StationStatus, TagResolution, Train,
+    TrainState, format_train_number, sanitize_line, title_from_prompt, truncate_chars,
+};
 
 use crate::input::ViewState;
-use crate::scene::popup::pick_projects;
+use crate::scene::inset;
+use crate::scene::lines::{StationKind, station_clock, station_kind};
+use crate::scene::popup::{self, pick_projects};
+use crate::scene::{AlertButton, InsetAction};
 use crate::scene::{
-    LineTrain, agents_words, line_name, line_trains, state_text, state_words, train_line,
+    LineTrain, agents_words, line_stops, line_trains, state_text, state_words, train_line,
 };
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -19,6 +25,8 @@ pub enum A11yRole {
     Window,
     Group,
     Train,
+    /// A planned station on a line.
+    Station,
     Dialog,
     Checkbox,
     Button,
@@ -80,6 +88,38 @@ pub fn line_train_name(snap: &Snapshot, lt: &LineTrain) -> String {
             s.push_str(&format!(", tag: {slug} (unknown project)"));
         }
     }
+    // The tag's `✓`, when the shown state does not already say so.
+    if lt.checking && lt.state(snap) != &TrainState::Checking {
+        s.push_str(", checking");
+    }
+    s
+}
+
+/// A planned station: its title, its status in words, its clock, and an open conflict.
+pub fn station_name(snap: &Snapshot, st: &Station, is_next: bool) -> String {
+    let status = match (station_kind(snap, st), st.status) {
+        (StationKind::Draft, _) => "draft",
+        (_, StationStatus::Pending) => "pending",
+        (_, StationStatus::Ready) => "ready",
+        (_, StationStatus::Active) if st.overdue(snap.now) => "active, overdue",
+        (_, StationStatus::Active) => "active",
+        (_, StationStatus::Checking) => "checking",
+        (_, StationStatus::AwaitingSignoff) => "waiting for your sign-off",
+        (_, StationStatus::Done) => "done",
+        (_, StationStatus::Failed) => "failed",
+        (_, StationStatus::Skipped) => "skipped",
+    };
+    let mut s = format!("Station {}, {status}", st.title);
+    if let Some(clock) = station_clock(snap, st, is_next) {
+        s.push_str(&format!(", {clock}"));
+    }
+    let conflict = snap.alerts.iter().any(|a| {
+        a.is_open()
+            && matches!(a.kind, AlertKind::MergeConflict { station, .. } if station == st.id)
+    });
+    if conflict {
+        s.push_str(", merge conflict");
+    }
     s
 }
 
@@ -112,6 +152,24 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
                 vec![],
             ));
         }
+        // Observed stations stay out, so an observe-only tree is M1's.
+        if line.active
+            && let Some(stops) = line_stops(snap, line)
+        {
+            for (i, sid) in stops.stations.iter().enumerate() {
+                let Some(st) = snap.stations.get(sid).filter(|s| s.plan.is_some()) else {
+                    continue;
+                };
+                let nid = format!("station:{}", sid.0);
+                kids.push(nid.clone());
+                out.push(node(
+                    nid,
+                    A11yRole::Station,
+                    station_name(snap, st, stops.next == Some(i)),
+                    vec![],
+                ));
+            }
+        }
         top.push(id.clone());
         out.push(node(id, A11yRole::Group, line.name.clone(), kids));
     }
@@ -128,7 +186,7 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
                 format_train_number(t.number),
                 train_line(snap, t)
             ),
-            None => format!("{} alert, {}", a.kind.tab(), line_name(snap, &a.line)),
+            None => format!("{} alert, {}", a.kind.tab(), popup::alert_line(snap, a)),
         };
         let labels: Vec<String> = if ps.picking_project {
             name.push_str(": log the decision under which project?");
@@ -153,6 +211,10 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
                     vec![]
                 }
                 AlertKind::Result { .. } | AlertKind::Stalled => vec![],
+                _ => {
+                    name.push_str(&m2_name(snap, a));
+                    vec![]
+                }
             }
         };
         let mut kids = Vec::new();
@@ -171,6 +233,43 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
                 vec![],
             ));
         }
+        if !ps.picking_project {
+            if let AlertKind::PlanReview { plan, .. } = &a.kind
+                && let Some(v) = snap.plans.get(plan)
+            {
+                for (i, row) in popup::step_rows(snap, v).into_iter().enumerate() {
+                    let sid = format!("{id}:step:{i}");
+                    kids.push(sid.clone());
+                    out.push(node(
+                        sid,
+                        A11yRole::Checkbox,
+                        format!("{row}, read-only"),
+                        vec![],
+                    ));
+                }
+            }
+            for b in popup::buttons(snap, a) {
+                let (bid, role, mut label) = match b.button {
+                    AlertButton::Option(i) => (
+                        format!("{id}:option:{i}"),
+                        A11yRole::Checkbox,
+                        format!("{} {}", b.key, b.label),
+                    ),
+                    _ => (
+                        format!("{id}:{}", b.key.to_ascii_lowercase()),
+                        A11yRole::Button,
+                        b.label.trim_end_matches('…').to_string(),
+                    ),
+                };
+                if !b.enabled {
+                    label.push_str(", unavailable");
+                } else if matches!(b.button, AlertButton::Option(i) if ps.highlighted == Some(i)) {
+                    label.push_str(", selected");
+                }
+                kids.push(bid.clone());
+                out.push(node(bid, role, label, vec![]));
+            }
+        }
         let mut button = |suffix: &str, label: &str| {
             let bid = format!("{id}:{suffix}");
             kids.push(bid.clone());
@@ -188,6 +287,10 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
         out.push(node(id, A11yRole::Dialog, name, kids));
     }
 
+    if let Some(st) = &view.inset {
+        inset_nodes(snap, st.train, view, &mut top, &mut out);
+    }
+
     top.push(CONSOLE_ID.into());
     out.push(node(
         CONSOLE_ID.into(),
@@ -197,4 +300,138 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
     ));
     out[0].children = top;
     out
+}
+
+const NAME_CHARS: usize = 200;
+
+fn bounded(s: &str) -> String {
+    truncate_chars(&sanitize_line(s), NAME_CHARS)
+}
+
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
+/// The dialog name's tail for an M2 alert: what it asks, in words.
+fn m2_name(snap: &Snapshot, a: &Alert) -> String {
+    match &a.kind {
+        AlertKind::PlanReview { plan, errors, .. } => {
+            let goal = snap
+                .plans
+                .get(plan)
+                .map_or_else(String::new, |v| title_from_prompt(&v.plan.goal));
+            let mut s = format!(": {}", bounded(&goal));
+            if let Some(first) = errors.first() {
+                s.push_str(&format!(
+                    ", {}: {}",
+                    plural(errors.len(), "error"),
+                    bounded(first)
+                ));
+            }
+            s
+        }
+        AlertKind::Signoff { station, .. } => {
+            let title = snap
+                .stations
+                .get(station)
+                .map_or_else(String::new, |s| s.title.clone());
+            format!(": sign off {}", bounded(&title))
+        }
+        AlertKind::GitApproval { prs } => format!(": {}", plural(prs.len(), "pull request")),
+        AlertKind::Permission {
+            tool,
+            input_summary,
+            ..
+        } => format!(": {}", bounded(&format!("{tool}: {input_summary}"))),
+        AlertKind::MergeConflict { files, .. } => {
+            format!(": merge conflict in {}", plural(files.len(), "file"))
+        }
+        AlertKind::Stopped { summary, .. } | AlertKind::ConfirmRetry { summary, .. } => {
+            format!(": {}", bounded(summary))
+        }
+        AlertKind::ParkedDefault {
+            question, default, ..
+        } => format!(": {}", bounded(&format!("{question}, default: {default}"))),
+        AlertKind::RefsMoved { moved } => {
+            format!(
+                ": {}",
+                bounded(&format!("refs moved: {}", moved.join(", ")))
+            )
+        }
+        AlertKind::Question { .. }
+        | AlertKind::AssignProject { .. }
+        | AlertKind::Result { .. }
+        | AlertKind::Stalled
+        | AlertKind::Failure { .. } => String::new(),
+    }
+}
+
+/// Owner F: the inset's agent rows and the selected agent's actions, for a line with
+/// launched agents only, so the observe-only tree stays M1's.
+fn inset_nodes(
+    snap: &Snapshot,
+    t: pelhaim_core::TrainId,
+    view: &ViewState,
+    top: &mut Vec<String>,
+    out: &mut Vec<A11yNode>,
+) {
+    let rows = inset::agents(snap, t);
+    let Some(train) = snap.trains.get(&t).filter(|_| !rows.is_empty()) else {
+        return;
+    };
+    let selected = inset::selected_agent(snap, t, view.inset_agent);
+    let mut kids = Vec::new();
+    for id in &rows {
+        let Some(m) = snap.trains.get(id) else {
+            continue;
+        };
+        let mut name = inset::agent_row(m);
+        if selected == Some(*id) {
+            name.push_str(", selected");
+        }
+        let nid = format!("inset:agent:{}", id.0);
+        kids.push(nid.clone());
+        out.push(A11yNode {
+            id: nid,
+            role: A11yRole::Checkbox,
+            name,
+            children: vec![],
+        });
+    }
+    let actions = selected
+        .and_then(|id| snap.trains.get(&id))
+        .map(|a| inset::agent_actions(snap, a))
+        .unwrap_or_default();
+    for (act, _) in actions {
+        let word = match act {
+            InsetAction::TakeOver => "Take over",
+            InsetAction::Stop => "Stop",
+            InsetAction::Retry => "Retry",
+            InsetAction::OpenWorktree => "Open worktree",
+            _ => continue,
+        };
+        let nid = format!("inset:{}", word.to_ascii_lowercase().replace(' ', "-"));
+        kids.push(nid.clone());
+        out.push(A11yNode {
+            id: nid,
+            role: A11yRole::Button,
+            name: word.into(),
+            children: vec![],
+        });
+    }
+    top.push("inset".into());
+    out.push(A11yNode {
+        id: "inset".into(),
+        role: A11yRole::Dialog,
+        name: format!(
+            "Train {} agents, {}",
+            format_train_number(train.number),
+            train_line(snap, train)
+        ),
+        children: kids,
+    });
 }

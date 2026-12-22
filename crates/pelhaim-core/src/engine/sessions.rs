@@ -27,6 +27,23 @@ pub(super) struct SessionMeta {
     milestones: BTreeSet<String>,
 }
 
+impl SessionMeta {
+    /// F8/F11: pinned to its project by tag, with its step's marker already
+    /// seen so the launch prompt's own marker line opens no station.
+    pub(super) fn launched(tool: Tool, slug: &str, marker: &str) -> Self {
+        SessionMeta {
+            tool,
+            subagent: false,
+            title: None,
+            description: None,
+            self_tag: Some(TagParse::Tagged(slug.to_string())),
+            spawn_tag: None,
+            repo: None,
+            milestones: BTreeSet::from([marker.to_string()]),
+        }
+    }
+}
+
 pub(super) struct PendingSpawn {
     parent: SessionKey,
     at: Position,
@@ -48,12 +65,26 @@ struct Discovered {
 const EARLY_FINISH_CAP: usize = 256;
 
 /// `claude:<sid>` for `claude:<sid>/<agent_id>`; `None` for a main session.
-fn parent_of(key: &SessionKey) -> Option<&str> {
+pub(super) fn parent_of(key: &SessionKey) -> Option<&str> {
     key.0.split_once('/').map(|(p, _)| p)
 }
 
 impl Engine {
     pub(super) fn on_event(&mut self, e: Event) -> bool {
+        if let Some(k) = e.session() {
+            if self.is_claimed(k) {
+                self.dropped += 1;
+                return false;
+            }
+            if let Some(&train) = self.launched.get(k) {
+                return self.launched_observe(train, e);
+            }
+        }
+        self.fold_event(e)
+    }
+
+    /// An event for a session the engine follows, observed or streamed.
+    pub(super) fn fold_event(&mut self, e: Event) -> bool {
         // The engine models no CLI version; FormatUntested carries what the board needs.
         if let Event::SessionDiscovered {
             key,
@@ -122,6 +153,13 @@ impl Engine {
             self.dropped += 1;
             return false;
         };
+        // F8/F11: a plan agent's train outlives its transcript and its station is plan state.
+        let pin = self.pinned_state(id);
+        let plan_agent = self.step_of_train(id).is_some();
+        if plan_agent && matches!(e, Event::SessionReset { .. } | Event::SessionGone { .. }) {
+            return false;
+        }
+        let turn_end = matches!(e, Event::TurnEnded { .. });
         let linked = matches!(e, Event::SubagentLinked { .. }).then(|| key.clone());
         // A second finish (a parent's task notification after meta `finished`)
         // must not count as a write or re-berth the child.
@@ -191,6 +229,9 @@ impl Engine {
                 }
             }
             Event::PromptStarted { .. } => self.prompt_started(id, &key),
+            Event::Milestone { name, .. } if plan_agent => {
+                self.meta_mut(&key).milestones.insert(name);
+            }
             Event::Milestone {
                 name,
                 estimate_secs,
@@ -268,6 +309,19 @@ impl Engine {
             Event::SessionReset { .. } => self.reset(id, &key),
             Event::SessionGone { .. } => self.remove(id, &key),
             _ => {}
+        }
+        if pin == Some(TrainState::Detached)
+            && let Some(unpinned) = self.trains.get(&id).map(|t| t.state.clone())
+        {
+            self.note_owner_turn(id, &unpinned);
+        }
+        if let Some(state) = pin
+            && let Some(t) = self.trains.get_mut(&id)
+        {
+            t.state = state;
+        }
+        if turn_end && plan_agent {
+            self.detached_turn_end(id);
         }
         let parent_after = self.trains.get(&id).and_then(|t| t.parent);
         if let Some(p) = parent_after.or(parent_before) {
@@ -393,6 +447,8 @@ impl Engine {
                 cwd: d.cwd,
                 version_untested: false,
                 tail: Vec::new(),
+                worktree: None,
+                projected_arrival: None,
             },
         );
         self.by_key.insert(d.key.clone(), id);
@@ -420,7 +476,7 @@ impl Engine {
         true
     }
 
-    fn touch(&mut self, id: TrainId, at: Ts) {
+    pub(super) fn touch(&mut self, id: TrainId, at: Ts) {
         let t = self.train_mut(id);
         t.counters.last_seen = t.counters.last_seen.max(at);
         let (track, parent) = (t.track, t.parent);
@@ -481,6 +537,8 @@ impl Engine {
                 started: at,
                 estimate_secs,
                 eta,
+                plan: None,
+                releasable: false,
             },
         );
         self.tracks
@@ -521,21 +579,26 @@ impl Engine {
         let actual = (at - st.started)
             .num_seconds()
             .clamp(0, i64::from(u32::MAX));
-        if !self.timed.insert(key.clone()) {
-            return;
-        }
         let timing = StationTiming {
             key,
             project,
             estimate_secs,
             actual_secs: actual as u32,
         };
-        self.timings.push(timing.clone());
+        self.record_timing(timing, at);
+    }
+
+    /// One learned sample per key, so a catch-up replay records nothing twice (F2).
+    pub(super) fn record_timing(&mut self, t: StationTiming, at: Ts) {
+        if !self.timed.insert(t.key.clone()) {
+            return;
+        }
+        self.timings.push(t.clone());
         if self.timings.len() > super::TIMINGS_KEPT {
             self.timings.remove(0);
         }
         self.effects
-            .push(Effect::Persist(OwnerEvent::StationTimed(timing), at));
+            .push(Effect::Persist(OwnerEvent::StationTimed(t), at));
     }
 
     /// Keeps at most `max_stations`; legs and fork points shift with the drop.
@@ -644,6 +707,10 @@ impl Engine {
     }
 
     pub(super) fn resolve(&mut self, key: &SessionKey) {
+        // F11: a plan agent runs on its plan's line whatever its session says.
+        if self.step_of_train(self.by_key[key]).is_some() {
+            return;
+        }
         let (tag, line) = self.resolution(key);
         if let LineKey::Project(slug) = &line
             && !self.configured(slug)
@@ -809,7 +876,7 @@ impl Engine {
         self.resolve(key);
     }
 
-    fn remove(&mut self, id: TrainId, key: &SessionKey) {
+    pub(super) fn remove(&mut self, id: TrainId, key: &SessionKey) {
         let train = self.trains.remove(&id).expect("train");
         self.clear_forks_of(train.track);
         if let Some(track) = self.tracks.remove(&train.track) {
@@ -827,7 +894,35 @@ impl Engine {
         self.links.retain(|_, c| c != key);
         self.early_finishes
             .retain(|child, _| child != key && parent_of(child) != Some(key.0.as_str()));
+        self.launched.retain(|_, t| *t != id);
+        self.agents.remove(&id);
         self.expire_alerts_of(id);
+    }
+
+    /// Moves everything keyed by the session from `old` to `new`.
+    pub(super) fn rekey(&mut self, id: TrainId, old: &SessionKey, new: &SessionKey) {
+        self.by_key.remove(old);
+        self.by_key.insert(new.clone(), id);
+        if let Some(m) = self.meta.remove(old) {
+            self.meta.insert(new.clone(), m);
+        }
+        if let Some(c) = self.open_calls.remove(old) {
+            self.open_calls.insert(new.clone(), c);
+        }
+        for p in self
+            .spawn_requests
+            .values_mut()
+            .filter(|p| &p.parent == old)
+        {
+            p.parent = new.clone();
+        }
+        for c in self.links.values_mut().filter(|c| *c == old) {
+            *c = new.clone();
+        }
+        let t = self.train_mut(id);
+        t.session = new.clone();
+        let track = t.track;
+        self.tracks.get_mut(&track).expect("track").session = new.clone();
     }
 
     pub(super) fn train_mut(&mut self, id: TrainId) -> &mut Train {

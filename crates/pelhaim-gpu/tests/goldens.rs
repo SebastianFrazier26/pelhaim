@@ -193,3 +193,41 @@ fn console_golden() {
     let px = render_scene(&sample_board(), &view, 0.0);
     check_golden("console", &px);
 }
+
+/// Review finding B (2026-12-21): the pull-request approval shows the public title and the
+/// body, paged.
+#[test]
+fn pr_approval_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    let mut a = snap.alerts[0].clone();
+    a.id = AlertId("git:1:a".into());
+    a.state = pelhaim_core::AlertState::Open;
+    a.answerable = true;
+    a.kind = pelhaim_core::AlertKind::GitApproval {
+        prs: vec![pelhaim_core::PrSpec {
+            branch: "pelhaim/safeascent/a-1423".into(),
+            base: "main".into(),
+            title: "safeascent: Add the Stage C3 register".into(),
+            body: format!(
+                "Build the register of paid weather pulls.\n\nSummary: Added the register, cc \u{FF20}someone. {}\n\nChecks:\n- `cargo test --workspace`: passed\n\n🤖 Opened by pelhaim after owner approval.",
+                "Details of the change. ".repeat(30)
+            ),
+            commits: vec![
+                "abc1234 Add the C3 register table".into(),
+                "def5678 Test the register".into(),
+            ],
+            diffstat: " 3 files changed, 120 insertions(+), 4 deletions(-)".into(),
+            head: String::new(),
+            push_url: "git@github.com:demo/safeascent.git".into(),
+            open_pr: String::new(),
+        }],
+    };
+    snap.alerts.push(a);
+    let view = ViewState {
+        popup: Some(PopupState::new(AlertId("git:1:a".into()))),
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("pr_approval", &px);
+}

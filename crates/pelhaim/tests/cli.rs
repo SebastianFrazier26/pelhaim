@@ -150,7 +150,7 @@ fn doctor_reports_versions_and_never_values() {
     let out = rig.run(&["doctor"]);
     let text = stdout(&out);
     assert!(out.status.success(), "{text}\n{}", stderr(&out));
-    assert!(text.contains("claude: 2.1.331 (tested 2.1.331)"), "{text}");
+    assert!(text.contains("claude: 2.1.331 (tested 2.1.332)"), "{text}");
     assert!(text.contains("codex: 0.158.0 (tested 0.162.1)"), "{text}");
     assert!(text.contains("format untested: S3\n"), "{text}");
     assert!(text.contains("config: "), "{text}");
@@ -211,7 +211,8 @@ fn dump_scene_writes_display_list_json_and_leaves_homes_untouched() {
         inside,
         "no label-coloured rect in the DISPATCH label row {row}"
     );
-    assert!(rig.data().join("pelhaim.db").exists());
+    // Review finding C (2026-12-21): a dump only reads the store, so it creates none.
+    assert!(!rig.data().join("pelhaim.db").exists());
     assert!(rig.data().join("logs/pelhaim.log").exists());
 }
 
@@ -311,7 +312,33 @@ fn decisions_prints_rows_and_open_list() {
 }
 
 #[test]
-fn launch_mode_in_config_rejected_with_milestone_message() {
+fn direct_mode_in_config_rejected_with_milestone_message() {
+    let rig = Rig::new();
+    for (name, body) in [
+        ("mode.toml", "mode = [\"observe\", \"direct\"]\n"),
+        ("section.toml", "[direct]\nmodel = \"x\"\n"),
+    ] {
+        let path = rig.p(name);
+        fs::write(&path, body).unwrap();
+        let out = rig.run(&["--config", path.to_str().unwrap()]);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("M3"), "{}", stderr(&out));
+
+        let out = rig.run(&["--config", path.to_str().unwrap(), "doctor"]);
+        assert!(!out.status.success());
+        let text = stdout(&out);
+        assert!(text.contains("config: ") && text.contains("M3"), "{text}");
+        assert!(
+            text.contains("claude: 2.1.331"),
+            "doctor still reports the rest: {text}"
+        );
+    }
+}
+
+// Only `doctor` runs here: a bare run with an accepted config opens the board
+// window and never exits.
+#[test]
+fn launch_mode_in_config_is_accepted() {
     let rig = Rig::new();
     for (name, body) in [
         ("mode.toml", "mode = [\"observe\", \"launch\"]\n"),
@@ -319,18 +346,10 @@ fn launch_mode_in_config_rejected_with_milestone_message() {
     ] {
         let path = rig.p(name);
         fs::write(&path, body).unwrap();
-        let out = rig.run(&["--config", path.to_str().unwrap()]);
-        assert!(!out.status.success());
-        assert!(stderr(&out).contains("M2"), "{}", stderr(&out));
-
         let out = rig.run(&["--config", path.to_str().unwrap(), "doctor"]);
-        assert!(!out.status.success());
         let text = stdout(&out);
-        assert!(text.contains("config: ") && text.contains("M2"), "{text}");
-        assert!(
-            text.contains("claude: 2.1.331"),
-            "doctor still reports the rest: {text}"
-        );
+        let config_line = text.lines().find(|l| l.starts_with("config: ")).unwrap();
+        assert!(config_line.ends_with(" ok"), "{text}");
     }
 }
 
@@ -339,13 +358,35 @@ fn bare_and_observe_accept_no_extra_modes() {
     let rig = Rig::new();
     for args in [
         &["launch"][..],
-        &["plan", "--project", "cabn", "goal"],
+        &["plan", "--project", "cabn"],
+        &["launch", "--project", "cabn", "--estimate", "soon", "x"],
         &["direct"],
         &["observe", "--tool", "codex"],
     ] {
         let out = rig.run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(stderr(&out).contains("error"), "{args:?}: {}", stderr(&out));
+    }
+
+    // `plan` and `launch` refuse before any window opens (F40). Guarded: with launch on and
+    // a path for cabn, this run would open the board and never exit.
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config/fixture.toml");
+    let fixture = fs::read_to_string(&config).unwrap();
+    assert!(
+        fixture.contains("mode = [\"observe\"]\n"),
+        "the fixture must keep launch off"
+    );
+    for args in [
+        &["plan", "--project", "cabn", "goal"][..],
+        &["launch", "--project", "cabn", "--estimate", "2h", "prompt"],
+    ] {
+        let out = rig.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            stderr(&out).contains("launch mode is off"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
     }
 
     let out = rig.run(&["--dump-scene", rig.p("x.json").to_str().unwrap()]);
@@ -365,4 +406,30 @@ fn bare_and_observe_accept_no_extra_modes() {
         assert!(!read_dump(&path)["prims"].as_array().unwrap().is_empty());
         fs::remove_file(&path).unwrap();
     }
+}
+
+/// Review finding C (2026-12-21): `pelhaim decisions` reads an older store without
+/// upgrading it, and says why it shows nothing.
+#[test]
+fn decisions_never_upgrades_an_older_store() {
+    let rig = Rig::new();
+    let db = rig.data().join("pelhaim.db");
+    drop(Store::open(&db).unwrap());
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 2;")
+        .unwrap();
+    let out = rig.run(&["decisions"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("needs an upgrade"),
+        "{}",
+        stderr(&out)
+    );
+    let v: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2, "still the old schema");
+    assert!(!pelhaim_store::backup_path(&db, 2).exists());
 }

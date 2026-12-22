@@ -417,6 +417,7 @@ sessions = []
 claude_bin = "claude"
 codex_bin  = "codex"
 max_concurrent = 4                    # global; per-project override allowed
+planner_timeout = "10m"               # a planner still drafting after this is killed; its request fails (owner, 2026-12-21)
 takeover_terminal = ["open", "-a", "iTerm", "--args"]   # argv template; see §8.2.4
 
 [direct]
@@ -625,7 +626,7 @@ So a train's motion means activity, never invented progress.
 
 **[Agent's call]**. This is the part the owner should check most carefully.
 
-- **Source of truth:** the `decisions` table in SQLite. `DECISION-LOG.md` is an *export target*, written only on an explicit click (`write = "on_click"`).
+- **Source of truth:** the `decisions` table in SQLite. `DECISION-LOG.md` is an *export target*. With `write = "on_click"` an observed alert's decision is written on an explicit `[Log decision]` click; in launch mode the decisions pelhaim records itself (plan approval, an answered question, a sign-off, a pull-request approval, a parked default) are written as soon as they are recorded (owner, 2026-12-20, below). `write = "off"` writes nothing.
 - **Format:** entries follow the file's own rules, read today:
   - newest first, at the top of that project's `### Decided` list;
   - a bold one-line title with the date;
@@ -640,6 +641,7 @@ So a train's motion means activity, never invented progress.
   5. If the hash changed between read and rename, retry once, then raise an alert instead of writing.
 - **Why so careful:** the file today is also maintained by the owner's Claude Code orchestrator, so two writers exist. See Risks R6.
 - **[Owner], 2026-11-23:** keep SQLite as the source of truth, with this careful two-writer export, for as long as pelhaim runs alongside the Claude Code orchestrator.
+  - **[Owner], 2026-12-20:** in launch mode, the decisions pelhaim records itself are written to `DECISION-LOG.md` as soon as they are recorded, not on a click. The careful two-writer export above still applies to every write. Holding them for a click would need them told apart from clicked-but-unexported rows, which the startup export also writes.
   - **Later:** once pelhaim fully replaces the orchestrator, a single writer becomes possible. pelhaim would then be the only writer and could export automatically after each logged decision. Switching is an owner decision, made when it happens. Until then `write = "auto"` does not exist.
 - **Open decisions:** pelhaim reads each project's `### Open decisions (need you)` list too, and shows the count as a small yellow badge on the line label. This is read-only.
 
@@ -720,6 +722,28 @@ So a train's motion means activity, never invented progress.
   - When a stack's last station is done, the plan's project raises a `GitApproval{OpenPr}` alert showing branch, base, commit list and diffstat.
   - On approval pelhaim runs `git push -u origin <branch>` and `gh pr create` with the base set to the predecessor's branch (a stacked PR) or `main`.
   - pelhaim never runs `gh pr merge`.
+- **Push happens only from `ApprovedPush` (owner ruling, 2026-12-21: "make pushes/prs require a button approval … yes or no").** The only ways anything is pushed or a pull request opened are the owner pressing Approve on a `GitApproval` popup: the end-of-plan one above, or one a train asks for with `request_push`. In order:
+  1. **Train environment** (`crates/pelhaim/src/train_env.rs`), for every Claude and Codex train, Codex's resumed turns included:
+     - every git push URL is rewritten to the dead path `/dev/null/pelhaim-push-blocked/…` (`url.<dead>.pushInsteadOf` with an empty prefix, so it matches every URL, a remote added later or a URL typed on the command line included; plus `url.<dead>.insteadOf` for each explicit `remote.*.pushurl`, which `pushInsteadOf` would not rewrite). Set twice: in a per-train global config file (`GIT_CONFIG_GLOBAL`, which `[include]`s the owner's own global config first) and as command-scope `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` entries, appended after any the owner already has;
+     - every git credential helper is dropped (`credential.helper` set empty), `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=false`;
+     - gh: `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` set to an invalid value (per `gh help environment`, read 2026-12-21, a set token takes precedence over stored credentials), `GH_CONFIG_DIR` an empty per-train folder, `GH_PROMPT_DISABLED=1`, `GH_REPO` removed; and a `gh` stand-in first on the train's `PATH` that refuses every command and names `request_push`;
+     - `SSH_AUTH_SOCK` and `SSH_ASKPASS` removed.
+  2. **Permission patterns** (second layer): Claude's `--disallowedTools` deny `git push`, `git -C * push`, `env git push`, `git send-pack` (also with `-C`, and `git-send-pack`), every `gh` command, `gh` called by a path (`*/gh *`) and `git merge`. Codex has no deny list; it relies on layer 1. Unverified (2026-12-21): whether Claude Code's Bash rules honour a leading `*` as in `Bash(*/gh *)`; if they do not, that pattern matches nothing and only layer 1 applies to `gh` by path.
+  - **Checks too (2026-12-21):** acceptance checks run code the train wrote, so they run under the same train environment, laid over the scrubbed check environment (`check_env` cannot let a real token through).
+  - **pelhaim's own git (2026-12-21):** a train can write the shared repository config (`.git/config` is common to every worktree), and pelhaim's own git runs with pelhaim's credentials. So every git call pelhaim makes (the approved push included) passes `-c core.hooksPath=/dev/null -c core.fsmonitor=false` and undoes, at command scope, what the repository's own config (`local` / `worktree` scope) sets among the command-running keys: merge drivers and clean/smudge/process filters are emptied (a file whose merge driver is emptied becomes a conflict); `core.sshCommand` and the gpg programs get the owner's global or system value, else git's default; credential helpers are reset and the owner's own helpers set again in order; and `core.gitProxy`, `core.askPass`, `remote.*.receivepack` / `uploadpack` / `vcs`, `protocol.*allow`, `gpg.ssh.defaultKeyCommand`, `core.alternateRefsCommand` and `url.*.insteadOf` / `pushInsteadOf` make pelhaim refuse the call, naming the key. The approved push (and the filling of its details) also needs origin's resolved push destination to name the pull request's repository, or to differ from the configured URL only through the owner's own rewrite: a push to a local repository would run that repository's `post-receive` hook in pelhaim's environment, which `core.hooksPath` does not reach. `remote.origin.url` and `remote.origin.pushurl` must each have at most one value and the push must resolve to exactly one URL (`git push` would go to every one, while a single-value read sees only one). When the project's config sets `repo`, origin must name that repository. The owner's global and system settings (git-lfs filters, say) are left alone. `log` / `diff` run with `--no-textconv --no-ext-diff`. The approval shows `origin`'s push URL as git resolves it, and the push is refused if it changed by the time the owner approves.
+  3. **The sanctioned way to ask:** Claude calls the `request_push` MCP tool (served beside `step_complete`); Codex ends its turn with `{"pelhaim":"request_push","reason":…}`. pelhaim fills the PR details (recording the branch's head commit), raises the same popup (exact commits, diffstat, title and body), pushes exactly the reviewed commit on Approve, logs Decline as an owner decision, and tells the train the answer. The train prompt says pushing by itself fails and names this tool.
+  4. **Visible when tried:** a train's tool output carrying `pelhaim-push-blocked` raises a red note on the train ("tried to push or publish by itself; blocked").
+  - pelhaim's own approved `git push` and `gh pr create` run from pelhaim's process with the owner's real environment; nothing above touches them. Owner ruling 2026-12-21: pelhaim itself must keep being able to push and open PRs on GitHub.
+  - **Setup note, SSH keys:** pelhaim's own push uses whatever the owner's git uses. With a passphrase on `~/.ssh/id_ed25519` kept in the macOS keychain (`ssh-add --apple-use-keychain`, and `UseKeychain yes` / `AddKeysToAgent yes` in `~/.ssh/config`), the push authenticates through the SSH agent: pelhaim must run with `SSH_AUTH_SOCK` in its own environment (an app opened from Finder or the Dock gets launchd's agent; from a terminal, the shell's). Trains never get `SSH_AUTH_SOCK`, so the key's passphrase also closes the "unencrypted key on disk" bypass below. Over HTTPS, pelhaim's push uses the owner's credential helper and `gh pr create` the owner's `gh auth`.
+  - **Known bypasses that remain (re-review 2026-12-21; owner ruling 2026-12-21: keep this as a hurdle, an OS sandbox is a later milestone):**
+    - `git send-pack <url>` takes a URL directly and does not apply `pushInsteadOf` (reviewer's finding, not re-verified here); only the Claude deny patterns stand in its way, Codex has none.
+    - A train can rewrite `pushInsteadOf`, `remote.*.url` or `remote.*.pushurl` in the repository's own config after launch; the command-scope `GIT_CONFIG_*` entries outrank the repository config for the rewrite rules, but a new `pushurl` added after launch has no `insteadOf` entry, and `git -c` or `env -u GIT_CONFIG_COUNT` undo them.
+    - `gh` by absolute path still finds no token in the environment or `GH_CONFIG_DIR`, but on macOS `gh` keeps its token in the keychain, and a train can read it with `security` or point `GH_CONFIG_DIR` back at `~/.config/gh`.
+    - An unencrypted SSH key on disk (`~/.ssh/id_*` without a passphrase) makes removing `SSH_AUTH_SOCK` moot: `ssh -i` or plain git over SSH uses it directly.
+    - A train that edits the owner's global git config (`~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`) by writing the file directly is trusted as the owner: pelhaim's own git reads those settings (rewrites, ssh command, credential helpers) as the owner's. Trains only redirect `git config --global` to their own file.
+    - Repository-config keys that run commands and are not in the guarded list above (one a later git adds, say) would still run inside pelhaim's own git calls.
+  - **A strong hurdle, not a sandbox.** It does not stop an agent that: reads credentials the owner keeps on disk (`~/.config/gh/hosts.yml`, the macOS keychain through `security`, `~/.git-credentials`, unencrypted SSH keys in `~/.ssh`) and uses them directly; runs a binary by absolute path (`/opt/homebrew/bin/gh`), or `git -c` / `env -u` to undo a setting; pushes over SSH with a key file on disk to a URL it builds outside git's URL rewriting (e.g. `ssh … git-receive-pack`); calls the GitHub API with `curl` and a token it found; or publishes elsewhere (`npm publish`, `cargo publish`, a gist through the web API). Codex may also filter the environment its shell commands see (its `shell_environment_policy`, from memory, not verified 2026-12-21); variables whose names contain `KEY` or `TOKEN` could be dropped there, in which case the `GIT_CONFIG_GLOBAL` file, `GH_CONFIG_DIR`, the `gh` stand-in and the missing `SSH_AUTH_SOCK` still apply.
+  - **Owner call to confirm (agent default, 2026-12-21):** credentials are removed for fetching as well as pushing, so a train cannot `git fetch` or `pull` from a private remote over HTTPS or through the SSH agent (a key file on disk without a passphrase still works). Trains work from local branches, so the default is the safer one; allowing authenticated fetch would mean keeping credential helpers and the SSH agent and relying on the push URL rewrite alone.
 - **Observe mode** does none of this: it never touches git.
 
 ### 7.9 Definition of done
@@ -902,9 +926,9 @@ All flags in this section were verified 2026-11-23 against `--help` unless marke
 
 - **Spawn:**
   ```
-  codex exec --json -C <train worktree> -s workspace-write --approve-for-me [-m <model>] [--output-schema …] "pelhaim-project: <slug>\n…"
+  codex exec --json -C <train worktree> --approve-for-me [-m <model>] [--output-schema …] "pelhaim-project: <slug>\n…"
   ```
-  All of these flags were verified. `-C` points at the train's worktree, not the project root (§7.8).
+  All of these flags were verified. (M2 spike, 2026-11-24: `-s workspace-write` together with `--approve-for-me` is a usage error. `--approve-for-me` alone uses the workspace-write sandbox; see §10.1.) `-C` points at the train's worktree, not the project root (§7.8).
 - **Local models through Codex:** `--oss` and `--local-provider lmstudio|ollama` are verified. Launch mode can therefore also drive local models through Codex, independently of Direct mode.
 - **Process life:** `codex exec` is one-shot; the process exits after the task.
   - A follow-up or answer is a new process: `codex exec resume <SESSION_ID> "<answer>"` (verified: `resume [SESSION_ID] [PROMPT]`). The train stays the same; only the process changes.
@@ -999,12 +1023,18 @@ These are the owner's global norms, made concrete enough to build in M2. Each is
 1. **Design and security decisions go to the owner as alerts.**
    - The plan schema requires every step to say whether it involves a design choice (architecture, library, approach, data model) or a security-relevant choice (auth, secrets, permissions, sandboxing, exposure). Those steps carry the `decision` or `security` sign-off flag (§7.9).
    - Plan validation rejects a plan where a step's text matches a design or security keyword list but the step lacks the flag. The owner can override per step. The keyword list is a backstop; the schema field is the main path.
+   - **Keyword backstop as built (owner, 2026-12-21: "fix both now").** A step's title and detail are matched whole-word and case-blind against fixed lists, and a match adds the flag (shown as derived in review, never rejected):
+     - decision: `architecture`, `design`, `framework`, `approach`, `data model`, `schema`, `dependency`, `api shape` (`library` was dropped 2026-12-21: it fired on ordinary steps such as "add the library crate");
+     - security: `auth`, `authn`, `authz`, `secret(s)`, `credential(s)`, `token(s)`, `permission(s)`, `sandbox`, `encrypt`, `encryption`, `password`, `exposure`, `cors`;
+     - merge: `push`, `merge`, `pull request`, `pr`; prod: `deploy`, `release`, `prod`, `production`.
+   - **Negation rule (2026-12-21).** The text is cut into clauses at `. , ; : ! ? ( )` and line breaks, and `n't` is read as `not`. A decision, merge or prod keyword does not fire when `no`, `not`, `never`, `without` or `nor` is among the 3 words before it in the same clause ("no push", "do not deploy or push", "without merge"). Another, un-negated mention still fires ("No tests. Deploy"). Security keywords ignore negation, because "without auth" is itself a security choice (agent's call). Code: `NEGATIONS` and `NEGATION_REACH` in `pelhaim-core/src/plan.rs`.
    - During a run, a train that hits an unplanned design or security question must call `ask_user` (Direct) or ask its question (Launch). The train prompt says so. The answer arrives as an alert, never as a silent agent default.
    - Exception, per the owner's standing per-project rules (for example "keep working when blocked"): a train may park the question, continue independent work, and record an "agent default, not yet confirmed" decision. That still raises an alert; it just doesn't block. Which projects allow this is a per-project config flag, default off.
 2. **Every decision is logged.**
    - Every answered `Question`, `Signoff`, `PlanReview` and `GitApproval` alert creates a `Decision` row automatically, with "Who" set to Owner.
    - Every parked agent default creates a row with "Who" = "agent default, not yet confirmed".
-   - The markdown export stays on-click while two writers exist (§7.6). Unexported rows show as a count badge on the console strip.
+  - **[Owner], 2026-12-20:** confirming or overriding a parked default records a `DefaultAnswered` store event and logs a new dated row (Who = owner, titled `Confirmed: <original title>` or `<original title> → owner: <text>`, its Why naming the date the default was logged). The original entry in `DECISION-LOG.md` is never rewritten; in the store a confirmed default's row becomes "agent default, owner-confirmed", and an overridden one keeps its row as it was.
+   - These rows are written to `DECISION-LOG.md` as soon as they are recorded, with the two-writer export of §7.6 (owner, 2026-12-20; `write = "off"` writes nothing). Rows not yet written (a failed write) show as a count badge on the console strip.
 3. **Nothing is pushed or merged without the owner.**
    - Push and PR creation only happen through a `GitApproval` alert. Merging to main never happens (§7.8).
    - The planner cannot produce a step whose action is "push", "merge" or "deploy to prod". Such a step must be flagged `merge` or `prod`, and pelhaim itself performs only the push or PR part, after approval.
@@ -1343,7 +1373,7 @@ Keyboard-only use must be complete.
 - **Placement:** anchored next to the train's tag, flipping above or below to stay on screen, like the spike. The connector line runs to the tag.
 - **Stacking:** at most **one popup open at a time**. Others queue in the tray, with a count badge on the console strip. This prevents a wall of modals.
 - **Observed sessions:** options are shown read-only, with `Answer in terminal` and `Copy session id`. When the answer shows up in the log, the alert closes itself and offers `[Log decision]`.
-- **Results and failures:** a `Result` alert shows the train's final message summarised as a checklist (§9.5), with `[Open transcript]` and `[Log decision]`. `Failure` adds `[Retry station]` (Launch/Direct only).
+- **Results and failures:** a `Result` alert shows the train's final message summarised as a checklist (§9.5), with `[Open transcript]` and `[Log decision]`. `Failure` adds `[Retry station]` (Launch/Direct only), or `[Retry]` when filling a pull-request approval or verifying refs failed (owner, 2026-12-21).
 - **Plan review:** a larger popup with the step list as checkbox rows. Unchecking a step skips it.
   - `[Approve & depart]`, `[Edit]` (§9.6) and `[Discard]`.
   - Behind the popup, the board shows the draft plan's stations in dim cyan.
@@ -1468,18 +1498,24 @@ All of §10 is **[Agent's call]**, from the owner's norms. The owner should look
   - So a typical station produces zero alerts until the end, and an alert only at a real stop point. That matches how the owner's sessions run today.
 - **Routing rules (§8.5) still apply on top:** an unplanned design or security question is a stop point whatever the policy says.
 
+**Owner decisions after the M2 spike (2026-11-24, `docs/spikes/2026-11-24-m2-cli-protocols.md`):**
+- **Accepted risk, Claude auto mode (S4).** The spike showed that `--permission-mode auto` does not escalate `curl` GETs, writes outside the worktree, or `git remote add` when the task asks for them. So for Claude in auto mode, the `outside_worktree` and `network` defaults of **ask** are *not* enforced by the CLI. The owner keeps auto mode as it is, knowing this. The `--disallowedTools` hard denies for push and merge stay, and push/PR stay gated by pelhaim's `ApprovedPush` flow (§7.8). `pelhaim doctor` and the README state the risk. See R17.
+  - **2026-12-21 (owner ruling, review finding A):** the deny patterns alone let pushes through in other spellings (`git -C . push`, `sh -c 'git push'`, `env git push`, `gh release create`, `gh gist create`), and Codex had none. Since then every train, Claude and Codex, runs in the push-blocking environment of §7.8, the patterns are a second layer (they now deny every `gh` command too), and a train asks for a push only through `request_push`. The S4 risk for network GETs and outside-worktree writes is unchanged.
+- **Asks (S2).** A class set to `ask` runs Claude with `--permission-mode manual --permission-prompt-tool stdio`, and permission prompts arrive as `can_use_tool` control requests. `--permission-prompt-tool` is hidden from `--help` but named in the description of `--permission-prompts`. `--permission-prompts host` alone auto-denies.
+- **Codex (S13).** `-s workspace-write` and `--approve-for-me` are mutually exclusive, so the default is `--approve-for-me` alone, which gives a workspace-write sandbox with network off. `network = "allow"` adds `-c sandbox_workspace_write.network_access=true`.
+- **Codex resume (S12).** `exec resume` drops the approval posture, so pelhaim passes `-c approval_policy="on-request" -c approvals_reviewer="auto_review"`. `approvals_reviewer` is undocumented; the owner accepts that a Codex update may break it. `pelhaim doctor` checks it on the installed Codex.
+
 **Mapping onto the CLIs (Launch mode)**
 
 - **Claude Code** (`claude -p`):
   - `--permission-mode auto`. Verified as a choice; the full list is `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk`, `plan`.
-    - The exact semantics of `auto` aren't documented in `--help`. The design assumes it is the classifier-backed auto mode the owner already uses interactively, which allows routine work and escalates risky actions. The M2 spike must confirm this.
-    - If it isn't, fall back to `acceptEdits` plus `--allowedTools` for in-worktree commands.
-  - `--permission-prompts host` (verified; the default) sends whatever the CLI does escalate to pelhaim, which raises it as an alert.
+    - *Superseded by the M2 spike (2026-11-24):* `auto` is the classifier-backed auto mode. It does **not** escalate network GETs, writes outside the worktree, or `git remote add` when they are requested. The owner keeps it anyway, as an accepted risk (see the owner decisions above). No `acceptEdits` fallback.
+  - *Superseded by the M2 spike:* `--permission-prompts none` is used in auto mode. A class set to `ask` uses `--permission-mode manual --permission-prompt-tool stdio`, because `--permission-prompts host` alone auto-denies.
   - `--disallowedTools` (verified; pattern syntax like `"Bash(git *)"`) hard-blocks the fixed stop points the CLI shouldn't attempt at all, e.g. `"Bash(git push *)"` and `"Bash(gh pr merge *)"`. pelhaim performs push and PR itself after the owner approves.
   - The cwd is the train's worktree, and no `--add-dir` is passed by default, so the CLI's own file scope is the worktree.
   - `bypassPermissions` and `--dangerously-skip-permissions` are never used unless the owner sets them per project (§10).
 - **Codex** (`codex exec`):
-  - `-s workspace-write` (verified) gives Codex's own sandbox, scoped to the workspace = the worktree.
+  - *Superseded by the M2 spike (2026-11-24):* `-s workspace-write` is not passed. `--approve-for-me` cannot be combined with `-s`, and on its own it already gives the workspace-write sandbox, scoped to the worktree.
   - `--approve-for-me` (verified: "Route approval requests through automatic review using the workspace-write sandbox") is the closest match to auto mode.
   - `-a, --ask-for-approval <on-request|never>` is verified only on top-level `codex`. It is **not listed in `codex exec --help`**, so don't pass it to `exec`. A `-c` config-key equivalent is unverified.
   - How the sandbox treats network access by default is unverified. Check it in the M2 spike, and add `-c` overrides only after confirming the key names.
@@ -1630,8 +1666,8 @@ Each has a default so work isn't blocked.
 17. **Native app stack** (owner decision). Default: SwiftUI + Notification Service Extension, iOS 17+ (for CryptoKit HPKE), in a separate `pelhaim-ios` repo.
 18. **Can the phone approve high-risk alerts** (push/PR, security sign-off)? Default: no, view-only from the phone (`allow_high_risk = false`). Face ID to open the app defaults on.
 19. **Notification option buttons:** dynamic notification categories vs answering in-app. Default: a text-reply action plus "Open" on the notification, and the option buttons in the app. Revisit once the M5 prototype runs.
-20. **Claude `--permission-mode auto` semantics in `-p`** (§10.1). Confirm in the M2 spike. Fallback: `acceptEdits` plus `--allowedTools`.
-21. **Codex `exec` network and approval behaviour under `-s workspace-write --approve-for-me`**, and the `-c` keys for approval policy. Confirm in the M2 spike, and don't guess the keys.
+20. **Claude `--permission-mode auto` semantics in `-p`** (§10.1). *Resolved by the M2 spike (2026-11-24):* classifier-backed; network GETs and outside-worktree writes are not escalated; the owner accepted this.
+21. **Codex `exec` network and approval behaviour** (§10.1). *Resolved by the M2 spike:* `--approve-for-me` alone (it cannot be combined with `-s`); network off by default; `-c sandbox_workspace_write.network_access=true`; resume needs `-c approval_policy` and `-c approvals_reviewer` (the latter undocumented, owner-accepted).
 
 ## 15. Risks
 
@@ -1642,7 +1678,7 @@ Each has a default so work isn't blocked.
 | R3 | The custom renderer eats time: text input, IME, a11y | Medium / medium | Bounded scope (one input widget); egui-for-console fallback (§9.2); scene snapshots keep layout work testable |
 | R4 | Direct-mode tool execution without an OS sandbox | Medium / high | Now higher, since auto mode allows in-worktree exec without asking (owner, 2026-11-23). Mitigations: the §10.1 classifier sends outside-worktree, network, secrets and destructive work to the owner; worktree isolation; argv-not-shell; env scrub; no network tool; OS sandbox on the roadmap |
 | R5 | Legibility vs the look: matte colours and a pixel font hurt readability | Medium / medium | `high_contrast` palette; tune the palette on the owner's real display; a11y names; state marks |
-| R6 | Two writers on `DECISION-LOG.md` (pelhaim plus the owner's Claude orchestrator) | Medium / medium | Write only on click; re-read and check hash before an atomic rename; backup; refuse and alert on conflict. A single writer becomes possible once pelhaim fully replaces the orchestrator (owner, 2026-11-23). |
+| R6 | Two writers on `DECISION-LOG.md` (pelhaim plus the owner's Claude orchestrator) | Medium / medium | Write on click (observe) or as pelhaim records the decision (launch, owner 2026-12-20); re-read and check hash before an atomic rename; backup; refuse and alert on conflict. A single writer becomes possible once pelhaim fully replaces the orchestrator (owner, 2026-11-23). |
 | R7 | Scope: three modes is a lot | High / medium | Strict milestone gates; M1 alone must be worth using daily |
 | R8 | Privacy: transcripts contain secrets and private data | Medium / high | No transcript copies in observe; no bodies in logs; synthetic fixtures only; no telemetry |
 | R9 | Cost runaway in Launch and Direct (parallel trains) | Medium / medium | `max_concurrent`; `--max-budget-usd` for Claude; per-train budgets in Direct; counters on tags |
@@ -1653,7 +1689,7 @@ Each has a default so work isn't blocked.
 | R14 | A Launch-mode CLI commits to `main` or pushes on its own, outside pelhaim's mediation | Low / high | Each Launch train's cwd is its worktree on a train branch; CLI permission settings; the owner's global rules; a post-step check that `main` and remotes haven't moved, which raises a red alert |
 | R15 | Stacked branches drift when an upstream station changes after dependants branched | Medium / medium | "Base moved" mark; rebase offered, never automatic; PRs target the predecessor branch |
 | R16 | Weak or missing acceptance checks make "done" mean little | Medium / medium | Checks are run by pelhaim, not the agent; project default check; `Manual` checks force sign-off; plan review shows checks per step |
-| R17 | Auto mode lets an agent do damage inside, or leak out of, its worktree without asking (owner accepted auto mode, 2026-11-23) | Medium / high | Worktree per train, so damage is limited to a discardable branch; the §10.1 classifier sends outside-worktree, network, secrets and destructive work to the owner; Codex's workspace-write sandbox; post-step violation checks; per-project tightening |
+| R17 | Auto mode lets an agent do damage inside, or leak out of, its worktree without asking (owner accepted auto mode, 2026-11-23) | Medium / high | **M2 spike (2026-11-24): Claude auto mode lets network GETs, outside-worktree writes and `git remote add` through without asking. The owner accepted this.** Worktree per train, so damage is limited to a discardable branch; in Direct mode the §10.1 classifier sends outside-worktree, network, secrets and destructive work to the owner; Codex's workspace-write sandbox; post-step violation checks; per-project tightening |
 | R18 | The CLIs' auto modes don't behave as assumed | Medium / medium | The M2 spike confirms them before launch mode ships; fallbacks in §10.1; `doctor` re-checks flags |
 | R19 | Keep-awake drains the battery, or fails on battery or with the lid closed | Medium / low | `-s` only applies on AC; the indicator shows the battery caveat; click to pause; release after 60 s idle |
 | R20 | The remote channel becomes an attack path into agent control | Low / high | Outbound-only connections; pairing with a code check; HPKE Auth-mode E2E; signed relay auth; replay protection; the narrow `RemoteApi`; high-risk alerts view-only by default; instant revocation |
@@ -1686,7 +1722,7 @@ These are listed in order of how much they shape the build.
 18. `step_complete` as an MCP tool, with final-line JSON as the fallback (§7.9). Approved 2026-11-23.
 19. Routing-rule enforcement: a required `signoff` field per step, a keyword backstop, and a per-project "park and continue" flag, default off (§8.5). Approved 2026-11-23.
 20. Auto-mode risk classes and defaults, the classifier lists, and loosening some classes drawing a red badge (§10.1). Awaiting owner review.
-21. The CLI mapping: Claude `--permission-mode auto` plus `--disallowedTools` for push and merge; Codex `-s workspace-write --approve-for-me`. Both pending spike confirmation (§10.1). Awaiting owner review.
+21. The CLI mapping: Claude `--permission-mode auto` plus `--disallowedTools` for push and merge; Codex `--approve-for-me`. Both confirmed or amended by the M2 spike, 2026-11-24 (§10.1). Awaiting owner review.
 22. Keep-awake: `caffeinate -i -m -s -w <pid>` as a child process, not IOKit; no `-d`/`-u` by default; observed trains count; a 60 s release delay; waiting trains hold only when remote is on (§8.6). Awaiting owner review.
 23. Remote design: outbound-only relay, HPKE Auth mode, QR pairing with code confirmation, replay rules, high-risk alerts view-only from the phone, M5 placement (§8.7, §13). Awaiting owner review.
 24. Milestone marker details: own line, any line, not in fences, 32-char names, the `~h m s` estimate grammar up to 7 days, duplicates a no-op (§7.10). Awaiting owner review.

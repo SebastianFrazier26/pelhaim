@@ -1,7 +1,11 @@
 use chrono::{NaiveDate, TimeZone, Utc};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use pelhaim_core::{
-    AlertId, AssignTarget, Choice, Decision, DecisionId, Origin, OwnerEvent, RestoredState,
-    SessionKey, StationTiming, Ts, Who,
+    AlertId, AssignTarget, Check, Choice, Decision, DecisionId, Origin, OwnerEvent, Plan, PlanId,
+    PlanStatus, PlanStep, RefSnapshot, RestoredPlan, RestoredState, RestoredStation, SavedPlan,
+    SessionKey, StationStatus, StationTiming, Tool, Ts, Who,
 };
 use pelhaim_store::Store;
 use rusqlite::Connection;
@@ -167,6 +171,54 @@ fn decision_exported_flips_flag() {
 }
 
 #[test]
+fn answered_default_keeps_the_original_row_and_logs_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let parked = |id, alert: &str| {
+        let mut d = decision(id, alert);
+        d.who = Who::AgentDefaultUnconfirmed;
+        d
+    };
+    s.append(&OwnerEvent::DecisionLogged(parked(1, "park:a:1")), t(1))
+        .unwrap();
+    s.append(&OwnerEvent::DecisionLogged(parked(2, "park:a:2")), t(2))
+        .unwrap();
+    s.append(&OwnerEvent::DecisionExported { id: DecisionId(1) }, t(3))
+        .unwrap();
+    for (original, confirmed, answer, at) in [(1, true, 3, 4), (2, false, 4, 5)] {
+        s.append(
+            &OwnerEvent::DefaultAnswered {
+                original: DecisionId(original),
+                confirmed,
+            },
+            t(at),
+        )
+        .unwrap();
+        s.append(
+            &OwnerEvent::DecisionLogged(decision(answer, &format!("park:a:{original}:answer"))),
+            t(at),
+        )
+        .unwrap();
+    }
+
+    let check = |s: &Store| {
+        let d = s.load().unwrap().decisions;
+        assert_eq!(d.len(), 4);
+        assert_eq!(d[0].who, Who::AgentDefaultOwnerConfirmed);
+        assert_eq!(d[0].title, "Decision 1");
+        assert!(d[0].written_to_md, "the export flag survives");
+        assert_eq!(d[1].who, Who::AgentDefaultUnconfirmed, "an override");
+        assert_eq!((d[2].id, d[2].who), (DecisionId(3), Who::Owner));
+        assert_eq!((d[3].id, d[3].who), (DecisionId(4), Who::Owner));
+    };
+    check(&s);
+    s.rebuild_projections().unwrap();
+    check(&s);
+    drop(s);
+    check(&open(&dir));
+}
+
+#[test]
 fn logging_the_same_alert_twice_keeps_one_decision() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(&dir);
@@ -285,7 +337,7 @@ fn reopening_db_keeps_data_and_schema_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let kinds: Vec<String> = conn
         .prepare("SELECT kind FROM events ORDER BY id")
         .unwrap()
@@ -366,23 +418,445 @@ fn station_timings_load_in_order_once_and_survive_rebuild() {
     assert_eq!(s.load().unwrap().timings, [a, b]);
 }
 
+const V1_SQL: &str = "
+CREATE TABLE events(id INTEGER PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE assignments(session_key TEXT PRIMARY KEY, target_json TEXT NOT NULL, at TEXT NOT NULL);
+CREATE TABLE tray(alert_id TEXT PRIMARY KEY);
+CREATE TABLE decisions(id INTEGER PRIMARY KEY, json TEXT NOT NULL, written_to_md INTEGER NOT NULL);
+CREATE UNIQUE INDEX decisions_source_alert ON decisions(json_extract(json, '$.source_alert'));
+PRAGMA user_version = 1;
+";
+
+const V2_SQL: &str = "
+CREATE TABLE station_timings(sample_key TEXT PRIMARY KEY, project TEXT, estimate_secs INTEGER NOT NULL, actual_secs INTEGER NOT NULL, at TEXT NOT NULL);
+PRAGMA user_version = 2;
+";
+
+fn user_version(path: &Path) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Rows an older pelhaim wrote, through its own SQL rather than this build's `append`.
+fn seed_v1_rows(conn: &Connection) {
+    let d = decision(1, "q:old");
+    conn.execute(
+        "INSERT INTO decisions(id, json, written_to_md) VALUES (?1, ?2, 1)",
+        rusqlite::params![d.id.0, serde_json::to_string(&d).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO assignments(session_key, target_json, at) VALUES ('claude:S1', ?1, '2026-11-23T10:00:00Z')",
+        [serde_json::to_string(&AssignTarget::Project("ethica".into())).unwrap()],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO tray(alert_id) VALUES ('q:old')", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO events(ts, source, kind, payload_json) VALUES ('2026-11-23T10:00:00Z', 'owner', 'Dismissed', ?1)",
+        [serde_json::to_string(&OwnerEvent::Dismissed { alert: AlertId("q:old".into()) }).unwrap()],
+    )
+    .unwrap();
+}
+
+fn plan(id: u32, status: PlanStatus) -> Plan {
+    let step = |sid: &str, deps: &[&str]| PlanStep {
+        id: sid.into(),
+        title: format!("Step {sid}"),
+        detail: format!("Do {sid}."),
+        depends_on: deps.iter().map(|d| d.to_string()).collect(),
+        tool: Tool::Claude,
+        model: None,
+        estimate_hours: Some(1.0),
+        design: false,
+        security: false,
+        signoff: Vec::new(),
+        acceptance: vec![Check::Command {
+            argv: vec!["cargo".into(), "test".into()],
+        }],
+        keyword_override: false,
+        skip: false,
+    };
+    Plan {
+        id: PlanId(id),
+        project: "ethica".into(),
+        goal: "Ship the parser".into(),
+        steps: vec![step("a", &[]), step("b", &["a"])],
+        status,
+        revision: 2,
+    }
+}
+
+fn saved(id: u32, status: PlanStatus) -> SavedPlan {
+    SavedPlan {
+        plan: plan(id, status),
+        approved_at: Some(t(5)),
+        prs_opened: BTreeMap::new(),
+        prs_declined: Vec::new(),
+    }
+}
+
+fn station(step: &str, status: StationStatus) -> RestoredStation {
+    RestoredStation {
+        step: step.into(),
+        status,
+        branch: Some(format!("pelhaim/ethica/{step}-1005")),
+        base: Some("main".into()),
+        session: Some(SessionKey::claude(&format!("S-{step}"))),
+        worktree: Some(PathBuf::from(format!("/wt/ethica/{step}-1005"))),
+        attempts: 2,
+        train_number: Some(1005),
+        refs: Some(RefSnapshot {
+            refs: BTreeMap::from([("refs/heads/main".into(), "abc".into())]),
+            root_status: String::new(),
+        }),
+        conflict: false,
+        taken_over: false,
+    }
+}
+
+fn changed(plan: u32, s: &RestoredStation) -> OwnerEvent {
+    OwnerEvent::StationChanged {
+        plan: PlanId(plan),
+        step: s.step.clone(),
+        status: s.status,
+        branch: s.branch.clone(),
+        base: s.base.clone(),
+        session: s.session.clone(),
+        worktree: s.worktree.clone(),
+        attempts: s.attempts,
+        train_number: s.train_number,
+        refs: s.refs.clone(),
+        conflict: s.conflict,
+        taken_over: s.taken_over,
+    }
+}
+
 #[test]
-fn a_v1_store_migrates_to_v2() {
+fn v1_database_migrates_to_v3() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
         let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE events(id INTEGER PRIMARY KEY, ts TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, payload_json TEXT NOT NULL);
-             CREATE TABLE assignments(session_key TEXT PRIMARY KEY, target_json TEXT NOT NULL, at TEXT NOT NULL);
-             CREATE TABLE tray(alert_id TEXT PRIMARY KEY);
-             CREATE TABLE decisions(id INTEGER PRIMARY KEY, json TEXT NOT NULL, written_to_md INTEGER NOT NULL);
-             PRAGMA user_version = 1;",
-        )
-        .unwrap();
+        conn.execute_batch(V1_SQL).unwrap();
+        seed_v1_rows(&conn);
     }
     let mut s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 3);
+    let restored = s.load().unwrap();
+    assert_eq!(
+        restored.decisions,
+        vec![Decision {
+            written_to_md: true,
+            ..decision(1, "q:old")
+        }]
+    );
+    assert_eq!(restored.assignments.len(), 1);
+    assert!(restored.tray.contains(&AlertId("q:old".into())));
+    assert!(restored.plans.is_empty());
+
     s.append(&OwnerEvent::StationTimed(timing("k#0", None, 10, 20)), t(1))
         .unwrap();
-    assert_eq!(s.load().unwrap().timings.len(), 1);
+    s.append(&OwnerEvent::PlanSaved(saved(1, PlanStatus::Running)), t(2))
+        .unwrap();
+    let restored = s.load().unwrap();
+    assert_eq!(restored.timings.len(), 1);
+    assert_eq!(restored.plans.len(), 1);
+}
+
+#[test]
+fn v2_database_migrates_to_v3() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V1_SQL).unwrap();
+        conn.execute_batch(V2_SQL).unwrap();
+        seed_v1_rows(&conn);
+        for (key, project, est, actual) in [
+            ("claude:S1#0", Some("ethica"), 600, 900),
+            ("claude:S2#1", None, 60, 30),
+        ] {
+            conn.execute(
+                "INSERT INTO station_timings(sample_key, project, estimate_secs, actual_secs, at) VALUES (?1, ?2, ?3, ?4, '2026-11-23T10:00:00Z')",
+                rusqlite::params![key, project, est, actual],
+            )
+            .unwrap();
+        }
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 3);
+    let restored = s.load().unwrap();
+    assert_eq!(
+        restored.timings,
+        vec![
+            timing("claude:S1#0", Some("ethica"), 600, 900),
+            timing("claude:S2#1", None, 60, 30)
+        ]
+    );
+    assert_eq!(restored.decisions.len(), 1);
+    assert_eq!(restored.assignments.len(), 1);
+    assert_eq!(restored.tray.len(), 1);
+    drop(s);
+    // Reopening a v3 store migrates nothing again.
+    let again = Store::open(&path).unwrap().load().unwrap();
+    assert_eq!(again, restored);
+    let events: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events, 1);
+}
+
+// Forward-only and transactional: a v3 step that fails leaves the v2 store as it was.
+#[test]
+fn failed_v3_migration_leaves_v2_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V1_SQL).unwrap();
+        conn.execute_batch(V2_SQL).unwrap();
+        seed_v1_rows(&conn);
+        conn.execute_batch("CREATE TABLE stations(x TEXT);")
+            .unwrap();
+    }
+    assert!(Store::open(&path).is_err());
+    assert_eq!(user_version(&path), 2);
+    let conn = Connection::open(&path).unwrap();
+    let plans: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'plans'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(plans, 0);
+    let decisions: i64 = conn
+        .query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decisions, 1);
+}
+
+#[test]
+fn plans_and_stations_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let first = saved(3, PlanStatus::Approved);
+    s.append(&OwnerEvent::PlanSaved(first), t(1)).unwrap();
+    let a_ready = station("a", StationStatus::Ready);
+    s.append(&changed(3, &a_ready), t(2)).unwrap();
+    // Later saves replace the row: the plan moves on, a station changes twice.
+    let mut later = saved(3, PlanStatus::Running);
+    later
+        .prs_opened
+        .insert("git:3:a".into(), vec!["pelhaim/ethica/a-1005".into()]);
+    s.append(&OwnerEvent::PlanSaved(later.clone()), t(3))
+        .unwrap();
+    let a_active = station("a", StationStatus::Active);
+    s.append(&changed(3, &a_active), t(4)).unwrap();
+    let mut b = station("b", StationStatus::Pending);
+    b.branch = None;
+    b.base = None;
+    b.session = None;
+    b.worktree = None;
+    b.attempts = 0;
+    b.train_number = None;
+    b.refs = None;
+    b.conflict = true;
+    b.taken_over = true;
+    s.append(&changed(3, &b), t(5)).unwrap();
+    s.append(&OwnerEvent::PlanSaved(saved(1, PlanStatus::Done)), t(6))
+        .unwrap();
+
+    let restored = s.load().unwrap();
+    assert_eq!(
+        restored.plans,
+        vec![
+            RestoredPlan {
+                plan: plan(1, PlanStatus::Done),
+                approved_at: Some(t(5)),
+                stations: Vec::new(),
+                prs_opened: BTreeMap::new(),
+                prs_declined: Vec::new(),
+            },
+            RestoredPlan {
+                plan: later.plan,
+                approved_at: later.approved_at,
+                stations: vec![a_active, b],
+                prs_opened: later.prs_opened,
+                prs_declined: later.prs_declined,
+            },
+        ]
+    );
+    let back: RestoredState =
+        serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+    assert_eq!(back, restored);
+}
+
+#[test]
+fn rebuild_projections_includes_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.append(&OwnerEvent::PlanSaved(saved(2, PlanStatus::Running)), t(1))
+        .unwrap();
+    s.append(&changed(2, &station("a", StationStatus::Checking)), t(2))
+        .unwrap();
+    s.append(&changed(2, &station("a", StationStatus::Done)), t(3))
+        .unwrap();
+    s.append(&changed(2, &station("b", StationStatus::Active)), t(4))
+        .unwrap();
+    let before = s.load().unwrap();
+    assert_eq!(before.plans.len(), 1);
+    assert_eq!(before.plans[0].stations.len(), 2);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM plans; DELETE FROM stations; INSERT INTO stations(plan_id, step, json) VALUES (9, 'zz', '{}');")
+        .unwrap();
+    s.rebuild_projections().unwrap();
+    assert_eq!(s.load().unwrap(), before);
+}
+
+/// Review finding G (2026-12-21): a new data folder is 0700 and the database files 0600; an
+/// existing database is narrowed to 0600.
+#[cfg(unix)]
+#[test]
+fn data_folder_and_database_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let db = data.join("pelhaim.db");
+    let mut s = Store::open(&db).unwrap();
+    s.append(
+        &OwnerEvent::Dismissed {
+            alert: AlertId("a".into()),
+        },
+        t(1),
+    )
+    .unwrap();
+    assert_eq!(mode(&data), 0o700);
+    assert_eq!(mode(&db), 0o600);
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db.display()));
+        if p.exists() {
+            assert_eq!(mode(&p), 0o600, "{suffix}");
+        }
+    }
+    drop(s);
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    Store::open(&db).unwrap();
+    assert_eq!(mode(&db), 0o600, "an existing database is narrowed");
+}
+
+fn v2_file(path: &Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(V1_SQL).unwrap();
+    conn.execute_batch(V2_SQL).unwrap();
+    seed_v1_rows(&conn);
+}
+
+/// Review finding C (2026-12-21): the file as it was is kept before an upgrade, and an
+/// existing backup is never overwritten.
+#[test]
+fn every_upgrade_keeps_its_own_backup_of_the_old_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v2_file(&path);
+    let bak = pelhaim_store::backup_path(&path, 2);
+    assert_eq!(bak, dir.path().join("pelhaim.db.schema2.bak"));
+    Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 3);
+    assert_eq!(user_version(&bak), 2, "the backup is the old schema");
+    let n: i64 = Connection::open(&bak)
+        .unwrap()
+        .query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1, "with the old rows");
+
+    // A second v2 file (after a rollback, say) gets its own fresh backup beside the first,
+    // which is left alone.
+    std::fs::remove_file(&path).unwrap();
+    for s in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{s}", path.display()));
+    }
+    std::fs::write(&bak, b"kept").unwrap();
+    v2_file(&path);
+    Store::open(&path).unwrap();
+    assert_eq!(std::fs::read(&bak).unwrap(), b"kept");
+    let second = dir.path().join("pelhaim.db.schema2.2.bak");
+    assert_eq!(
+        user_version(&second),
+        2,
+        "a new backup of the newer v2 file"
+    );
+    assert_eq!(
+        pelhaim_store::new_backup_path(&path, 2),
+        dir.path().join("pelhaim.db.schema2.3.bak")
+    );
+}
+
+#[test]
+fn a_fresh_database_makes_no_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    Store::open(&path).unwrap();
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
+            .count(),
+        0
+    );
+}
+
+/// Review finding C (2026-12-21): read-only commands never upgrade the store.
+#[test]
+fn read_only_open_reports_needs_upgrade_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v2_file(&path);
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_read_only(&path).err().expect("refused");
+    assert!(
+        matches!(err, pelhaim_store::StoreError::NeedsUpgrade(2)),
+        "{err}"
+    );
+    assert!(err.to_string().contains("needs an upgrade"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!pelhaim_store::backup_path(&path, 2).exists());
+
+    Store::open(&path).unwrap();
+    let s = Store::open_read_only(&path).unwrap();
+    assert_eq!(s.load().unwrap().decisions.len(), 1);
+    assert!(Store::open_read_only(&dir.path().join("missing.db")).is_err());
+}
+
+/// Review finding C (2026-12-21): one pelhaim per data folder; a crash's leftover lock file
+/// does not block the next start.
+#[test]
+fn data_folder_lock_is_exclusive_and_stale_files_are_taken_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let lock = pelhaim_store::lock_data_dir(&data).unwrap();
+    let pid = std::process::id().to_string();
+    assert_eq!(std::fs::read_to_string(lock.path()).unwrap(), pid);
+    let err = pelhaim_store::lock_data_dir(&data).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("another pelhaim") && msg.contains(&format!("pid {pid}")),
+        "{msg}"
+    );
+    drop(lock);
+    let again = pelhaim_store::lock_data_dir(&data).unwrap();
+    drop(again);
+
+    std::fs::write(data.join(pelhaim_store::lock::LOCK_FILE), "999999").unwrap();
+    let taken = pelhaim_store::lock_data_dir(&data).unwrap();
+    assert_eq!(std::fs::read_to_string(taken.path()).unwrap(), pid);
 }

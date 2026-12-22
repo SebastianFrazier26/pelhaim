@@ -23,9 +23,9 @@ pub use palette::{
     line_rgba, palette, parse_line_color,
 };
 pub use scene::{
-    AlertButton, Hit, InsetAction, Layout, LineBox, LineGeom, LineTrain, Scene, SceneInput,
-    board_layout, build_board, build_overlays, build_scene, line_train_of, line_trains, state_rank,
-    state_words, tag_rect,
+    AlertButton, Hit, InsetAction, Layout, LineBox, LineGeom, LineStops, LineTrain, Scene,
+    SceneInput, board_layout, build_board, build_overlays, build_scene, line_stops, line_train_of,
+    line_trains, state_rank, state_words, tag_rect, tag_text,
 };
 pub use textinput::TextInput;
 pub use view::{View, fit};

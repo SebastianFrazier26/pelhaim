@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::event::{Question, Ts};
-use crate::ids::{AlertId, DecisionId, ForkId, SessionKey, StationId, TrackId, TrainId};
+use crate::ids::{AlertId, DecisionId, ForkId, PlanId, SessionKey, StationId, TrackId, TrainId};
+use crate::orch::{CheckResult, PrSpec};
+use crate::plan::SignoffFlag;
 
 pub const LEG_BLOCKS: u16 = 10;
 
@@ -39,12 +41,22 @@ pub enum TrainState {
     Failed(String),
     Done,
     Stalled,
+    Checking,
+    DoneAwaitingSignoff(AlertId),
+    /// Taken over in a terminal: observe follows it, pelhaim no longer drives it.
+    Detached,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum StationStatus {
     Active,
     Done,
+    Pending,
+    Ready,
+    Checking,
+    AwaitingSignoff,
+    Failed,
+    Skipped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
@@ -64,6 +76,13 @@ pub enum RuntimeRef {
     ObservedCodex {
         path: PathBuf,
         session_id: String,
+    },
+    /// Empty until the orchestrator reports the id it launched with.
+    LaunchedClaude {
+        session_id: String,
+    },
+    LaunchedCodex {
+        thread_id: Option<String>,
     },
 }
 
@@ -98,6 +117,13 @@ pub struct Station {
     pub estimate_secs: Option<u32>,
     /// `started` + estimate × the learned correction factor at that moment.
     pub eta: Option<Ts>,
+    /// A planned station: a view of the engine's step state, never its source.
+    #[serde(default)]
+    pub plan: Option<(PlanId, String)>,
+    /// Done, and no dependant still waits to branch from or runs on its branch:
+    /// the orchestrator may remove its worktree.
+    #[serde(default)]
+    pub releasable: bool,
 }
 
 impl Station {
@@ -133,6 +159,18 @@ pub struct Train {
     pub version_untested: bool,
     #[serde(skip)]
     pub tail: Vec<String>,
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
+    /// The projected clock of the last station on its plan's final column.
+    #[serde(default)]
+    pub projected_arrival: Option<Ts>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base: String,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -188,6 +226,52 @@ pub enum AlertKind {
     Failure {
         reason: String,
     },
+    PlanReview {
+        plan: PlanId,
+        revision: u32,
+        errors: Vec<String>,
+    },
+    Permission {
+        tool: String,
+        input_summary: String,
+        request_id: String,
+    },
+    Signoff {
+        station: StationId,
+        attempt: u32,
+        flags: Vec<SignoffFlag>,
+        summary: String,
+        checks: Vec<CheckResult>,
+        diffstat: String,
+        manual: Vec<String>,
+    },
+    GitApproval {
+        prs: Vec<PrSpec>,
+    },
+    MergeConflict {
+        station: StationId,
+        branch: String,
+        other: String,
+        files: Vec<String>,
+    },
+    Stopped {
+        summary: String,
+        can_send: bool,
+    },
+    ParkedDefault {
+        question: String,
+        default: String,
+        decision: DecisionId,
+    },
+    RefsMoved {
+        moved: Vec<String>,
+    },
+    /// Retry on a station taken over in a terminal: the owner may still have that session
+    /// open, and Retry would resume it here too.
+    ConfirmRetry {
+        station: StationId,
+        summary: String,
+    },
 }
 
 impl AlertKind {
@@ -198,14 +282,36 @@ impl AlertKind {
             AlertKind::Stalled => "Stalled",
             AlertKind::AssignProject { .. } => "Assign",
             AlertKind::Failure { .. } => "Failure",
+            AlertKind::PlanReview { .. } => "Plan",
+            AlertKind::Permission { .. } => "Permission",
+            AlertKind::Signoff { .. } => "Sign-off",
+            AlertKind::GitApproval { .. } => "Pull request",
+            AlertKind::MergeConflict { .. } => "Conflict",
+            AlertKind::Stopped { .. } => "Result",
+            AlertKind::ParkedDefault { .. } => "Default",
+            AlertKind::RefsMoved { .. } => "Violation",
+            AlertKind::ConfirmRetry { .. } => "Retry",
         }
     }
 
+    /// A security sign-off is answered at the Mac only.
     pub fn remote_answerable(&self) -> bool {
-        matches!(
-            self,
-            AlertKind::Question { .. } | AlertKind::AssignProject { .. }
-        )
+        match self {
+            AlertKind::Question { .. }
+            | AlertKind::AssignProject { .. }
+            | AlertKind::Permission { .. }
+            | AlertKind::Stopped { .. }
+            | AlertKind::ParkedDefault { .. } => true,
+            AlertKind::Signoff { flags, .. } => !flags.contains(&SignoffFlag::Security),
+            AlertKind::Result { .. }
+            | AlertKind::Stalled
+            | AlertKind::Failure { .. }
+            | AlertKind::PlanReview { .. }
+            | AlertKind::GitApproval { .. }
+            | AlertKind::MergeConflict { .. }
+            | AlertKind::RefsMoved { .. }
+            | AlertKind::ConfirmRetry { .. } => false,
+        }
     }
 }
 

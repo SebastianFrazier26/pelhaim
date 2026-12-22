@@ -11,17 +11,17 @@ Screenshot: to come.
 pelhaim has three modes. The board looks the same in all of them.
 
 - **Observe** reads the session files Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`) already write, and draws every session on the board. It is strictly read-only: it never writes to those directories and never types into a session. You answer questions in the session's own terminal.
-- **Launch** (planned) starts sessions itself so pelhaim can answer their questions.
-- **Direct** (planned) makes pelhaim the agent runtime, calling model APIs directly.
+- **Launch** (M2, this build) starts sessions itself: a planner drafts a plan for your goal, you approve it, and pelhaim runs one Claude Code or Codex agent per step in its own git worktree, answering their questions and asking you to sign off and to approve pushes. See [Launch mode](#launch-mode).
+- **Direct** (planned, M3) makes pelhaim the agent runtime, calling model APIs directly.
 
-This build ships **Observe only**.
+This build ships **Observe and Launch**. Launch is on by default (`mode = ["observe", "launch"]`): a bare `pelhaim` opens the board and starts the orchestrator; `pelhaim observe` never starts it, whatever the config says.
 
 ## What the board shows
 
-- **Lines** are projects from your config, in `order`, then lines pelhaim made for repositories and tags it found. **DISPATCH** is always the top row: a one-line strip, `DISPATCH · 6 agents running`, counting the agents your orchestrator has running. The orchestrator itself draws no train, but its questions still pop up. **UNSORTED** is the bottom band and holds sessions pelhaim cannot place.
+- **Lines** are projects from your config, in `order`, then lines pelhaim made for repositories and tags it found. **DISPATCH** is always the top row: a one-line strip, `DISPATCH · 6 agents running`, counting the agents your orchestrator has running, plus pelhaim's own planners while they draft. The orchestrator itself draws no train (nor does pelhaim's), but its questions still pop up. **UNSORTED** is the bottom band and holds sessions pelhaim cannot place.
 - **Each line has its own colour**, like a subway map, and runs most of the way across the window with 45° turns. No two lines share a colour (until there are more than 12). The colour comes from the project's slug, or from `color` in its `[[project]]` (a palette name: rose, orange, ochre, olive, green, jade, teal, cyan, blue, indigo, violet, magenta; or `#RRGGBB`). The line is full colour behind its train and dimmed ahead of it. State never recolours a line: it shows on the train's tag and the stations.
 - **One train per line.** Every session on a project (Claude Code sessions and subagents, Codex rollouts) folds into that line's single train. The tag shows the earliest still-running session's number and the most urgent state among them: waiting on you, then failed, working, stalled, idle, done. The inset and the accessibility name list the agents inside. An orchestrator's subagents join their own project's train.
-- **Stations** are milestones the agents report with a marker line (see below), every agent's on the one line, in time order. Prompts never make stations. At most `max_stations` show per line (default 5); older ones fold into `+N earlier`. The train runs to the oldest station still in progress, which shows its arrival clock, `ARR 14:52`, amber when overdue.
+- **Stations** are milestones the agents report with a marker line (see below), every agent's on the one line, in time order. Prompts never make stations. At most `max_stations` show per line (default 5); older ones fold into `+N earlier`. The train runs to the oldest station still in progress, which shows its arrival clock, `ARR 14:52`, amber when overdue. In launch mode a plan's steps are stations too: they appear when you approve the plan, with a dim `ETA 14:52` until they start, and a step's mark follows its state (a skipped step is a dim `–`, an open merge conflict a red X).
 
 Colour legend (default `matte` palette):
 
@@ -35,7 +35,7 @@ Colour legend (default `matte` palette):
 
 These are the train tag and station colours. Line colours are darker, so a tag always stands out from its line. A station is a small square on the line: filled in the train's state colour while the train stands at it, otherwise a ring, grey once done, amber when overdue.
 
-A red outline on a train's tag means a mis-tag (a slug not in your config, with `auto_projects = false`). A small yellow badge on a line label counts that project's open decisions in `DECISION-LOG.md`; a ⚠ tick means a session was written by a CLI version newer than the tested ones (`pelhaim doctor` lists them).
+A red outline on a train's tag means a mis-tag (a slug not in your config, with `auto_projects = false`). A red `!` on a line label means the project's approval rules (`[approval]` or its `[project_overrides]`) allow more than the defaults for `outside_worktree`, `secrets` or `destructive`. A small yellow badge on a line label counts that project's open decisions in `DECISION-LOG.md`; a ⚠ tick means a session was written by a CLI version newer than the tested ones (`pelhaim doctor` lists them).
 
 ## Tags: putting work on the right line
 
@@ -63,6 +63,36 @@ pelhaim-milestone: <name> ~<estimate>
 The marker must be on its own line (leading spaces are fine) and outside code fences. Names are cut to 32 characters; a name already used on the same track is ignored. The estimate is optional: `~45s`, `~20m`, `~1h30m` (units `h`, `m`, `s`, in that order, up to 7 days). A marker closes the previous station and starts the next.
 
 The arrival clock is the marker's time plus the estimate times a learned factor. pelhaim records each finished station's estimate and actual time (numbers only, never the name) and uses the median actual/estimate ratio of the last 20, per project once it has 5, else across all projects, else 1. Tell your agents to emit a marker, with an honest estimate, as they start each step.
+
+## Launch mode
+
+Launch needs a configured `[[project]]` with a `path` to a git repository. A line pelhaim created on its own (no `[[project]]` entry) can't launch or plan; the error says how to add one.
+
+```sh
+pelhaim plan --project <slug> "goal"                                      # draft a plan, review it on the board
+pelhaim launch --project <slug> [--tool codex] [--estimate 2h] "prompt"   # one agent, no plan
+```
+
+Both open the board. `--estimate` uses the marker syntax (`45m`, `2h30m`); without it the station has no clock and records no timing.
+
+**Plans.** A read-only Claude planner (`claude -p --permission-mode plan`) drafts steps, each with a title, a tool (`claude` or `codex`), its dependencies, an estimate in agent hours, design and security flags, and acceptance checks (commands, or manual checks you confirm yourself). The plan review popup shows the steps, their clocks and the sign-off flags; flags pelhaim derived from the step's fields or keywords are marked. `[1] Approve & depart`, `[E] Edit` (the plan as TOML in `$VISUAL` / `$EDITOR`, opened in a terminal; every valid save is a new revision), `[2] Discard`. No step runs before you approve. The approved steps appear as stations on the project's line at once, with their clocks, before any agent starts.
+
+**Trains.** Each ready step gets its own agent (`claude -p` or `codex exec`) in its own worktree, `~/.local/share/pelhaim/worktrees/<slug>/<step>-<train#>`, on its own branch, `pelhaim/<slug>/<step>-<train#>`, stacked on the branch of the step it depends on (other dependencies are merged in). At most `max_concurrent` (default 4) run at once. They all fold into the project's one train; its tag shows `×N` while several run and `✓` while one is checking.
+
+**When a step is done.** The agent declares it complete (pelhaim's `step_complete` tool, or a final JSON line); ending a turn without that is not completion. pelhaim then runs the step's command checks (or the project's `check`) in the worktree, up to `max_check_attempts` times (default 3), sending failures back to the agent. A check that outlives `check_timeout` is killed with its whole process group; background processes a check leaves running after it exits normally are not killed (accepted for M2, owner decision 2026-12-20).
+
+**Where it stops for you** (auto mode, the default). Agents work inside their worktree without asking. pelhaim raises an alert when:
+
+- an agent asks a question;
+- an agent needs a permission your `[approval]` rules say to ask about (Claude only, and only when an in-worktree class is set to `ask`; see the accepted risk under Guarantees);
+- a step flagged `decision`, `merge`, `prod` or `security`, or with a manual check, passes its checks and waits for your sign-off (`[1] Sign off`, `[R] Reject with note`; a security sign-off is answered at the Mac only);
+- a merge conflict stops a worktree from being prepared;
+- an agent ends its turn without declaring the step complete (`[1] Mark complete`, `[N] Nudge…`);
+- a chain of steps is done and its pull requests are ready to push (`[1] Approve`, `[N] Not now`).
+
+Every answered question, sign-off, plan approval and pull-request approval is logged as a decision. From the inset you can take an agent over in a terminal (`T`: the terminal resumes the same session and pelhaim stops driving it), stop it (`S`), retry a failed station (`R`) or open its worktree (`O`).
+
+**Git.** pelhaim never merges, never commits to or merges into the project's `base_branch`, never pushes it, and never runs `gh pr merge`. When every step of a chain is done, pelhaim fills in the pull requests (commits, diffstat) and raises one approval for the stack. Only after you approve does it run `git push` for those branches and `gh pr create`, each pull request based on its predecessor's branch; a stack whose base branch has no pull request yet waits for it. Nothing retries on its own: a failed push puts the approval back in the tray. Worktrees and branches are never removed.
 
 ## Config
 
@@ -103,20 +133,68 @@ max_stations = 5           # stations shown per line (1–20)
 auto_projects = true       # place untagged sessions by their repo; draw lines for unknown repos and tags
 ```
 
-Sections for later milestones (`[launch]`, `[direct]`, `[approval]`, `[project_overrides]`, `[git]`) are rejected with the milestone that brings them.
+Launch keys (all optional; the values shown are the defaults unless marked):
+
+```toml
+mode = ["observe", "launch"]
+
+[[project]]
+slug = "safeascent"
+name = "SafeAscent"
+path = "~/Developer/SafeAscent"  # required to plan or launch
+base_branch = "main"
+check = ["cargo", "test"]        # example (default: none); runs when a step has no command check
+check_env = []                   # extra env vars checks may see (they get a scrubbed env)
+park_when_blocked = false        # let agents park a design question and keep working
+
+[launch]
+claude_bin = "claude"
+codex_bin = "codex"
+max_concurrent = 4
+max_check_attempts = 3
+check_timeout = "20m"
+planner_timeout = "10m"          # a planner still drafting after this is killed and fails
+# max_budget_usd = 2.5           # passed to claude --max-budget-usd
+takeover_terminal = ["open", "-a", "Terminal"]
+
+[approval]                       # allow | ask | deny, per risk class
+read_only = "allow"
+worktree_write = "allow"
+worktree_exec = "allow"
+git_train_branch = "allow"
+outside_worktree = "ask"
+network = "ask"
+secrets = "ask"
+destructive = "ask"
+
+[project_overrides.safeascent.approval]
+destructive = "allow"            # example: loosening outside_worktree, secrets or destructive draws a red ! on the line label
+
+[git]
+branch_prefix = "pelhaim/"
+# worktree_root = "~/.local/share/pelhaim/worktrees"
+remove_worktrees = false         # parsed, but nothing acts on it yet
+```
+
+`[direct]` and a `direct` mode are rejected until M3. There is no key for any permission-bypass flag.
 
 ## Install and run
 
 You need Rust; the exact toolchain is pinned in `rust-toolchain.toml` and `rustup` installs it on first build.
 
 ```sh
-cargo run --release -p pelhaim -- observe     # open the board (the bare `pelhaim` does the same in M1)
-cargo run --release -p pelhaim -- doctor      # CLI versions vs tested, config, data dir, log, keep-awake, GPU
+cargo run --release -p pelhaim -- observe     # open the board, observe only
+cargo run --release -p pelhaim                # open the board; with launch on (the default) also start the orchestrator
+cargo run --release -p pelhaim -- plan --project <slug> "goal"
+cargo run --release -p pelhaim -- launch --project <slug> [--tool codex] [--estimate 2h] "prompt"
+cargo run --release -p pelhaim -- doctor      # CLI versions and launch flags, Codex resume keys, gh auth, project repos, config, data dir, log, keep-awake, GPU
 cargo run --release -p pelhaim -- decisions   # logged decisions, newest first; --open lists open ones
 cargo run --release -p pelhaim -- --headless --dump-scene out.json   # catch up once, write the scene, exit
 ```
 
-Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`.
+Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`, and for launch `worktrees/`, `plans/` (plan files for editing), `launch/` (each train's MCP config and schema file) and `terminal/` (take-over and editor scripts).
+
+This build stores plans and stations at database schema 3. Its first run migrates the database; an older pelhaim (schema 2), such as a previously installed app, then refuses to open it.
 
 Run the tests with `cargo test --workspace`.
 
@@ -127,7 +205,7 @@ scripts/bundle-macos.sh             # builds target/pelhaim.app (release binary,
 scripts/bundle-macos.sh --install   # also copies it to ~/Applications
 ```
 
-The app opens `pelhaim observe`. It is signed ad hoc, not notarised, so it is for the machine that built it.
+The app opens `pelhaim observe`, so it never launches agents. It is signed ad hoc, not notarised, so it is for the machine that built it.
 
 ### App icon
 
@@ -148,13 +226,16 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | `0` / `F` | Fit the whole board / the selection. |
 | `⌘=` / `⌘-`, pinch, scroll | Zoom and pan. |
 | `⌘↑` | Toggle the radio log. |
-| `/` | Focus the console: `/goto <train>`, `/decisions`, `/decisions export`, `/mode`, `/help`. |
+| `/` | Focus the console: `/goto <train>`, `/decisions`, `/decisions export`, `/mode`, `/plan <project> <goal>`, `@<train> <text>` (send to a launched agent), `/help`. |
+| `T` / `S` / `R` / `O` in the inset | For a launched agent: take over in a terminal (`Shift-T` forces it mid-turn), stop, retry the station, open the worktree in a terminal. |
 
 ## Guarantees
 
-- **Read-only observe.** pelhaim only opens session files under `~/.claude` and `~/.codex` for reading. It never writes, renames, creates or deletes anything there, and never types into or signals a session. You answer questions in the session's own terminal.
-- **Privacy.** No transcript text is copied to disk or logged: the database holds your assignments, dismissals and decisions, and the log holds ids, counts and states. There is no telemetry and no network code.
-- **Decision log.** `DECISION-LOG.md` is written only when you click `[Log decision]`, by inserting one entry (atomic rename, previous version kept as `DECISION-LOG.md.pelhaim-bak`).
+- **Read-only observe.** pelhaim only opens session files under `~/.claude` and `~/.codex` for reading. It never writes, renames, creates or deletes anything there, and never types into or signals a session it did not start. You answer observed sessions' questions in their own terminal.
+- **Privacy.** No transcript text is copied to disk or logged: the database holds your assignments, dismissals, decisions, and approved plans with their stations, and the log holds ids, counts and states. There is no telemetry. pelhaim itself reaches the network only through `git push` and `gh pr create` after you approve a pull request, and through doctor's `gh auth status` and `codex doctor`; the agents it launches reach their own services, as they do when you run them.
+- **No permission bypass.** pelhaim never passes `--dangerously-skip-permissions`, `bypassPermissions` or `--dangerously-bypass-approvals-and-sandbox`, and has no config key for them.
+- **Claude auto mode is an accepted risk** (owner decision 2026-11-24, spec §10.1 R17). Launched Claude agents run with `--permission-mode auto` by default. Auto mode does **not** ask before network reads (for example `curl` of a web page), writes outside the agent's worktree, or `git remote add`. So for Claude, `network = "ask"` and `outside_worktree = "ask"` are **not enforced**: those actions happen without an alert. `git push`, `git merge`, `gh pr …` (which includes `gh pr merge`) and `gh api` stay hard-denied to the agent, and pelhaim pushes and opens pull requests only after you approve the alert. Codex agents run in Codex's workspace-write sandbox, which keeps network off unless `network = "allow"`. `pelhaim doctor` prints this note on every run.
+- **Decision log.** In observe mode `DECISION-LOG.md` is written only when you click `[Log decision]`, by inserting one entry (atomic rename, previous version kept as `DECISION-LOG.md.pelhaim-bak`). In launch mode the decisions pelhaim records itself (plan approvals, answered questions, sign-offs, pull-request approvals, parked defaults, and your confirmation or override of a parked default, as a new dated entry that leaves the parked one as it was) are also inserted as soon as they are recorded, the same way, with no click (owner decision 2026-12-20), unless `[decision_log].write = "off"`.
 
 ## Keep-awake
 

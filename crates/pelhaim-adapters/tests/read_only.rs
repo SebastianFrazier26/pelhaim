@@ -116,6 +116,10 @@ fn observe_sources_contain_no_write_calls() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     sources(&src, &mut files);
+    // Launch mode (M2) owns its child processes and writes their stdin and MCP config by
+    // design; it never opens a session file. Everything else stays under the scan.
+    let launch = src.join("launch");
+    files.retain(|f| !f.starts_with(&launch));
     for must in [
         "lib.rs",
         "adapter.rs",

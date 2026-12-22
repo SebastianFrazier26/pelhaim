@@ -173,7 +173,10 @@ fn owner_kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::Answered { .. } => "Answered",
         OwnerEvent::DecisionLogged(_) => "DecisionLogged",
         OwnerEvent::DecisionExported { .. } => "DecisionExported",
+        OwnerEvent::DefaultAnswered { .. } => "DefaultAnswered",
         OwnerEvent::StationTimed(_) => "StationTimed",
+        OwnerEvent::PlanSaved(_) => "PlanSaved",
+        OwnerEvent::StationChanged { .. } => "StationChanged",
     }
 }
 

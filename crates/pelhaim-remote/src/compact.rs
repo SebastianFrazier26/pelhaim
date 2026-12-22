@@ -24,7 +24,8 @@ pub struct CompactLine {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct CompactTrain {
     pub number: String,
-    /// `working`, `idle`, `waiting`, `failed`, `done` or `stalled`.
+    /// `working`, `idle`, `waiting`, `failed`, `done`, `stalled`, `checking`, `signoff`
+    /// or `detached`.
     pub state: String,
     /// `station N`, counting from 1.
     pub station: String,
@@ -89,10 +90,13 @@ fn compact_train(t: &Train) -> CompactTrain {
         TrainState::Failed(_) => "failed",
         TrainState::Done => "done",
         TrainState::Stalled => "stalled",
+        TrainState::Checking => "checking",
+        TrainState::DoneAwaitingSignoff(_) => "signoff",
+        TrainState::Detached => "detached",
     };
     let tool = match t.runtime {
-        RuntimeRef::ObservedClaude { .. } => "claude",
-        RuntimeRef::ObservedCodex { .. } => "codex",
+        RuntimeRef::ObservedClaude { .. } | RuntimeRef::LaunchedClaude { .. } => "claude",
+        RuntimeRef::ObservedCodex { .. } | RuntimeRef::LaunchedCodex { .. } => "codex",
     };
     let kind = if t.parent.is_some() {
         "subagent"
@@ -288,5 +292,59 @@ mod tests {
         assert_eq!(compact(&e.snapshot()).open_alerts.len(), 1);
         answered(&mut e, &k, "toolu_q", "a", t("10:00:10"));
         assert!(compact(&e.snapshot()).open_alerts.is_empty());
+    }
+
+    /// A plan's own track has no train, so it adds none; an agent awaiting sign-off
+    /// reads `signoff`, and its launched runtime still names the tool.
+    #[test]
+    fn planned_stations_and_m2_states() {
+        use pelhaim_core::{
+            Answer, Choice, Command, Effect, Input, Job, OrchEvent, Origin, RefSnapshot,
+            RestoredState, SignoffFlag,
+        };
+        let mut e = Engine::new(launch_cfg(&["proj"]), RestoredState::default());
+        tick(&mut e, t("09:00:00"));
+        let fx = e.apply(Input::Command(Command::PlanGoal {
+            project: "proj".into(),
+            goal: "Ship it".into(),
+            at: t("09:00:00"),
+        }));
+        let Some(Effect::Job(Job::Plan(req))) =
+            fx.into_iter().find(|f| matches!(f, Effect::Job(_)))
+        else {
+            panic!("no plan job");
+        };
+        let mut steps = plan4();
+        steps[0].signoff = vec![SignoffFlag::Decision];
+        e.apply(Input::Orch(OrchEvent::PlanDrafted { req: req.id, steps }));
+        let board = compact(&e.snapshot());
+        let proj = board.lines.iter().find(|l| l.name == "PROJ").unwrap();
+        assert!(proj.trains.is_empty());
+
+        let alert = e.snapshot().alerts[0].id.clone();
+        let answer = Answer {
+            alert_id: alert,
+            choice: Choice::Options(vec![0]),
+            origin: Origin::Local,
+        };
+        e.answer(answer, t("09:01:00"));
+        let a = e
+            .snapshot()
+            .stations
+            .values()
+            .find(|s| s.title == "Lay the groundwork")
+            .unwrap()
+            .id;
+        e.apply(Input::Orch(OrchEvent::WorktreeReady {
+            station: a,
+            path: PathBuf::from("/wt/proj/a"),
+            refs: RefSnapshot::default(),
+        }));
+        finish_station(&mut e, a, t("10:00:00"));
+        let board = compact(&e.snapshot());
+        let proj = board.lines.iter().find(|l| l.name == "PROJ").unwrap();
+        assert_eq!(proj.trains.len(), 1);
+        assert_eq!(proj.trains[0].state, "signoff");
+        assert_eq!(proj.trains[0].label, "claude session");
     }
 }

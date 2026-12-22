@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use pelhaim_core::{Tool, parse_estimate};
 
-/// The M1 subset of spec §6.7: `plan` and `launch` arrive with Launch mode (M2).
+/// Spec §6.7.
 #[derive(Debug, Parser)]
 #[command(name = "pelhaim", version, about)]
 pub struct Cli {
@@ -21,8 +22,25 @@ pub struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Cmd {
-    /// Open the board in observe mode (the only mode in M1).
+    /// Open the board in observe mode only, even if the config enables launch.
     Observe,
+    /// Open the board and have a read-only Claude planner draft a plan for GOAL.
+    Plan {
+        #[arg(long)]
+        project: String,
+        goal: String,
+    },
+    /// Open the board and run one train on PROMPT, with no plan.
+    Launch {
+        #[arg(long)]
+        project: String,
+        #[arg(long, value_enum, default_value = "claude")]
+        tool: ToolArg,
+        /// Agent time, in marker syntax (e.g. 2h30m); no estimate means no clock.
+        #[arg(long, value_parser = parse_estimate_arg)]
+        estimate: Option<u32>,
+        prompt: String,
+    },
     /// Check CLI versions, config, data dir, decision log, keep-awake and GPU.
     Doctor,
     /// Print logged decisions, newest first.
@@ -31,6 +49,34 @@ pub enum Cmd {
         #[arg(long)]
         open: bool,
     },
+    /// Serve the `step_complete` MCP tool over stdio for one launched train (spawned by pelhaim).
+    #[command(hide = true)]
+    McpStep {
+        #[arg(long)]
+        station: String,
+        #[arg(long)]
+        park: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ToolArg {
+    Claude,
+    Codex,
+}
+
+impl From<ToolArg> for Tool {
+    fn from(t: ToolArg) -> Tool {
+        match t {
+            ToolArg::Claude => Tool::Claude,
+            ToolArg::Codex => Tool::Codex,
+        }
+    }
+}
+
+/// F28: the same syntax as a milestone marker's estimate.
+pub fn parse_estimate_arg(s: &str) -> Result<u32, String> {
+    parse_estimate(s).ok_or_else(|| format!("{s:?} is not an estimate like 45m, 2h or 2h30m"))
 }
 
 #[cfg(test)]
@@ -50,5 +96,15 @@ mod tests {
         assert!(Cli::try_parse_from(["pelhaim", "--dump-scene", "o.json"]).is_err());
         assert!(Cli::try_parse_from(["pelhaim", "--headless"]).is_err());
         assert!(Cli::try_parse_from(["pelhaim", "launch"]).is_err());
+        assert!(Cli::try_parse_from(["pelhaim", "launch", "--project", "p"]).is_err());
+        let c = Cli::try_parse_from(["pelhaim", "mcp-step", "--station", "s1", "--park"]).unwrap();
+        assert_eq!(
+            c.command,
+            Some(Cmd::McpStep {
+                station: "s1".into(),
+                park: true
+            })
+        );
+        assert!(Cli::try_parse_from(["pelhaim", "mcp-step"]).is_err());
     }
 }

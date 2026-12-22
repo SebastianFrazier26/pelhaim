@@ -1,5 +1,6 @@
 use pelhaim_core::{TagResolution, Train, TrainId, format_train_number};
 
+use super::fold::LineTrain;
 use super::lines::LineGeom;
 use super::{Ctx, Hit, Layout, Scene};
 use crate::display::{P, Prim, R};
@@ -12,29 +13,41 @@ const DIGIT_PX: f32 = 1.0;
 const UNDERLINE_GAP: f32 = 1.6;
 const HIT_PAD: f32 = 3.0;
 
-fn body_w(number: u16) -> f32 {
-    let digits = format_train_number(number).chars().count() as f32;
-    TAG_PAD + digits * advance(Cut::C5x7, DIGIT_PX)
+/// The tag's text: the lead's number, then `×N` with more than one launched agent in
+/// flight and `✓` while any agent is Checking.
+pub fn tag_text(lt: &LineTrain) -> String {
+    let mut s = format_train_number(lt.number);
+    if lt.running > 1 {
+        s.push_str(&format!("×{}", lt.running));
+    }
+    if lt.checking {
+        s.push('✓');
+    }
+    s
+}
+
+fn body_w(text: &str) -> f32 {
+    TAG_PAD + text.chars().count() as f32 * advance(Cut::C5x7, DIGIT_PX)
 }
 
 /// The tag of the line train that folds in `train`, whichever member it is: body plus
 /// arrowhead in board units, its tip at the head. A train on a folded line gets an empty
 /// rect at the origin, which no hit test matches.
 pub fn tag_rect(layout: &Layout, train: &Train) -> R {
-    layout.geom_of(train.id).map_or(
-        R {
+    layout
+        .geom_of(train.id)
+        .and_then(|g| Some(tag_rect_in(g, g.train.as_ref()?)))
+        .unwrap_or(R {
             x: 0.0,
             y: 0.0,
             w: 0.0,
             h: 0.0,
-        },
-        tag_rect_in,
-    )
+        })
 }
 
-pub(crate) fn tag_rect_in(g: &LineGeom) -> R {
+pub(crate) fn tag_rect_in(g: &LineGeom, lt: &LineTrain) -> R {
     let (x, y) = g.head();
-    let tw = body_w(g.train.number) + ARROW_W;
+    let tw = body_w(&tag_text(lt)) + ARROW_W;
     R {
         x: x - tw,
         y: y - TAG_H / 2.0,
@@ -46,10 +59,11 @@ pub(crate) fn tag_rect_in(g: &LineGeom) -> R {
 pub(super) fn draw(out: &mut Scene, cx: &Ctx, selected: Option<TrainId>) {
     let p = &cx.paint.p;
     for g in &cx.layout.geoms {
-        let lt = &g.train;
-        let r = tag_rect_in(g);
+        let Some(lt) = &g.train else { continue };
+        let r = tag_rect_in(g, lt);
         let color = cx.paint.state(lt.state(cx.snap));
-        let bw = body_w(lt.number);
+        let text = tag_text(lt);
+        let bw = body_w(&text);
         let ring = R {
             x: r.x - 1.0,
             y: r.y - 1.0,
@@ -83,7 +97,7 @@ pub(super) fn draw(out: &mut Scene, cx: &Ctx, selected: Option<TrainId>) {
         draw_text(
             &mut out.list,
             cx.v,
-            &format_train_number(lt.number),
+            &text,
             r.x + 2.0,
             r.y + 1.0,
             Cut::C5x7,
@@ -114,8 +128,10 @@ pub(super) fn draw(out: &mut Scene, cx: &Ctx, selected: Option<TrainId>) {
         out.hits.push((cx.v.rect(hit), Hit::Train(lt.lead)));
     }
 
-    if let Some(g) = selected.and_then(|id| cx.layout.geom_of(id)) {
-        let r = tag_rect_in(g);
+    if let Some(g) = selected.and_then(|id| cx.layout.geom_of(id))
+        && let Some(lt) = &g.train
+    {
+        let r = tag_rect_in(g, lt);
         let sel = R {
             x: r.x - 4.0,
             y: r.y - 3.5,

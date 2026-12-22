@@ -2,11 +2,12 @@ use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use pelhaim_core::{
-    AlertId, AssignTarget, Decision, OwnerEvent, RestoredState, SessionKey, StationTiming, Ts,
+    AlertId, AssignTarget, Decision, OwnerEvent, RestoredPlan, RestoredState, RestoredStation,
+    SavedPlan, SessionKey, StationTiming, Ts, Who,
 };
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 // The unique index keeps decision logging idempotent across restarts: the
 // engine forgets which alerts it logged, and may log one again under a new id.
@@ -25,6 +26,13 @@ CREATE TABLE station_timings(sample_key TEXT PRIMARY KEY, project TEXT, estimate
 PRAGMA user_version = 2;
 ";
 
+// F5. Each row is the latest save, as JSON; the events table keeps the history.
+const SCHEMA_V3: &str = "
+CREATE TABLE plans(id INTEGER PRIMARY KEY, project TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE stations(plan_id INTEGER NOT NULL, step TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(plan_id, step));
+PRAGMA user_version = 3;
+";
+
 #[derive(Debug)]
 pub enum StoreError {
     Io(std::io::Error),
@@ -32,6 +40,8 @@ pub enum StoreError {
     Json(serde_json::Error),
     Timestamp(chrono::ParseError),
     NewerSchema(i64),
+    /// A read-only open found an older schema; only a board run upgrades it.
+    NeedsUpgrade(i64),
 }
 
 impl std::fmt::Display for StoreError {
@@ -45,6 +55,12 @@ impl std::fmt::Display for StoreError {
                 f,
                 "the store has schema version {v}, newer than this pelhaim ({SCHEMA_VERSION})"
             ),
+            StoreError::NeedsUpgrade(v) => write!(
+                f,
+                "the store has schema version {v} and needs an upgrade to {SCHEMA_VERSION}; \
+                 this command only reads it. Start the board once to upgrade (a backup of the \
+                 old file is kept beside it)"
+            ),
         }
     }
 }
@@ -56,7 +72,7 @@ impl std::error::Error for StoreError {
             StoreError::Sqlite(e) => Some(e),
             StoreError::Json(e) => Some(e),
             StoreError::Timestamp(e) => Some(e),
-            StoreError::NewerSchema(_) => None,
+            StoreError::NewerSchema(_) | StoreError::NeedsUpgrade(_) => None,
         }
     }
 }
@@ -87,6 +103,35 @@ impl From<chrono::ParseError> for StoreError {
 
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Review finding G (2026-12-21): the data folder holds decisions, alert text and plans, so
+/// folders pelhaim creates are the owner's only (0700). An existing folder is left as it is.
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Creates `path` 0600 if missing, and narrows it to 0600 if it exists.
+pub fn private_file(path: &Path) -> std::io::Result<()> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?;
+    restrict(path)
+}
+
+fn restrict(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if path.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// Owner events plus their projections. Observe-derived state is never
 /// stored; it is rebuilt from the session files on disk.
 pub struct Store {
@@ -96,14 +141,40 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            private_dir(parent)?;
         }
+        private_file(path)?;
         let mut conn = Connection::open(path)?;
         // WAL lets `pelhaim decisions` or `--headless` read while the board writes;
         // the timeout is set explicitly because rusqlite's 5 s default may change.
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+        backup_before_upgrade(&conn, path)?;
         migrate(&mut conn)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            restrict(Path::new(&p))?;
+        }
+        Ok(Store { conn })
+    }
+
+    /// Review finding C (2026-12-21): for commands that only read (`pelhaim decisions`,
+    /// `--headless`). Never creates, writes or upgrades the file; an older schema is
+    /// `NeedsUpgrade`.
+    pub fn open_read_only(path: &Path) -> Result<Store, StoreError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema(version));
+        }
+        if version < SCHEMA_VERSION {
+            return Err(StoreError::NeedsUpgrade(version));
+        }
         Ok(Store { conn })
     }
 
@@ -160,7 +231,39 @@ impl Store {
             tray,
             decisions,
             timings,
+            plans: self.load_plans()?,
         })
+    }
+
+    fn load_plans(&self) -> Result<Vec<RestoredPlan>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT json FROM plans ORDER BY id")?;
+        let saved: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM stations WHERE plan_id = ?1 ORDER BY rowid")?;
+        let mut plans = Vec::new();
+        for json in saved {
+            let SavedPlan {
+                plan,
+                approved_at,
+                prs_opened,
+                prs_declined,
+            } = serde_json::from_str(&json)?;
+            let stations = stmt
+                .query_map(params![plan.id.0], |r| r.get::<_, String>(0))?
+                .map(|j| Ok(serde_json::from_str::<RestoredStation>(&j?)?))
+                .collect::<Result<_, StoreError>>()?;
+            plans.push(RestoredPlan {
+                plan,
+                approved_at,
+                stations,
+                prs_opened,
+                prs_declined,
+            });
+        }
+        Ok(plans)
     }
 
     /// Newest first.
@@ -175,7 +278,8 @@ impl Store {
     pub fn rebuild_projections(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
-            "DELETE FROM assignments; DELETE FROM tray; DELETE FROM decisions; DELETE FROM station_timings;",
+            "DELETE FROM assignments; DELETE FROM tray; DELETE FROM decisions; DELETE FROM station_timings;
+             DELETE FROM plans; DELETE FROM stations;",
         )?;
         let events = {
             let mut stmt = tx.prepare("SELECT ts, payload_json FROM events ORDER BY id")?;
@@ -203,6 +307,48 @@ impl Store {
     }
 }
 
+/// `<db>.schema<N>.bak`, the file as it was before an upgrade from schema N.
+pub fn backup_path(db: &Path, version: i64) -> std::path::PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(format!(".schema{version}.bak"));
+    p.into()
+}
+
+/// `pelhaim.db.schema<N>.bak`, or with an existing one `pelhaim.db.schema<N>.2.bak` and so on:
+/// the first free name.
+pub fn new_backup_path(db: &Path, version: i64) -> std::path::PathBuf {
+    let first = backup_path(db, version);
+    if !first.exists() {
+        return first;
+    }
+    (2..)
+        .map(|n| {
+            let mut p = db.as_os_str().to_owned();
+            p.push(format!(".schema{version}.{n}.bak"));
+            std::path::PathBuf::from(p)
+        })
+        .find(|p| !p.exists())
+        .expect("a free backup name")
+}
+
+/// Review finding C (2026-12-21): an older pelhaim refuses a database this one upgraded, so
+/// the old file is copied first (`VACUUM INTO` includes what is still in the WAL). An
+/// existing backup is never overwritten, and never stands in for a new one: after a
+/// rollback it would be stale (re-review 2026-12-21).
+fn backup_before_upgrade(conn: &Connection, db: &Path) -> Result<(), StoreError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(1..SCHEMA_VERSION).contains(&version) {
+        return Ok(());
+    }
+    let bak = new_backup_path(db, version);
+    let target = bak
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("backup path is not UTF-8"))?;
+    conn.execute("VACUUM INTO ?1", [target])?;
+    restrict(&bak)?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version > SCHEMA_VERSION {
@@ -216,6 +362,11 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if version < 2 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V2)?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V3)?;
         tx.commit()?;
     }
     Ok(())
@@ -254,6 +405,65 @@ fn project(tx: &Transaction<'_>, ev: &OwnerEvent, at: Ts) -> Result<(), StoreErr
                 params![id.0],
             )?;
         }
+        // Only `who`: the title feeds the log entry's marker hash, so a changed title would
+        // make a replayed export write the entry a second time.
+        OwnerEvent::DefaultAnswered {
+            original,
+            confirmed: true,
+        } => {
+            tx.execute(
+                "UPDATE decisions SET json = json_set(json, '$.who', ?2) WHERE id = ?1",
+                params![
+                    original.0,
+                    serde_json::to_value(Who::AgentDefaultOwnerConfirmed)?
+                        .as_str()
+                        .unwrap_or_default()
+                ],
+            )?;
+        }
+        OwnerEvent::DefaultAnswered {
+            confirmed: false, ..
+        } => {}
+        OwnerEvent::PlanSaved(p) => {
+            tx.execute(
+                "INSERT INTO plans(id, project, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET project = excluded.project, json = excluded.json",
+                params![p.plan.id.0, p.plan.project, serde_json::to_string(p)?],
+            )?;
+        }
+        OwnerEvent::StationChanged {
+            plan,
+            step,
+            status,
+            branch,
+            base,
+            session,
+            worktree,
+            attempts,
+            train_number,
+            refs,
+            conflict,
+            taken_over,
+        } => {
+            let row = RestoredStation {
+                step: step.clone(),
+                status: *status,
+                branch: branch.clone(),
+                base: base.clone(),
+                session: session.clone(),
+                worktree: worktree.clone(),
+                attempts: *attempts,
+                train_number: *train_number,
+                refs: refs.clone(),
+                conflict: *conflict,
+                taken_over: *taken_over,
+            };
+            tx.execute(
+                "INSERT INTO stations(plan_id, step, json) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(plan_id, step) DO UPDATE SET json = excluded.json",
+                params![plan.0, step, serde_json::to_string(&row)?],
+            )?;
+        }
         OwnerEvent::StationTimed(t) => {
             tx.execute(
                 "INSERT OR IGNORE INTO station_timings(sample_key, project, estimate_secs, actual_secs, at)
@@ -273,7 +483,10 @@ fn kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::Answered { .. } => "Answered",
         OwnerEvent::DecisionLogged(_) => "DecisionLogged",
         OwnerEvent::DecisionExported { .. } => "DecisionExported",
+        OwnerEvent::DefaultAnswered { .. } => "DefaultAnswered",
         OwnerEvent::StationTimed(_) => "StationTimed",
+        OwnerEvent::PlanSaved(_) => "PlanSaved",
+        OwnerEvent::StationChanged { .. } => "StationChanged",
     }
 }
 

@@ -727,3 +727,636 @@ fn multi_select_question_renders_single_click_rows() {
         ]
     );
 }
+
+// ---- M2 popups (Task 16) ----
+
+mod m2 {
+    use std::path::PathBuf;
+
+    use pelhaim_core::testkit::{self, launch_cfg, plan4};
+    use pelhaim_core::{
+        AlertId, Answer, Choice, Command, Effect, Engine, Input, Job, OrchEvent, Origin, PlanStep,
+        RefSnapshot, RestoredState, Snapshot, StationId, Ts,
+    };
+
+    pub fn t(hms: &str) -> Ts {
+        pelhaim_core::testkit::ts(&format!("2026-12-17T{hms}Z"))
+    }
+
+    pub fn drafted(steps: Vec<PlanStep>) -> (Engine, AlertId) {
+        let mut e = Engine::new(launch_cfg(&["proj"]), RestoredState::default());
+        testkit::tick(&mut e, t("09:00:00"));
+        let fx = e.apply(Input::Command(Command::PlanGoal {
+            project: "proj".into(),
+            goal: "Ship the parser".into(),
+            at: t("09:00:00"),
+        }));
+        let req = fx
+            .iter()
+            .find_map(|f| match f {
+                Effect::Job(Job::Plan(r)) => Some(r.id),
+                _ => None,
+            })
+            .unwrap();
+        e.apply(Input::Orch(OrchEvent::PlanDrafted { req, steps }));
+        let alert = e
+            .snapshot()
+            .alerts
+            .iter()
+            .find(|a| a.is_open())
+            .unwrap()
+            .id
+            .clone();
+        (e, alert)
+    }
+
+    pub fn plan4_draft() -> (Engine, AlertId) {
+        drafted(plan4())
+    }
+
+    pub fn approve(e: &mut Engine, alert: AlertId) {
+        e.answer(
+            Answer {
+                alert_id: alert,
+                choice: Choice::Options(vec![0]),
+                origin: Origin::Local,
+            },
+            t("09:05:00"),
+        );
+    }
+
+    pub fn station(s: &Snapshot, step: &str) -> StationId {
+        s.stations
+            .values()
+            .find(|st| st.plan.as_ref().is_some_and(|(_, id)| id == step))
+            .unwrap()
+            .id
+    }
+
+    pub fn ready(e: &mut Engine, step: &str) {
+        let station = station(&e.snapshot(), step);
+        e.apply(Input::Orch(OrchEvent::WorktreeReady {
+            station,
+            path: PathBuf::from(format!("/wt/proj/{step}")),
+            refs: RefSnapshot::default(),
+        }));
+    }
+
+    /// plan4 approved, `a` done, `c` (security) finished and waiting for sign-off.
+    pub fn awaiting_signoff() -> (Snapshot, AlertId) {
+        let (mut e, alert) = plan4_draft();
+        approve(&mut e, alert);
+        ready(&mut e, "a");
+        let a = station(&e.snapshot(), "a");
+        testkit::finish_station(&mut e, a, t("10:00:00"));
+        ready(&mut e, "c");
+        let c = station(&e.snapshot(), "c");
+        testkit::finish_station(&mut e, c, t("10:30:00"));
+        let s = e.snapshot();
+        let id = s
+            .alerts
+            .iter()
+            .find(|a| matches!(a.kind, pelhaim_core::AlertKind::Signoff { .. }) && a.is_open())
+            .unwrap()
+            .id
+            .clone();
+        (s, id)
+    }
+}
+
+fn plan_alert_kind_errors(snap: &mut Snapshot, id: &AlertId, errs: &[&str]) {
+    let a = snap.alerts.iter_mut().find(|a| &a.id == id).unwrap();
+    if let AlertKind::PlanReview { errors, .. } = &mut a.kind {
+        *errors = errs.iter().map(|s| s.to_string()).collect();
+    }
+}
+
+fn row_with<'a>(p: &'a popup::PopupPlan, prefix: &str) -> &'a popup::Row {
+    p.rows
+        .iter()
+        .find(|r| r.text().starts_with(prefix))
+        .unwrap_or_else(|| panic!("no row starting {prefix:?} in {:#?}", texts(p)))
+}
+
+#[test]
+fn plan_review_popup_rows_and_disabled_approve() {
+    let (e, alert) = m2::plan4_draft();
+    let mut snap = e.snapshot();
+    let view = with_popup(&alert.0);
+    let p = plan(&snap, &view);
+    assert_eq!(p.tab, "Plan");
+    let t = texts(&p);
+    assert_eq!(t[0], "PROJ / Ship the parser");
+    assert_eq!(t[1], "STATUS: WAITING ON YOU");
+    for id in ["a", "b", "c", "d"] {
+        assert!(
+            t.iter().any(|r| r.starts_with(&format!("☑ {id} "))),
+            "{id} row in {t:#?}"
+        );
+    }
+    let approve = row_with(&p, "[1] Approve & depart");
+    assert_eq!(approve.hit, Some(AlertButton::Option(0)));
+    assert_eq!(row_with(&p, "[E] Edit").hit, Some(AlertButton::Edit));
+    assert_eq!(
+        row_with(&p, "[2] Discard").hit,
+        Some(AlertButton::Option(1))
+    );
+    let b = alert_buttons(&popup_scene(&snap, &view));
+    assert!(b.contains(&AlertButton::Option(0)));
+    insta::assert_ron_snapshot!(popup_scene(&snap, &view).list);
+
+    // With errors: listed in `fail`, and Approve is drawn disabled with no hit.
+    plan_alert_kind_errors(
+        &mut snap,
+        &alert,
+        &["step \"b\": depends on unknown step \"z\""],
+    );
+    let p = plan(&snap, &view);
+    let pal = palette(PaletteKind::Matte);
+    let err = row_with(&p, "step \"b\": depends on unknown step");
+    assert_eq!(err.spans[0].color, pal.fail);
+    let approve = row_with(&p, "[1] Approve & depart");
+    assert_eq!(approve.hit, None);
+    assert_eq!(approve.spans[0].color, pal.done);
+    assert_eq!(
+        row_with(&p, "[2] Discard").hit,
+        Some(AlertButton::Option(1))
+    );
+    let b = alert_buttons(&popup_scene(&snap, &view));
+    assert!(!b.contains(&AlertButton::Option(0)), "{b:?}");
+    assert!(b.contains(&AlertButton::Option(1)));
+    assert!(b.contains(&AlertButton::Edit));
+
+    // Order: steps, footer, errors, then buttons.
+    let pos = |pre: &str| t_pos(&p, pre);
+    assert!(pos("☑ d ") < pos("plan ETA"));
+    assert!(pos("plan ETA") < pos("step \"b\""));
+    assert!(pos("step \"b\"") < pos("[1] Approve"));
+    assert!(pos("[1] Approve") < pos("[E] Edit"));
+    assert!(pos("[E] Edit") < pos("[2] Discard"));
+}
+
+fn t_pos(p: &popup::PopupPlan, prefix: &str) -> usize {
+    p.rows
+        .iter()
+        .position(|r| r.text().starts_with(prefix))
+        .unwrap_or_else(|| panic!("no row {prefix:?}"))
+}
+
+#[test]
+fn plan_review_shows_estimates_eta_footer_and_derived_marks() {
+    let (e, alert) = m2::plan4_draft();
+    let snap = e.snapshot();
+    let view = with_popup(&alert.0);
+    let t = texts(&plan(&snap, &view));
+    // Drafted at 09:00 UTC with factor 1: a 10:00, b 12:00, c 11:00, d 12:30.
+    assert!(
+        t.contains(&"☑ a Lay the groundwork  ~1h  ETA 10:00".to_string()),
+        "{t:#?}"
+    );
+    assert!(
+        t.contains(&"☑ b Build the parser  ~2h  ETA 12:00".to_string()),
+        "{t:#?}"
+    );
+    assert!(
+        t.contains(&"☑ c Harden the input checks  ~1h  ETA 11:00  [security*]".to_string()),
+        "{t:#?}"
+    );
+    assert!(
+        t.contains(
+            &"☑ d Wire the pieces together  ~30m  ETA 12:30  [manual: Try it by hand]".to_string()
+        ),
+        "{t:#?}"
+    );
+    assert!(t.contains(&"* added by pelhaim from the step's fields or keywords".to_string()));
+    assert!(
+        t.contains(&"plan ETA 12:30 (×1.0 learned)".to_string()),
+        "{t:#?}"
+    );
+
+    // A skipped step reads `☐ … skip`, with no clock; no derived flag means no legend.
+    let mut snap = snap;
+    let pv = snap.plans.values_mut().next().unwrap();
+    pv.plan.steps[1].skip = true;
+    pv.etas.remove("b");
+    pv.derived.clear();
+    let t = texts(&plan(&snap, &view));
+    assert!(
+        t.contains(&"☐ b Build the parser  skip".to_string()),
+        "{t:#?}"
+    );
+    assert!(!t.iter().any(|r| r.starts_with("* added by pelhaim")));
+}
+
+#[test]
+fn signoff_popup_checklist() {
+    let (mut snap, id) = m2::awaiting_signoff();
+    let a = snap.alerts.iter_mut().find(|a| a.id == id).unwrap();
+    assert_eq!(a.kind.tab(), "Sign-off");
+    if let AlertKind::Signoff {
+        checks,
+        diffstat,
+        manual,
+        summary,
+        ..
+    } = &mut a.kind
+    {
+        *summary = "Hardened the input checks.".into();
+        checks.push(pelhaim_core::CheckResult {
+            argv: vec!["cargo".into(), "clippy".into()],
+            passed: false,
+            exit: Some(1),
+            timed_out: false,
+            output_tail: "warning".into(),
+        });
+        *diffstat = " src/input.rs | 12 ++++++------\n 1 file changed".into();
+        *manual = vec!["Try it by hand".into()];
+    }
+    let view = with_popup(&id.0);
+    let p = plan(&snap, &view);
+    let pal = palette(PaletteKind::Matte);
+    let t = texts(&p);
+    assert!(
+        t.contains(&"Hardened the input checks.".to_string()),
+        "{t:#?}"
+    );
+    let ok = row_with(&p, "☑ cargo test");
+    assert_eq!(ok.spans[0].color, pal.work);
+    let bad = row_with(&p, "✕ cargo clippy");
+    assert_eq!(bad.spans[0].color, pal.fail);
+    assert!(
+        t.contains(&"src/input.rs | 12 ++++++------".to_string()),
+        "{t:#?}"
+    );
+    assert!(t.contains(&"1 file changed".to_string()));
+    assert!(t.contains(&"☐ Try it by hand".to_string()));
+    assert_eq!(
+        row_with(&p, "[1] Sign off").hit,
+        Some(AlertButton::Option(0))
+    );
+    assert_eq!(
+        row_with(&p, "[R] Reject with note").hit,
+        Some(AlertButton::Field)
+    );
+    assert!(pos_of(&t, "☑ cargo test") < pos_of(&t, "src/input.rs"));
+    assert!(pos_of(&t, "src/input.rs") < pos_of(&t, "☐ Try it by hand"));
+    assert!(pos_of(&t, "☐ Try it by hand") < pos_of(&t, "[1] Sign off"));
+    insta::assert_ron_snapshot!(popup_scene(&snap, &view).list);
+}
+
+fn pos_of(t: &[String], prefix: &str) -> usize {
+    t.iter().position(|r| r.starts_with(prefix)).unwrap()
+}
+
+fn launched_alert(id: &str, kind: AlertKind) -> Alert {
+    Alert {
+        answerable: true,
+        ..alert(id, kind, "2026-11-23T14:29:00Z", AlertState::Open)
+    }
+}
+
+#[test]
+fn stopped_without_send_has_no_text_field() {
+    let mut snap = sample_board();
+    snap.alerts.push(launched_alert(
+        "stopped:a",
+        AlertKind::Stopped {
+            summary: "Paused after the parser.".into(),
+            can_send: false,
+        },
+    ));
+    snap.alerts.push(launched_alert(
+        "stopped:b",
+        AlertKind::Stopped {
+            summary: "Paused after the parser.".into(),
+            can_send: true,
+        },
+    ));
+    let view = with_popup("stopped:a");
+    let p = plan(&snap, &view);
+    let t = texts(&p);
+    assert!(t.contains(&"Paused after the parser.".to_string()));
+    assert_eq!(
+        row_with(&p, "[1] Mark complete").hit,
+        Some(AlertButton::Option(0))
+    );
+    assert!(!t.iter().any(|r| r.starts_with("[N] Nudge")), "{t:#?}");
+    assert!(!alert_buttons(&popup_scene(&snap, &view)).contains(&AlertButton::Field));
+
+    let view = with_popup("stopped:b");
+    let p = plan(&snap, &view);
+    assert_eq!(row_with(&p, "[N] Nudge…").hit, Some(AlertButton::Field));
+}
+
+#[test]
+fn smaller_popups_show_their_fields_and_buttons() {
+    let mut snap = sample_board();
+    // The conflict's station must be Failed for `[1] Retry merge` to be offered.
+    let failed = *snap.stations.keys().next().unwrap();
+    snap.stations.get_mut(&failed).unwrap().status = pelhaim_core::StationStatus::Failed;
+    snap.alerts.push(launched_alert(
+        "perm",
+        AlertKind::Permission {
+            tool: "Bash".into(),
+            input_summary: "rm -rf target".into(),
+            request_id: "r1".into(),
+        },
+    ));
+    snap.alerts.push(launched_alert(
+        "conflict",
+        AlertKind::MergeConflict {
+            station: failed,
+            branch: "pelhaim/proj/d-1003".into(),
+            other: "pelhaim/proj/c-1002".into(),
+            files: vec!["src/lib.rs".into(), "src/main.rs".into()],
+        },
+    ));
+    snap.alerts.push(launched_alert(
+        "parked",
+        AlertKind::ParkedDefault {
+            question: "Reject or clamp?".into(),
+            default: "Reject".into(),
+            decision: pelhaim_core::DecisionId(4),
+        },
+    ));
+    snap.alerts.push(Alert {
+        answerable: false,
+        ..launched_alert(
+            "refs",
+            AlertKind::RefsMoved {
+                moved: vec!["refs/heads/main".into()],
+            },
+        )
+    });
+    snap.alerts.push(Alert {
+        answerable: false,
+        train: None,
+        ..launched_alert(
+            "git",
+            AlertKind::GitApproval {
+                prs: vec![pelhaim_core::PrSpec {
+                    branch: "pelhaim/proj/a-1001".into(),
+                    base: "main".into(),
+                    title: "proj: Lay the groundwork".into(),
+                    body: "body".into(),
+                    commits: vec!["abc123 Lay the groundwork".into()],
+                    diffstat: " 2 files changed".into(),
+                    head: String::new(),
+                    push_url: String::new(),
+                    open_pr: String::new(),
+                }],
+            },
+        )
+    });
+
+    let p = plan(&snap, &with_popup("perm"));
+    let t = texts(&p);
+    assert!(t.contains(&"Bash: rm -rf target".to_string()), "{t:#?}");
+    assert_eq!(row_with(&p, "[1] Yes").hit, Some(AlertButton::Option(0)));
+    assert_eq!(row_with(&p, "[2] No").hit, Some(AlertButton::Option(1)));
+    assert_eq!(
+        row_with(&p, "[3] Always for this train").hit,
+        Some(AlertButton::Option(2))
+    );
+
+    let p = plan(&snap, &with_popup("conflict"));
+    let t = texts(&p);
+    assert!(t.contains(&"src/lib.rs".to_string()) && t.contains(&"src/main.rs".to_string()));
+    assert_eq!(
+        row_with(&p, "[1] Retry merge").hit,
+        Some(AlertButton::Option(0))
+    );
+    assert_eq!(
+        row_with(&p, "[2] Open worktree in terminal").hit,
+        Some(AlertButton::Option(1))
+    );
+
+    let p = plan(&snap, &with_popup("parked"));
+    let t = texts(&p);
+    assert!(t.contains(&"Reject or clamp?".to_string()));
+    assert!(t.contains(&"Default: Reject".to_string()), "{t:#?}");
+    assert_eq!(
+        row_with(&p, "[1] Confirm").hit,
+        Some(AlertButton::Option(0))
+    );
+    assert_eq!(row_with(&p, "[O] Override…").hit, Some(AlertButton::Field));
+
+    let view = with_popup("refs");
+    let p = plan(&snap, &view);
+    assert!(texts(&p).contains(&"refs/heads/main".to_string()));
+    assert_eq!(
+        alert_buttons(&popup_scene(&snap, &view)),
+        [AlertButton::Close],
+        "dismiss only"
+    );
+
+    // Not answerable (e.g. pushing already): the GitApproval shows its PR, no Approve.
+    let view = with_popup("git");
+    let p = plan(&snap, &view);
+    let t = texts(&p);
+    assert!(
+        t.contains(&"pelhaim/proj/a-1001 -> main".to_string()),
+        "{t:#?}"
+    );
+    assert!(t.contains(&"abc123 Lay the groundwork".to_string()));
+    assert!(t.contains(&"2 files changed".to_string()));
+    assert_eq!(row_with(&p, "[1] Approve").hit, None);
+    assert_eq!(row_with(&p, "[2] Decline").hit, None);
+}
+
+#[test]
+fn failure_for_a_failed_station_offers_retry_station() {
+    let (mut e, review) = m2::plan4_draft();
+    m2::approve(&mut e, review);
+    let a = m2::station(&e.snapshot(), "a");
+    e.apply(pelhaim_core::Input::Orch(
+        pelhaim_core::OrchEvent::WorktreeFailed {
+            station: a,
+            reason: "branch exists".into(),
+        },
+    ));
+    let snap = e.snapshot();
+    let f = snap
+        .alerts
+        .iter()
+        .find(|x| matches!(x.kind, AlertKind::Failure { .. }) && x.is_open())
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(f.0, format!("station-failed:{}", a.0));
+    let p = plan(&snap, &with_popup(&f.0));
+    assert_eq!(
+        row_with(&p, "[R] Retry station").hit,
+        Some(AlertButton::RetryStation)
+    );
+
+    // An M1 failure (no station) has no Retry.
+    let mut snap = sample_board();
+    snap.alerts.push(alert(
+        "log-error:x",
+        AlertKind::Failure {
+            reason: "Decision not logged".into(),
+        },
+        "2026-11-23T14:29:00Z",
+        AlertState::Open,
+    ));
+    let p = plan(&snap, &with_popup("log-error:x"));
+    assert!(!texts(&p).iter().any(|r| r.contains("Retry station")));
+
+    // Owner, 2026-12-21: a failed fill or refs check offers a plain Retry.
+    for id in ["fill-failed:git:1:a", "verify-failed:3"] {
+        let mut snap = sample_board();
+        snap.alerts.push(alert(
+            id,
+            AlertKind::Failure {
+                reason: "fill pull requests failed: git log: timed out after 2m".into(),
+            },
+            "2026-11-23T14:29:00Z",
+            AlertState::Open,
+        ));
+        let p = plan(&snap, &with_popup(id));
+        assert_eq!(row_with(&p, "[R] Retry").hit, Some(AlertButton::RetryJob));
+        assert!(!texts(&p).iter().any(|r| r.contains("Retry station")));
+    }
+}
+
+#[test]
+fn agent_text_in_popups_is_bounded_and_sanitised() {
+    let mut snap = sample_board();
+    let long = format!("\x1b[31mred\x1b[0m {}", "x".repeat(500));
+    snap.alerts.push(launched_alert(
+        "perm-long",
+        AlertKind::Permission {
+            tool: "Bash".into(),
+            input_summary: long.clone(),
+            request_id: "r".into(),
+        },
+    ));
+    snap.alerts.push(launched_alert(
+        "stopped-long",
+        AlertKind::Stopped {
+            summary: (0..200).map(|i| format!("line {i}\n")).collect(),
+            can_send: false,
+        },
+    ));
+    for id in ["perm-long", "stopped-long"] {
+        let p = plan(&snap, &with_popup(id));
+        let width = if id == "perm-long" {
+            popup::wide_chars()
+        } else {
+            popup::body_chars()
+        };
+        for r in texts(&p) {
+            assert!(r.chars().count() <= width, "{r:?}");
+            assert!(!r.contains('\x1b'), "{r:?}");
+        }
+        assert!(p.rect.h <= OV.1 * popup::HEIGHT_CAP + 1.0, "{id}");
+        assert!(
+            texts(&p).iter().any(|r| r.starts_with("[1] ")),
+            "buttons survive the cap"
+        );
+    }
+}
+
+fn git_approval(body: &str) -> Alert {
+    launched_alert(
+        "git-long",
+        AlertKind::GitApproval {
+            prs: vec![pelhaim_core::PrSpec {
+                branch: "pelhaim/proj/a-1001".into(),
+                base: "main".into(),
+                title: "proj: Lay the groundwork".into(),
+                body: body.into(),
+                commits: vec!["abc1234 Lay the groundwork".into()],
+                diffstat: " 2 files changed, 9 insertions(+)".into(),
+                head: String::new(),
+                push_url: String::new(),
+                open_pr: String::new(),
+            }],
+        },
+    )
+}
+
+/// Review finding B (2026-12-21): what will be posted publicly is shown in full, paged.
+#[test]
+fn pr_approval_shows_title_and_every_body_line_by_paging() {
+    let mut snap = sample_board();
+    let body: String = (1..=60).map(|i| format!("body line {i}\n")).collect();
+    snap.alerts.push(Alert {
+        train: None,
+        ..git_approval(&body)
+    });
+    let mut view = with_popup("git-long");
+    let p = plan(&snap, &view);
+    let t = texts(&p);
+    assert!(
+        t.contains(&"Title: proj: Lay the groundwork".to_string()),
+        "{t:#?}"
+    );
+    assert!(t.iter().any(|r| r.starts_with("lines 1-")), "{t:#?}");
+    assert!(t.contains(&"body line 1".to_string()));
+    assert!(
+        !t.contains(&"body line 60".to_string()),
+        "paged, not all at once"
+    );
+    assert!(
+        t.iter().any(|r| r.starts_with("[1] Approve")),
+        "buttons stay"
+    );
+    assert!(p.rect.h <= OV.1 * popup::HEIGHT_CAP + 1.0);
+
+    let mut seen: std::collections::BTreeSet<String> = t.into_iter().collect();
+    for _ in 0..20 {
+        let ps = view.popup.as_mut().unwrap();
+        ps.scroll = (ps.scroll + 10).min(popup::paged_len(&snap, ps) - 1);
+        seen.extend(texts(&plan(&snap, &view)));
+    }
+    for i in 1..=60 {
+        assert!(
+            seen.contains(&format!("body line {i}")),
+            "line {i} never shown"
+        );
+    }
+    assert!(seen.contains("abc1234 Lay the groundwork"));
+    assert!(seen.iter().any(|r| r.ends_with("(end)")), "{seen:#?}");
+}
+
+#[test]
+fn a_short_pr_needs_no_paging() {
+    let mut snap = sample_board();
+    snap.alerts.push(Alert {
+        train: None,
+        ..git_approval("Short body.")
+    });
+    let t = texts(&plan(&snap, &with_popup("git-long")));
+    assert!(t.contains(&"Short body.".to_string()));
+    assert!(!t.iter().any(|r| r.starts_with("lines ")), "{t:#?}");
+}
+
+/// Review finding F (2026-12-21): a long command is shown whole, paged, never cut.
+#[test]
+fn permission_shows_the_whole_command() {
+    let mut snap = sample_board();
+    let cmd: String = (0..40).map(|i| format!("step{i} && ")).collect::<String>() + "TAIL_END";
+    snap.alerts.push(launched_alert(
+        "perm-whole",
+        AlertKind::Permission {
+            tool: "Bash".into(),
+            input_summary: cmd.clone(),
+            request_id: "r".into(),
+        },
+    ));
+    let mut view = with_popup("perm-whole");
+    let mut seen = String::new();
+    for _ in 0..10 {
+        for r in texts(&plan(&snap, &view)) {
+            if !r.starts_with("lines ") && !r.starts_with('[') {
+                seen.push_str(&r);
+                seen.push(' ');
+            }
+        }
+        let ps = view.popup.as_mut().unwrap();
+        ps.scroll = (ps.scroll + 10).min(popup::paged_len(&snap, ps).saturating_sub(1));
+    }
+    assert!(seen.contains("TAIL_END"), "{seen}");
+}
