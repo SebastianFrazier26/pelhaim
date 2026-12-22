@@ -457,6 +457,7 @@ impl Engine {
                 train,
                 session_alive,
             } => self.owner_stopped(train, session_alive),
+            OrchEvent::NothingToStop { train } => self.nothing_to_stop(train),
             OrchEvent::ProcessEnded { train } => self.process_ended(train),
             OrchEvent::WorktreeRemoved { plan, step } => self.worktree_removed(plan, &step),
             OrchEvent::WorktreeRemoveFailed { plan, step, reason } => {
@@ -1754,6 +1755,7 @@ impl Engine {
             stations,
             prs_opened,
             prs_declined,
+            pushed,
         } = rp;
         let id = plan.id;
         let derived = restored_derived(&plan);
@@ -1804,6 +1806,12 @@ impl Engine {
         }
         for key in prs_declined {
             ps.approvals.insert(key, Approval::declined());
+        }
+        for row in pushed.into_iter().filter(|r| r.plan == id) {
+            ps.approvals
+                .entry(row.alert_key.clone())
+                .or_insert_with(|| Approval::opened(Vec::new()))
+                .restore_pushed(row);
         }
         let on_line = matches!(
             ps.plan.status,

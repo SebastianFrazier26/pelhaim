@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use super::owner::{DECISION_TITLE_CHARS, DecisionRow};
-use super::{AlertEvent, Choice, Effect, Engine};
+use super::{AlertEvent, Choice, Effect, Engine, OwnerEvent, PushedHead};
 use crate::event::Ts;
 use crate::ids::{AlertId, PlanId, StationId, TrainId};
 use crate::milestone::estimate_secs_from_hours;
@@ -51,6 +51,22 @@ impl Approval {
         }
     }
 
+    /// Fills a restored stack's branch with what was pushed for it, so `pushed` sees the
+    /// commit and the PR again.
+    pub(super) fn restore_pushed(&mut self, row: PushedHead) {
+        let spec = match self.prs.iter_mut().find(|p| p.branch == row.branch) {
+            Some(p) => p,
+            None => {
+                let mut opened = Approval::opened(vec![row.branch.clone()]);
+                self.prs.append(&mut opened.prs);
+                self.prs.last_mut().expect("just pushed")
+            }
+        };
+        spec.head = row.head;
+        spec.push_url = row.push_url;
+        spec.open_pr = row.pr_url;
+    }
+
     /// A stack the owner declined before a restart: never asked for again.
     pub(super) fn declined() -> Approval {
         Approval {
@@ -78,7 +94,7 @@ fn asked_open_prs(a: &Approval) -> Vec<String> {
 }
 
 /// Per branch with an opened pull request: the commits pushed for it and the PR's URL
-/// (empty after a restart, which keeps only the branch names).
+/// (restored from `pushed_heads` after a restart; empty for a stack opened before schema 4).
 fn pushed(approvals: &BTreeMap<String, Approval>) -> BTreeMap<String, (BTreeSet<String>, String)> {
     let mut out: BTreeMap<String, (BTreeSet<String>, String)> = BTreeMap::new();
     for a in approvals
@@ -745,7 +761,7 @@ impl Engine {
             self.approval_mut(plan, key).state = ApprovalState::Opened;
             let mut text =
                 "pelhaim: nothing new to push; your branch is already pushed as it is.".to_string();
-            // After a restart the pull request's address is not known.
+            // A stack opened before schema 4 came back without its PR's address.
             if !urls.is_empty() {
                 text.push_str(&format!(" Its pull request: {}", urls.join(" ")));
             }
@@ -919,6 +935,23 @@ impl Engine {
         for (p, url) in approval.prs.iter_mut().zip(&urls) {
             p.open_pr = url.clone();
         }
+        let rows: Vec<PushedHead> = approval
+            .prs
+            .iter()
+            .map(|p| PushedHead {
+                plan,
+                alert_key: alert.0.clone(),
+                branch: p.branch.clone(),
+                head: p.head.clone(),
+                push_url: p.push_url.clone(),
+                pr_url: p.open_pr.clone(),
+            })
+            .collect();
+        let now = self.now;
+        self.effects.extend(
+            rows.into_iter()
+                .map(|r| Effect::Persist(OwnerEvent::BranchPushed(r), now)),
+        );
         self.tell_requester(
             &alert.0,
             format!(

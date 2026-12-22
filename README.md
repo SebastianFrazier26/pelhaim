@@ -194,7 +194,7 @@ cargo run --release -p pelhaim -- --headless --dump-scene out.json   # catch up 
 
 Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`, and for launch `worktrees/`, `plans/` (plan files for editing), `launch/` (each train's MCP config and schema file) and `terminal/` (take-over and editor scripts).
 
-This build stores plans and stations at database schema 3. Its first run migrates the database; an older pelhaim (schema 2), such as a previously installed app, then refuses to open it.
+This build stores plans, stations and pushed branch heads at database schema 4. Its first run backs up and migrates the database; an older pelhaim (schema 3 or earlier), such as a previously installed app, then refuses to open it.
 
 Run the tests with `cargo test --workspace`.
 

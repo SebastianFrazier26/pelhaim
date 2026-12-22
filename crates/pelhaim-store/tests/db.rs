@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use pelhaim_core::{
     AlertId, AssignTarget, Check, Choice, Decision, DecisionId, Origin, OwnerEvent, Plan, PlanId,
-    PlanStatus, PlanStep, RefSnapshot, RestoredPlan, RestoredState, RestoredStation, SavedPlan,
-    SessionKey, StationStatus, StationTiming, Tool, Ts, Who,
+    PlanStatus, PlanStep, PushedHead, RefSnapshot, RestoredPlan, RestoredState, RestoredStation,
+    SavedPlan, SessionKey, StationStatus, StationTiming, Tool, Ts, Who,
 };
 use pelhaim_store::Store;
 use rusqlite::Connection;
@@ -337,7 +337,7 @@ fn reopening_db_keeps_data_and_schema_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let kinds: Vec<String> = conn
         .prepare("SELECT kind FROM events ORDER BY id")
         .unwrap()
@@ -430,6 +430,12 @@ PRAGMA user_version = 1;
 const V2_SQL: &str = "
 CREATE TABLE station_timings(sample_key TEXT PRIMARY KEY, project TEXT, estimate_secs INTEGER NOT NULL, actual_secs INTEGER NOT NULL, at TEXT NOT NULL);
 PRAGMA user_version = 2;
+";
+
+const V3_SQL: &str = "
+CREATE TABLE plans(id INTEGER PRIMARY KEY, project TEXT NOT NULL, json TEXT NOT NULL);
+CREATE TABLE stations(plan_id INTEGER NOT NULL, step TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(plan_id, step));
+PRAGMA user_version = 3;
 ";
 
 fn user_version(path: &Path) -> i64 {
@@ -535,7 +541,7 @@ fn changed(plan: u32, s: &RestoredStation) -> OwnerEvent {
 }
 
 #[test]
-fn v1_database_migrates_to_v3() {
+fn v1_database_migrates_to_v4() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
@@ -544,7 +550,7 @@ fn v1_database_migrates_to_v3() {
         seed_v1_rows(&conn);
     }
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 3);
+    assert_eq!(user_version(&path), 4);
     let restored = s.load().unwrap();
     assert_eq!(
         restored.decisions,
@@ -567,7 +573,7 @@ fn v1_database_migrates_to_v3() {
 }
 
 #[test]
-fn v2_database_migrates_to_v3() {
+fn v2_database_migrates_to_v4() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
@@ -587,7 +593,7 @@ fn v2_database_migrates_to_v3() {
         }
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 3);
+    assert_eq!(user_version(&path), 4);
     let restored = s.load().unwrap();
     assert_eq!(
         restored.timings,
@@ -600,7 +606,7 @@ fn v2_database_migrates_to_v3() {
     assert_eq!(restored.assignments.len(), 1);
     assert_eq!(restored.tray.len(), 1);
     drop(s);
-    // Reopening a v3 store migrates nothing again.
+    // Reopening a v4 store migrates nothing again.
     let again = Store::open(&path).unwrap().load().unwrap();
     assert_eq!(again, restored);
     let events: i64 = Connection::open(&path)
@@ -681,6 +687,7 @@ fn plans_and_stations_round_trip() {
                 stations: Vec::new(),
                 prs_opened: BTreeMap::new(),
                 prs_declined: Vec::new(),
+                pushed: Vec::new(),
             },
             RestoredPlan {
                 plan: later.plan,
@@ -688,6 +695,7 @@ fn plans_and_stations_round_trip() {
                 stations: vec![a_active, b],
                 prs_opened: later.prs_opened,
                 prs_declined: later.prs_declined,
+                pushed: Vec::new(),
             },
         ]
     );
@@ -770,7 +778,7 @@ fn every_upgrade_keeps_its_own_backup_of_the_old_schema() {
     let bak = pelhaim_store::backup_path(&path, 2);
     assert_eq!(bak, dir.path().join("pelhaim.db.schema2.bak"));
     Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 3);
+    assert_eq!(user_version(&path), 4);
     assert_eq!(user_version(&bak), 2, "the backup is the old schema");
     let n: i64 = Connection::open(&bak)
         .unwrap()
@@ -859,4 +867,99 @@ fn data_folder_lock_is_exclusive_and_stale_files_are_taken_over() {
     std::fs::write(data.join(pelhaim_store::lock::LOCK_FILE), "999999").unwrap();
     let taken = pelhaim_store::lock_data_dir(&data).unwrap();
     assert_eq!(std::fs::read_to_string(taken.path()).unwrap(), pid);
+}
+
+fn pushed_head(plan: u32, key: &str, branch: &str, head: &str) -> PushedHead {
+    PushedHead {
+        plan: PlanId(plan),
+        alert_key: key.into(),
+        branch: branch.into(),
+        head: head.into(),
+        push_url: "https://github.com/o/r.git".into(),
+        pr_url: "https://github.com/o/r/pull/7".into(),
+    }
+}
+
+/// A v3 file as the previous pelhaim left it: a plan with an opened stack (branch names only).
+fn v3_file(path: &Path) -> SavedPlan {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(V1_SQL).unwrap();
+    conn.execute_batch(V2_SQL).unwrap();
+    conn.execute_batch(V3_SQL).unwrap();
+    seed_v1_rows(&conn);
+    let mut p = saved(4, PlanStatus::Done);
+    p.prs_opened
+        .insert("git:req:4:a:1".into(), vec!["pelhaim/ethica/a-1005".into()]);
+    conn.execute(
+        "INSERT INTO plans(id, project, json) VALUES (4, 'ethica', ?1)",
+        [serde_json::to_string(&p).unwrap()],
+    )
+    .unwrap();
+    p
+}
+
+/// Owner ruling 2026-12-22: the pushed-heads upgrade keeps a backup of the v3 file under a
+/// name of its own, keeps every v3 row, and adds an empty `pushed_heads`.
+#[test]
+fn v3_database_upgrades_to_v4_with_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let p = v3_file(&path);
+    // An older backup of a v3 file is never overwritten.
+    let first = pelhaim_store::backup_path(&path, 3);
+    std::fs::write(&first, b"kept").unwrap();
+
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 4);
+    assert_eq!(std::fs::read(&first).unwrap(), b"kept");
+    let bak = dir.path().join("pelhaim.db.schema3.2.bak");
+    assert_eq!(user_version(&bak), 3, "the backup is the old schema");
+    let plans: i64 = Connection::open(&bak)
+        .unwrap()
+        .query_row("SELECT count(*) FROM plans", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(plans, 1, "with the old rows");
+
+    let restored = s.load().unwrap();
+    assert_eq!(restored.decisions.len(), 1);
+    assert_eq!(restored.plans.len(), 1);
+    assert_eq!(restored.plans[0].prs_opened, p.prs_opened);
+    assert!(restored.plans[0].pushed.is_empty());
+
+    let h = pushed_head(4, "git:req:4:a:1", "pelhaim/ethica/a-1005", "1111");
+    s.append(&OwnerEvent::BranchPushed(h.clone()), t(9))
+        .unwrap();
+    drop(s);
+    let back = Store::open(&path).unwrap().load().unwrap();
+    assert_eq!(back.plans[0].pushed, vec![h]);
+}
+
+/// The latest push of a branch in a stack wins; rows stay with their plan and survive a
+/// rebuild from the events.
+#[test]
+fn pushed_heads_load_per_plan_and_survive_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.append(&OwnerEvent::PlanSaved(saved(1, PlanStatus::Done)), t(1))
+        .unwrap();
+    s.append(&OwnerEvent::PlanSaved(saved(2, PlanStatus::Running)), t(2))
+        .unwrap();
+    let old = pushed_head(2, "git:req:2:a:1", "pelhaim/ethica/a-1", "1111");
+    let new = pushed_head(2, "git:req:2:a:1", "pelhaim/ethica/a-1", "2222");
+    let other = pushed_head(2, "git:2:a", "pelhaim/ethica/b-1", "3333");
+    for (i, h) in [&old, &new, &other].into_iter().enumerate() {
+        s.append(&OwnerEvent::BranchPushed(h.clone()), t(3 + i as i64))
+            .unwrap();
+    }
+    let before = s.load().unwrap();
+    assert!(before.plans[0].pushed.is_empty());
+    assert_eq!(before.plans[1].pushed, vec![other, new]);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("DELETE FROM pushed_heads;")
+        .unwrap();
+    s.rebuild_projections().unwrap();
+    assert_eq!(s.load().unwrap(), before);
 }

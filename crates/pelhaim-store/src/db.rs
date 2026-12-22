@@ -2,12 +2,12 @@ use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use pelhaim_core::{
-    AlertId, AssignTarget, Decision, OwnerEvent, RestoredPlan, RestoredState, RestoredStation,
-    SavedPlan, SessionKey, StationTiming, Ts, Who,
+    AlertId, AssignTarget, Decision, OwnerEvent, PushedHead, RestoredPlan, RestoredState,
+    RestoredStation, SavedPlan, SessionKey, StationTiming, Ts, Who,
 };
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 // The unique index keeps decision logging idempotent across restarts: the
 // engine forgets which alerts it logged, and may log one again under a new id.
@@ -31,6 +31,14 @@ const SCHEMA_V3: &str = "
 CREATE TABLE plans(id INTEGER PRIMARY KEY, project TEXT NOT NULL, json TEXT NOT NULL);
 CREATE TABLE stations(plan_id INTEGER NOT NULL, step TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY(plan_id, step));
 PRAGMA user_version = 3;
+";
+
+// Owner ruling 2026-12-22: pushed heads survive a restart. A table of its own, not a field in
+// the plan JSON, so the version bump makes an older pelhaim refuse the file (after the
+// backup) instead of re-saving plans without it.
+const SCHEMA_V4: &str = "
+CREATE TABLE pushed_heads(plan_id INTEGER NOT NULL, alert_key TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL, push_url TEXT NOT NULL, pr_url TEXT NOT NULL, PRIMARY KEY(plan_id, alert_key, branch));
+PRAGMA user_version = 4;
 ";
 
 #[derive(Debug)]
@@ -243,6 +251,10 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT json FROM stations WHERE plan_id = ?1 ORDER BY rowid")?;
+        let mut heads = self.conn.prepare(
+            "SELECT alert_key, branch, head, push_url, pr_url FROM pushed_heads
+             WHERE plan_id = ?1 ORDER BY alert_key, branch",
+        )?;
         let mut plans = Vec::new();
         for json in saved {
             let SavedPlan {
@@ -255,12 +267,26 @@ impl Store {
                 .query_map(params![plan.id.0], |r| r.get::<_, String>(0))?
                 .map(|j| Ok(serde_json::from_str::<RestoredStation>(&j?)?))
                 .collect::<Result<_, StoreError>>()?;
+            let id = plan.id;
+            let pushed = heads
+                .query_map(params![id.0], |r| {
+                    Ok(PushedHead {
+                        plan: id,
+                        alert_key: r.get(0)?,
+                        branch: r.get(1)?,
+                        head: r.get(2)?,
+                        push_url: r.get(3)?,
+                        pr_url: r.get(4)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
             plans.push(RestoredPlan {
                 plan,
                 approved_at,
                 stations,
                 prs_opened,
                 prs_declined,
+                pushed,
             });
         }
         Ok(plans)
@@ -279,7 +305,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         tx.execute_batch(
             "DELETE FROM assignments; DELETE FROM tray; DELETE FROM decisions; DELETE FROM station_timings;
-             DELETE FROM plans; DELETE FROM stations;",
+             DELETE FROM plans; DELETE FROM stations; DELETE FROM pushed_heads;",
         )?;
         let events = {
             let mut stmt = tx.prepare("SELECT ts, payload_json FROM events ORDER BY id")?;
@@ -367,6 +393,11 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if version < 3 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V3)?;
+        tx.commit()?;
+    }
+    if version < 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V4)?;
         tx.commit()?;
     }
     Ok(())
@@ -464,6 +495,22 @@ fn project(tx: &Transaction<'_>, ev: &OwnerEvent, at: Ts) -> Result<(), StoreErr
                 params![plan.0, step, serde_json::to_string(&row)?],
             )?;
         }
+        OwnerEvent::BranchPushed(h) => {
+            tx.execute(
+                "INSERT INTO pushed_heads(plan_id, alert_key, branch, head, push_url, pr_url)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(plan_id, alert_key, branch) DO UPDATE SET head = excluded.head,
+                   push_url = excluded.push_url, pr_url = excluded.pr_url",
+                params![
+                    h.plan.0,
+                    h.alert_key,
+                    h.branch,
+                    h.head,
+                    h.push_url,
+                    h.pr_url
+                ],
+            )?;
+        }
         OwnerEvent::StationTimed(t) => {
             tx.execute(
                 "INSERT OR IGNORE INTO station_timings(sample_key, project, estimate_secs, actual_secs, at)
@@ -487,6 +534,7 @@ fn kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::StationTimed(_) => "StationTimed",
         OwnerEvent::PlanSaved(_) => "PlanSaved",
         OwnerEvent::StationChanged { .. } => "StationChanged",
+        OwnerEvent::BranchPushed(_) => "BranchPushed",
     }
 }
 

@@ -82,6 +82,7 @@ impl Run {
                         stations: Vec::new(),
                         prs_opened: BTreeMap::new(),
                         prs_declined: Vec::new(),
+                        pushed: Vec::new(),
                     });
                     row.plan = p.plan;
                     row.approved_at = p.approved_at;
@@ -120,6 +121,11 @@ impl Run {
                         Some(s) => *s = row,
                         None => stations.push(row),
                     }
+                }
+                OwnerEvent::BranchPushed(h) => {
+                    let pushed = &mut plans.get_mut(&h.plan).expect("plan saved first").pushed;
+                    pushed.retain(|p| (&p.alert_key, &p.branch) != (&h.alert_key, &h.branch));
+                    pushed.push(h);
                 }
                 OwnerEvent::StationTimed(t) => timings.push(t),
                 OwnerEvent::DecisionLogged(d) => decisions.push(d),
@@ -628,6 +634,7 @@ fn restored_draft_reraises_its_review() {
                 stations: Vec::new(),
                 prs_opened: BTreeMap::new(),
                 prs_declined: Vec::new(),
+                pushed: Vec::new(),
             }],
             ..RestoredState::default()
         },
@@ -675,9 +682,11 @@ fn opened_prs_are_not_asked_again_after_restart() {
     let fx = done.tick(t("10:00:00"));
     assert!(!jobs(&fx).iter().any(|j| matches!(j, Job::FillPrs { .. })));
 
-    // Without the opened mark the same Done plan would be asked again.
+    // Without the opened mark (and the pushed heads, which also mark it) the same Done plan
+    // would be asked again.
     let mut p = r.persisted();
     p.plans[0].prs_opened.clear();
+    p.plans[0].pushed.clear();
     let mut again = Run::new(p);
     let fx = again.tick(t("10:00:00"));
     assert!(jobs(&fx).iter().any(|j| matches!(j, Job::FillPrs { .. })));
@@ -926,4 +935,131 @@ fn a_message_a_restored_train_cannot_take_stays_queued() {
     assert!(jobs(&fx).is_empty(), "{:?}", jobs(&fx));
     let queued: Vec<_> = r.e.snapshot().queued.into_iter().map(|m| m.text).collect();
     assert_eq!(queued, ["one more thing"]);
+}
+
+const PR_URL: &str = "https://example.invalid/pr/1";
+const HEAD: &str = "1111111111111111111111111111111111111111";
+
+fn fill_job(fx: &[Effect]) -> Option<(String, Vec<pelhaim_core::PrSpec>)> {
+    jobs(fx).into_iter().find_map(|j| match j {
+        Job::FillPrs { alert_key, prs, .. } => Some((alert_key, prs)),
+        _ => None,
+    })
+}
+
+/// What the orchestrator fills in: the branch still holds the commit pushed earlier.
+fn filled_unchanged(prs: Vec<pelhaim_core::PrSpec>) -> Vec<pelhaim_core::PrSpec> {
+    prs.into_iter()
+        .map(|p| pelhaim_core::PrSpec {
+            commits: vec!["abc1234 Work".into()],
+            diffstat: "1 file changed".into(),
+            head: HEAD.into(),
+            push_url: "https://example.invalid/o/r.git".into(),
+            ..p
+        })
+        .collect()
+}
+
+/// Step a's train asks for a push through `request_push`; the owner approves and its PR opens.
+fn pushed_by_request() -> Run {
+    let mut r = Run::new(RestoredState::default());
+    approve(&mut r, vec![step("a", "Lay the groundwork", &[], 1.0)]);
+    ready(&mut r, "a");
+    launched(&mut r, "a", SessionKey::claude("A"));
+    let train = agent_of(&r.e.snapshot(), "a").id;
+    let fx = r.orch(OrchEvent::Signal {
+        train,
+        signal: Signal::RequestPush {
+            reason: "review".into(),
+        },
+    });
+    let (key, prs) = fill_job(&fx).expect("request_push fills");
+    r.orch(OrchEvent::PrsFilled {
+        alert_key: key.clone(),
+        prs: filled_unchanged(prs),
+    });
+    let alert = pelhaim_core::AlertId(key);
+    assert_eq!(
+        r.answer(&alert, Choice::Options(vec![0]), t("09:30:00")),
+        AnswerOutcome::Accepted
+    );
+    r.orch(OrchEvent::PrsOpened {
+        alert,
+        urls: vec![PR_URL.into()],
+    });
+    r
+}
+
+fn git_approval_open(e: &Engine) -> bool {
+    e.snapshot()
+        .alerts
+        .iter()
+        .any(|a| a.is_open() && matches!(a.kind, AlertKind::GitApproval { .. }))
+}
+
+/// Owner ruling 2026-12-22: after a restart the end-of-plan batch still knows the branch is
+/// pushed as it is, with its PR, and raises nothing for it.
+#[test]
+fn pushed_heads_survive_a_restart_and_the_batch_drops_the_unchanged_branch() {
+    let mut r = pushed_by_request();
+    let pushed = &r.persisted().plans[0].pushed;
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0].head, HEAD);
+    assert_eq!(pushed[0].pr_url, PR_URL);
+    assert_eq!(pushed[0].push_url, "https://example.invalid/o/r.git");
+    let station = station_of(&r.e.snapshot(), "a");
+    r.finish(station, t("09:40:00"));
+
+    let check = |mut back: Run| -> bool {
+        let fx = back.tick(t("10:00:00"));
+        let (key, prs) = fill_job(&fx).expect("the batch is asked again");
+        let open_pr = prs[0].open_pr.clone();
+        back.orch(OrchEvent::PrsFilled {
+            alert_key: key,
+            prs: filled_unchanged(prs),
+        });
+        assert_eq!(open_pr.is_empty(), git_approval_open(&back.e));
+        git_approval_open(&back.e)
+    };
+    assert!(!check(r.restart()), "nothing new: nothing raised");
+
+    // Without the stored heads the same restart asks again (the bug this fixes).
+    let mut forgot = r.persisted();
+    forgot.plans[0].pushed.clear();
+    assert!(check(Run::new(forgot)));
+}
+
+/// Owner ruling 2026-12-22: a train's second `request_push` after a restart, with nothing new,
+/// is answered "nothing new" with the pull request's address.
+#[test]
+fn nothing_new_after_a_restart_names_the_pull_request() {
+    let mut r = pushed_by_request().restart();
+    let station = station_of(&r.e.snapshot(), "a");
+    let fx = r.cmd(Command::RetryStation {
+        station,
+        at: t("10:01:00"),
+    });
+    assert!(jobs(&fx).iter().any(|j| matches!(j, Job::Launch(_))));
+    launched(&mut r, "a", SessionKey::claude("A2"));
+    let train = agent_of(&r.e.snapshot(), "a").id;
+    let fx = r.orch(OrchEvent::Signal {
+        train,
+        signal: Signal::RequestPush {
+            reason: "again".into(),
+        },
+    });
+    let (key, prs) = fill_job(&fx).expect("request_push fills");
+    assert_eq!(prs[0].open_pr, PR_URL);
+    r.orch(OrchEvent::PrsFilled {
+        alert_key: key,
+        prs: filled_unchanged(prs),
+    });
+    assert!(!git_approval_open(&r.e));
+    let queued = r.e.snapshot().queued;
+    assert!(
+        queued
+            .iter()
+            .any(|q| q.train == train && q.text.contains("nothing new") && q.text.contains(PR_URL)),
+        "{queued:?}"
+    );
 }

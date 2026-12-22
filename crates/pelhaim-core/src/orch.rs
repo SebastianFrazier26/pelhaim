@@ -222,6 +222,11 @@ pub enum OrchEvent {
         train: TrainId,
         session_alive: bool,
     },
+    /// A Stop for a train pelhaim runs no process for (never launched, restored, ended).
+    /// Owner ruling 2026-12-22: nothing to stop is not a failure, so no alert.
+    NothingToStop {
+        train: TrainId,
+    },
     WorktreeRemoved {
         plan: PlanId,
         step: String,

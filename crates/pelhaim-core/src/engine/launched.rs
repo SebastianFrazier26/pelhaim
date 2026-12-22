@@ -782,6 +782,18 @@ impl Engine {
         true
     }
 
+    /// No interrupt is coming: stop waiting for it. Queued messages keep waiting, as after any
+    /// plain Stop.
+    pub(super) fn nothing_to_stop(&mut self, train: TrainId) -> bool {
+        if !self.drives(train) {
+            return false;
+        }
+        let a = self.agent(train);
+        let was = a.interrupting;
+        a.interrupting = false;
+        was
+    }
+
     pub(super) fn owner_stopped(&mut self, train: TrainId, session_alive: bool) -> bool {
         if !self.drives(train) {
             return false;
