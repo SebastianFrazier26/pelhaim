@@ -635,7 +635,6 @@ fn job_without_a_handle_fails_cleanly() {
             train,
             text: "hello".into(),
         },
-        Job::Stop { train },
         Job::TakeOver {
             train,
             force: false,
@@ -652,6 +651,9 @@ fn job_without_a_handle_fails_cleanly() {
             "a job for a train with no process reports JobFailed"
         );
     }
+    // Owner ruling 2026-12-22: Stop is the exception, see a_stop_without_a_process_reports_nothing_to_stop.
+    o.run(Job::Stop { train });
+    assert_eq!(next(&rt, &mut rx), OrchEvent::NothingToStop { train });
     assert!(rig.terminal_argv().is_empty());
 }
 
@@ -1829,20 +1831,17 @@ fn checks_cannot_push_or_publish() {
     drop(o);
 }
 
-/// Re-review 2026-12-21: a stop with no live process names its train, so the engine can stop
-/// waiting for an interrupt that will never land.
+/// Owner ruling 2026-12-22: a stop with no live process is not a failure; it names its train,
+/// so the engine can stop waiting for an interrupt that will never land.
 #[test]
-fn a_stop_without_a_process_names_its_train() {
+fn a_stop_without_a_process_reports_nothing_to_stop() {
     let rig = Rig::new();
     let rt = runtime();
     let (mut o, mut rx) = rig.orchestrator(&rt);
     o.run(Job::Stop { train: TrainId(9) });
-    match next(&rt, &mut rx) {
-        OrchEvent::JobFailed { what, train, .. } => {
-            assert_eq!(what, "stop");
-            assert_eq!(train, Some(TrainId(9)));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        next(&rt, &mut rx),
+        OrchEvent::NothingToStop { train: TrainId(9) }
+    );
     drop(o);
 }

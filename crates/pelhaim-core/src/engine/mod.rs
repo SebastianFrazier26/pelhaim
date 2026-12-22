@@ -302,6 +302,21 @@ pub enum OwnerEvent {
         #[serde(default)]
         taken_over: bool,
     },
+    /// Owner ruling 2026-12-22: what an approved push sent, so a restart still knows the
+    /// branch is pushed as it is (and its PR) and does not ask for it again.
+    BranchPushed(PushedHead),
+}
+
+/// One branch of an opened stack: the commit pushed, where it went (credentials masked) and
+/// its pull request. Keyed by plan, approval key and branch.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct PushedHead {
+    pub plan: PlanId,
+    pub alert_key: String,
+    pub branch: String,
+    pub head: String,
+    pub push_url: String,
+    pub pr_url: String,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -337,6 +352,8 @@ pub struct RestoredPlan {
     pub prs_opened: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub prs_declined: Vec<String>,
+    #[serde(default)]
+    pub pushed: Vec<PushedHead>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]

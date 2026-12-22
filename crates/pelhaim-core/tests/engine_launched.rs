@@ -1680,6 +1680,69 @@ fn a_failed_stop_on_an_idle_train_keeps_the_queue_waiting() {
     assert_eq!(queued(&e), [("later".to_string(), false)]);
 }
 
+/// Owner ruling 2026-12-22: Stop with no process to interrupt raises nothing; the wait ends and
+/// a waiting redirect goes out when the turn ends.
+#[test]
+fn nothing_to_stop_is_silent_and_ends_the_wait() {
+    let (mut e, train) = running();
+    cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "go".into(),
+            at: t("09:25:00"),
+        },
+    );
+    let open_before = e.snapshot().alerts.iter().filter(|a| a.is_open()).count();
+    let fx = orch(&mut e, OrchEvent::NothingToStop { train });
+    assert!(sends(&fx).is_empty());
+    let s = e.snapshot();
+    assert!(!matches!(s.trains[&train].state, TrainState::Failed(_)));
+    assert_eq!(
+        s.alerts.iter().filter(|a| a.is_open()).count(),
+        open_before,
+        "no alert: {:?}",
+        s.alerts
+    );
+    assert_eq!(sends(&end_turn(&mut e, train)), [(train, "go".to_string())]);
+}
+
+#[test]
+fn nothing_to_stop_on_an_idle_train_keeps_the_queue_waiting() {
+    let (mut e, train) = running();
+    send_text(&mut e, train, "later");
+    cmd(
+        &mut e,
+        Command::StopTrain {
+            train,
+            at: t("09:25:00"),
+        },
+    );
+    orch(
+        &mut e,
+        OrchEvent::Stopped {
+            train,
+            session_alive: true,
+        },
+    );
+    cmd(
+        &mut e,
+        Command::StopTrain {
+            train,
+            at: t("09:26:00"),
+        },
+    );
+    let fx = orch(&mut e, OrchEvent::NothingToStop { train });
+    assert!(sends(&fx).is_empty(), "{:?}", sends(&fx));
+    assert_eq!(queued(&e), [("later".to_string(), false)]);
+    assert!(
+        !e.snapshot()
+            .alerts
+            .iter()
+            .any(|a| a.is_open() && matches!(a.kind, AlertKind::Failure { .. }))
+    );
+}
+
 /// An exit instead of the interrupt's `Stopped` leaves nothing to wait for.
 #[test]
 fn an_exit_clears_a_pending_redirect_interrupt() {

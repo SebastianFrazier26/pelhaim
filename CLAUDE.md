@@ -30,7 +30,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 `crates/pelhaim-core` (pure engine, no IO) ← `pelhaim-store`, `pelhaim-adapters`, `pelhaim-board`, `pelhaim-remote`; `pelhaim-board` ← `pelhaim-gpu`; everything ← `crates/pelhaim` (the binary, with logic in `src/lib.rs` and a thin `main.rs`). `pelhaim-fakes` is test-only (a dev-dependency).
 
 - `pelhaim-core`: the reducer (`Engine`), events, commands, snapshot, tag and milestone-marker parsing, the ETA correction factor, train numbers; M2's plans (`plan.rs`: validation, derived flags, layout chains), the orchestrator contract (`orch.rs`: `Job`, `OrchEvent`, `Signal`), and the engine's plan, launched-agent and definition-of-done logic (`engine/{plans,launched,done}.rs`). `testkit` (feature) has `plan4()` and `finish_station`.
-- `pelhaim-store`: SQLite owner events and projections (schema 3: plans and stations; migration is forward-only); the `DECISION-LOG.md` writer and open-decision reader.
+- `pelhaim-store`: SQLite owner events and projections (schema 4: plans, stations and pushed heads; migration is forward-only, with a backup first); the `DECISION-LOG.md` writer and open-decision reader.
 - `pelhaim-adapters`: read-only tailer, home watcher, `ObserveClaude` / `ObserveCodex`, tested CLI versions; `launch/` builds the exact `claude` / `codex` argv, parses their JSON streams and completion signals, and owns the child processes (`TrainHandle`).
 - `pelhaim-board`: palette, pixel font, layout, scene (display list + hits), input handling, a11y tree; M3a: `cmdpal` (command palette entries and pickers), compose mode and the reply log in `input`.
 - `pelhaim-gpu`: wgpu renderer, winit app (`run_app`, `UiBackend`), offscreen render.

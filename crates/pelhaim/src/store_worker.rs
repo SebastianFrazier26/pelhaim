@@ -177,6 +177,7 @@ fn owner_kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::StationTimed(_) => "StationTimed",
         OwnerEvent::PlanSaved(_) => "PlanSaved",
         OwnerEvent::StationChanged { .. } => "StationChanged",
+        OwnerEvent::BranchPushed(_) => "BranchPushed",
     }
 }
 
