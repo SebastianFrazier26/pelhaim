@@ -13,11 +13,14 @@ env:
 
 jobs:
   check:
+    # macOS only on pushes to main (owner ruling 2026-12-21): hosted macOS arm64 runners were
+    # often not assigned within GitHub's 15-minute window, which cancelled PR checks with no tests run.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-latest","macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux windowing libraries
