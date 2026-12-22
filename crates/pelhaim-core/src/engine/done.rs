@@ -743,13 +743,13 @@ impl Engine {
         if prs.is_empty() {
             let urls: Vec<String> = asked_open_prs(&self.plans[&plan].approvals[key]);
             self.approval_mut(plan, key).state = ApprovalState::Opened;
-            self.tell_requester(
-                key,
-                format!(
-                    "pelhaim: nothing new to push; your branch is already pushed as it is. Its pull request: {}",
-                    urls.join(" ")
-                ),
-            );
+            let mut text =
+                "pelhaim: nothing new to push; your branch is already pushed as it is.".to_string();
+            // After a restart the pull request's address is not known.
+            if !urls.is_empty() {
+                text.push_str(&format!(" Its pull request: {}", urls.join(" ")));
+            }
+            self.tell_requester(key, text);
             return true;
         }
         let approval = self.approval_mut(plan, key);

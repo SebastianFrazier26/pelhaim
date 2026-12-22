@@ -163,6 +163,7 @@ impl Rig {
             &repo,
             &[
                 "config",
+                "--global",
                 &format!("url.{}.insteadOf", origin.display()),
                 "https://github.com/demo/proj.git",
             ],
