@@ -1306,6 +1306,8 @@ fn git_jobs_prepare_fill_and_push_only_the_train_branch() {
         commits: Vec::new(),
         diffstat: String::new(),
         head: String::new(),
+        push_url: String::new(),
+        open_pr: String::new(),
     };
     o.run(Job::FillPrs {
         alert_key: "git:1:0".into(),
@@ -1388,6 +1390,8 @@ fn failed_fill_and_refs_check_name_what_to_retry() {
             commits: Vec::new(),
             diffstat: String::new(),
             head: String::new(),
+            push_url: String::new(),
+            open_pr: String::new(),
         }],
     });
     match next(&rt, &mut rx) {
@@ -1469,6 +1473,8 @@ fn hung_gh_is_killed_and_reported_as_a_failed_push() {
             commits: Vec::new(),
             diffstat: String::new(),
             head,
+            push_url: rig.git(&rig.repo, &["remote", "get-url", "--push", "origin"]),
+            open_pr: String::new(),
         }],
     });
     match next(&rt, &mut rx) {
@@ -1734,6 +1740,8 @@ fn trains_cannot_push_or_publish_but_an_approved_push_still_does() {
                 commits: Vec::new(),
                 diffstat: String::new(),
                 head: String::new(),
+                push_url: String::new(),
+                open_pr: String::new(),
             }],
         });
         let prs = loop {

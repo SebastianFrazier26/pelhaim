@@ -219,6 +219,8 @@ fn pr_approval_golden() {
             ],
             diffstat: " 3 files changed, 120 insertions(+), 4 deletions(-)".into(),
             head: String::new(),
+            push_url: "git@github.com:demo/safeascent.git".into(),
+            open_pr: String::new(),
         }],
     };
     snap.alerts.push(a);

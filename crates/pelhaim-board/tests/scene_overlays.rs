@@ -1102,6 +1102,8 @@ fn smaller_popups_show_their_fields_and_buttons() {
                     commits: vec!["abc123 Lay the groundwork".into()],
                     diffstat: " 2 files changed".into(),
                     head: String::new(),
+                    push_url: String::new(),
+                    open_pr: String::new(),
                 }],
             },
         )
@@ -1268,6 +1270,8 @@ fn git_approval(body: &str) -> Alert {
                 commits: vec!["abc1234 Lay the groundwork".into()],
                 diffstat: " 2 files changed, 9 insertions(+)".into(),
                 head: String::new(),
+                push_url: String::new(),
+                open_pr: String::new(),
             }],
         },
     )

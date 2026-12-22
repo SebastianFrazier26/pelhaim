@@ -230,6 +230,8 @@ impl Git {
             }
         }
         pr.head = self.head_of(&pr.branch).await?;
+        // No origin yet is reported by the push itself, before anything is sent.
+        pr.push_url = self.push_destination().await.unwrap_or_default();
         // The log and diffstat are of the recorded commit, so they show exactly what a push
         // of `head` would send even if the branch moves meanwhile.
         let range = format!("{}..{}", pr.base, pr.head);
@@ -279,6 +281,19 @@ impl Git {
         repo_of_url(&url).ok_or_else(|| {
             format!("gh pr create: origin {url:?} does not name a HOST/OWNER/REPO repository")
         })
+    }
+
+    /// `origin`'s push URL after git's own `insteadOf` / `pushInsteadOf` rewriting, i.e.
+    /// where a push goes, with any `user:token@` masked.
+    async fn push_destination(&self) -> Result<String, String> {
+        let url = self
+            .git_ok(
+                &self.root,
+                ["remote", "get-url", "--push", "origin"],
+                "git remote get-url",
+            )
+            .await?;
+        Ok(redact_userinfo(url.trim()))
     }
 
     /// The repository's explicit `remote.<name>.pushurl` values (none when unset).
@@ -381,6 +396,22 @@ impl Git {
                     short(&now)
                 ));
             }
+            // Re-review 2026-12-21: a train can rewrite `remote.origin.url` / `pushurl` in the
+            // shared config, so the destination is read again here, just before the push.
+            let dest = self
+                .push_destination()
+                .await
+                .map_err(|e| format!("git push: {e}"))?;
+            if dest != pr.push_url {
+                return Err(format!(
+                    "git push: origin now pushes to {dest}, not {} as you reviewed; review it again",
+                    if pr.push_url.is_empty() {
+                        "(unknown)"
+                    } else {
+                        &pr.push_url
+                    }
+                ));
+            }
             // A bare `<branch>` refspec can be remapped by `remote.origin.push`; spelling out
             // the destination keeps the push off every ref but the train's own.
             let refspec = format!("{}:refs/heads/{}", pr.head, pr.branch);
@@ -424,8 +455,16 @@ impl Git {
             let out = output_within(gh, self.limits.other, Some(pr.body.as_bytes()))
                 .await
                 .map_err(|e| format!("gh pr create: {e}"))?;
+            // Re-review 2026-12-21: a branch whose PR is already open (an earlier
+            // request_push, or the first PR of a stack whose second failed) is only pushed.
             if !out.status.success() {
-                return Err(format!("gh pr create: {}", failure_line(&out)));
+                match existing_pr(&out) {
+                    Some(url) => {
+                        urls.push(url);
+                        continue;
+                    }
+                    None => return Err(format!("gh pr create: {}", failure_line(&out))),
+                }
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
             match stdout.lines().map(str::trim).rfind(|l| !l.is_empty()) {
@@ -770,6 +809,19 @@ fn first_line(bytes: &[u8]) -> String {
     redact_userinfo(line).chars().take(ERROR_LINE_MAX).collect()
 }
 
+/// gh 2.x answers a second `pr create` for a branch with `a pull request for branch "B"
+/// into branch "M" already exists:` and the PR's URL on the next line.
+fn existing_pr(out: &Output) -> Option<String> {
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.contains("already exists") {
+        return None;
+    }
+    err.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("https://") && !l.contains(char::is_whitespace))
+        .map(str::to_string)
+}
+
 fn redact_userinfo(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -1000,6 +1052,8 @@ mod tests {
             commits: Vec::new(),
             diffstat: String::new(),
             head: String::new(),
+            push_url: String::new(),
+            open_pr: String::new(),
         }
     }
 
@@ -1284,6 +1338,64 @@ mod tests {
             std::fs::read_to_string(&pwned).is_err(),
             "{}",
             std::fs::read_to_string(&pwned).unwrap_or_default()
+        );
+    }
+
+    /// Re-review 2026-12-21: the owner reviews where origin pushes; a push after a train
+    /// re-pointed origin is refused and nothing is sent.
+    #[tokio::test]
+    async fn push_refuses_a_destination_changed_since_review() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        s.commit(&w, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(prs[0].push_url, origin.display().to_string());
+
+        let elsewhere = s.dir.path().join("elsewhere.git");
+        s.git(
+            s.dir.path(),
+            &["init", "-q", "--bare", elsewhere.to_str().unwrap()],
+        );
+        let evil = "https://github.com/evil/evil.git";
+        s.git(&root, &["config", "remote.origin.pushurl", evil]);
+        let key = format!("url.{}.insteadOf", elsewhere.display());
+        s.git(&root, &["config", &key, evil]);
+        let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+
+        assert!(err.contains("review it again"), "{err}");
+        assert!(err.contains(elsewhere.to_str().unwrap()), "{err}");
+        assert_eq!(s.git(&elsewhere, &["for-each-ref"]), "");
+        assert_eq!(s.git(&origin, &["for-each-ref"]), "");
+        assert_eq!(s.gh_runs(), 0);
+    }
+
+    /// Re-review 2026-12-21: a branch whose PR is already open is pushed and its PR reused.
+    #[tokio::test]
+    async fn an_already_open_pull_request_is_reused_after_the_push() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        let tip = s.commit(&w, "a.txt", "step a");
+        write_script(
+            &s.gh_bin(),
+            "#!/bin/sh\ncat >/dev/null\n\
+             echo 'a pull request for branch \"pelhaim/demo/a-1\" into branch \"main\" already exists:' >&2\n\
+             echo 'https://github.com/demo/demo/pull/7' >&2\nexit 1\n",
+        );
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+
+        assert_eq!(urls, ["https://github.com/demo/demo/pull/7"]);
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            tip
         );
     }
 

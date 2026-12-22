@@ -367,7 +367,6 @@ fn button(text: &str, color: Rgba, b: AlertButton) -> Span {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// How many rows of the shown popup are paged, so scrolling stops at the end.
 pub fn paged_len(snap: &Snapshot, ps: &PopupState) -> usize {
     let Some(a) = snap.alerts.iter().find(|a| a.id == ps.alert) else {
@@ -597,6 +596,23 @@ fn content(
             for pr in prs {
                 let head = sanitize_line(&format!("{} -> {}", pr.branch, pr.base));
                 paged_rows(&mut rows, &head, wc, p.label);
+                // Re-review 2026-12-21: where the push goes, as git resolves it now; a train can
+                // re-point origin, and the push is refused if this changes before it runs.
+                let dest = if pr.push_url.is_empty() {
+                    "(origin not found)"
+                } else {
+                    &pr.push_url
+                };
+                paged_rows(
+                    &mut rows,
+                    &sanitize_line(&format!("Pushes to: {dest}")),
+                    wc,
+                    p.wait,
+                );
+                if !pr.open_pr.is_empty() {
+                    let note = format!("PR already open: {} (approving only pushes)", pr.open_pr);
+                    paged_rows(&mut rows, &sanitize_line(&note), wc, p.wait);
+                }
                 paged_rows(&mut rows, &format!("Title: {}", pr.title), wc, p.label);
                 rows.push(Row::plain("Body:", p.glyph, Flow::Paged));
                 for line in pr.body.lines() {
@@ -697,8 +713,6 @@ fn content(
     rows
 }
 
-/// Untrusted multi-line text (an agent's summary, a diffstat): sanitised, wrapped, and cut
-/// by the height cap like a question.
 /// Wrapped, never truncated: an empty line stays as a blank row.
 fn paged_rows(rows: &mut Vec<Row>, text: &str, wc: usize, color: Rgba) {
     let lines = wrap(text, wc);
@@ -752,6 +766,8 @@ pub fn page_rows(rows: &mut Vec<Row>, cap: usize, scroll: usize, color: Rgba) ->
     Some(start)
 }
 
+/// Untrusted multi-line text (an agent's summary, a diffstat): sanitised, wrapped, and cut
+/// by the height cap like a question.
 fn text_rows(rows: &mut Vec<Row>, text: &str, wc: usize, color: Rgba) {
     for l in wrap(text, wc) {
         rows.push(Row::plain(l, color, Flow::Text));

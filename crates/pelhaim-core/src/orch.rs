@@ -329,6 +329,13 @@ pub struct PrSpec {
     /// only thing an approved push sends (review finding D, 2026-12-21).
     #[serde(default)]
     pub head: String,
+    /// Where `origin` pushes, as git resolves it at fill time (credentials masked): the
+    /// owner sees it, and a push is refused if it changed since (re-review 2026-12-21).
+    #[serde(default)]
+    pub push_url: String,
+    /// The branch's pull request, when one is already open: approving only pushes.
+    #[serde(default)]
+    pub open_pr: String,
 }
 
 #[cfg(test)]
