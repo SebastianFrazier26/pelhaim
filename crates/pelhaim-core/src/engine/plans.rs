@@ -203,7 +203,7 @@ impl Engine {
             }
             Command::StopTrain { train, .. } => {
                 if self.drives(train) {
-                    self.effects.push(Effect::Job(Job::Stop { train }));
+                    self.stop_train(train);
                 }
                 false
             }

@@ -390,7 +390,7 @@ async fn train_job(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, job: Job) {
             }
         },
         Job::Stop { train } => match sh.live(train) {
-            None => job_failed(ev, "stop", None, NO_PROCESS).await,
+            None => job_failed(ev, "stop", Some(train), NO_PROCESS).await,
             Some((h, ..)) => h.interrupt().await,
         },
         Job::TakeOver { train, force } => take_over(sh, ev, train, force).await,

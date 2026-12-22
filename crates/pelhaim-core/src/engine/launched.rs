@@ -304,8 +304,22 @@ impl Engine {
         let sent = self.send(train, text);
         if sent {
             self.agent(train).outbox.pop_front();
+            // Its turn's "stopped without declaring the step complete" is answered by this.
+            self.expire_where(|a| {
+                a.train == Some(train) && a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })
+            });
         }
         sent
+    }
+
+    /// The owner's Stop. Like a redirect's interrupt, one sent during a turn is waited for:
+    /// if the turn ends on its own first, nothing queued goes out until its `Stopped`.
+    pub(super) fn stop_train(&mut self, train: TrainId) {
+        let a = self.agent(train);
+        if a.in_turn && !a.dormant {
+            a.interrupting = true;
+        }
+        self.effects.push(Effect::Job(Job::Stop { train }));
     }
 
     pub(super) fn queued_messages(&self) -> Vec<QueuedMessage> {
@@ -741,6 +755,20 @@ impl Engine {
     /// Retry; otherwise, or once the station is no longer Active, a Failure is raised.
     pub(super) fn job_failed(&mut self, what: &str, train: Option<TrainId>, reason: &str) -> bool {
         let text = format!("{what} failed: {reason}");
+        // No interrupt is coming: stop waiting for it, and the train keeps its station.
+        if what == "stop"
+            && let Some(t) = train.filter(|&t| self.drives(t))
+        {
+            let a = self.agent(t);
+            a.interrupting = false;
+            if !a.in_turn {
+                self.flush_outbox(t);
+            }
+            let line = self.tracks[&self.trains[&t].track].line.clone();
+            let id = AlertId(format!("job-failed:{what}:{}", t.0));
+            self.raise_failure(id, Some(t), line, text, self.now);
+            return true;
+        }
         if let Some(t) = train
             && self.drives(t)
             && let Some((plan, step)) = self.active_step(t)

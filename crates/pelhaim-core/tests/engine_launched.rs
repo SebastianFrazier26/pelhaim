@@ -1554,12 +1554,91 @@ fn redirect_racing_a_turn_end_waits_for_the_late_stop() {
     let s = e.snapshot();
     assert_eq!(s.trains[&train].state, TrainState::Working);
     assert_ne!(s.trains[&train].label, "stopped by owner");
+    // Re-review 2026-12-21: the turn's "stopped without declaring" alert is answered by it.
+    assert!(
+        !s.alerts
+            .iter()
+            .any(|a| a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })),
+        "{:?}",
+        s.alerts
+    );
     // The redirect's turn is running: the next message waits for it.
     assert!(sends(&send_text(&mut e, train, "last")).is_empty());
     assert_eq!(
         sends(&end_turn(&mut e, train)),
         [(train, "and this".to_string())]
     );
+}
+
+/// Re-review 2026-12-21: a plain Stop racing a turn that ends on its own waits for the late
+/// `Stopped` too, so a queued message is not sent into a turn that then reads as stopped.
+#[test]
+fn stop_racing_a_turn_end_waits_for_the_late_stop() {
+    let (mut e, train) = running();
+    send_text(&mut e, train, "later");
+    let fx = cmd(
+        &mut e,
+        Command::StopTrain {
+            train,
+            at: t("09:25:00"),
+        },
+    );
+    assert!(jobs(&fx).iter().any(|j| matches!(j, Job::Stop { .. })));
+    assert!(
+        sends(&end_turn(&mut e, train)).is_empty(),
+        "held for the Stopped"
+    );
+    assert!(sends(&send_text(&mut e, train, "more")).is_empty());
+    let fx = orch(
+        &mut e,
+        OrchEvent::Stopped {
+            train,
+            session_alive: true,
+        },
+    );
+    assert!(
+        sends(&fx).is_empty(),
+        "a plain stop sends nothing by itself"
+    );
+    assert_eq!(
+        queued(&e),
+        [("later".to_string(), false), ("more".to_string(), false)]
+    );
+    assert_eq!(
+        sends(&send_text(&mut e, train, "now")),
+        [(train, "later".to_string())]
+    );
+}
+
+/// Re-review 2026-12-21: a stop with no process to interrupt fails as a job, not the station,
+/// and ends the wait; the redirect goes out when the turn ends.
+#[test]
+fn a_failed_stop_job_ends_the_wait() {
+    let (mut e, train) = running();
+    cmd(
+        &mut e,
+        Command::Redirect {
+            train,
+            text: "go".into(),
+            at: t("09:25:00"),
+        },
+    );
+    orch(
+        &mut e,
+        OrchEvent::JobFailed {
+            what: "stop".into(),
+            train: Some(train),
+            reason: "no process".into(),
+        },
+    );
+    let s = e.snapshot();
+    assert!(!matches!(s.trains[&train].state, TrainState::Failed(_)));
+    assert!(
+        s.alerts
+            .iter()
+            .any(|a| a.is_open() && a.id.0 == format!("job-failed:stop:{}", train.0))
+    );
+    assert_eq!(sends(&end_turn(&mut e, train)), [(train, "go".to_string())]);
 }
 
 /// An exit instead of the interrupt's `Stopped` leaves nothing to wait for.

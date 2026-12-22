@@ -1827,3 +1827,21 @@ fn checks_cannot_push_or_publish() {
     assert!(rig.log("argv-gh.log").is_empty(), "gh never ran");
     drop(o);
 }
+
+/// Re-review 2026-12-21: a stop with no live process names its train, so the engine can stop
+/// waiting for an interrupt that will never land.
+#[test]
+fn a_stop_without_a_process_names_its_train() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::Stop { train: TrainId(9) });
+    match next(&rt, &mut rx) {
+        OrchEvent::JobFailed { what, train, .. } => {
+            assert_eq!(what, "stop");
+            assert_eq!(train, Some(TrainId(9)));
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(o);
+}
