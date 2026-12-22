@@ -1903,6 +1903,66 @@ fn a_request_push_with_nothing_new_tells_the_train() {
     );
 }
 
+/// Review nit 2026-12-21: with the PR's address unknown the answer does not end in an empty
+/// "Its pull request:".
+#[test]
+fn a_nothing_new_answer_names_no_unknown_pull_request() {
+    let mut e = one(step("a", "Lay the groundwork", &[], 1.0));
+    let train = agent(&e, "a");
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "early".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!()
+    };
+    orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    let alert = AlertId(key.clone());
+    answer(&mut e, &alert, Choice::Options(vec![0]));
+    orch(
+        &mut e,
+        OrchEvent::PrsOpened {
+            alert,
+            urls: Vec::new(),
+        },
+    );
+
+    let fx = signal(
+        &mut e,
+        train,
+        Signal::RequestPush {
+            reason: "again".into(),
+        },
+    );
+    let [(key, prs)] = &fills(&fx)[..] else {
+        panic!("{:?}", jobs(&fx))
+    };
+    let fx = orch(
+        &mut e,
+        OrchEvent::PrsFilled {
+            alert_key: key.clone(),
+            prs: filled(prs),
+        },
+    );
+    assert!(!e.snapshot().alerts.iter().any(|a| a.id.0 == *key));
+    assert!(
+        sends(&fx)
+            .iter()
+            .any(|(t, s)| *t == train && s.contains("nothing new") && !s.contains("pull request:")),
+        "{:?}",
+        sends(&fx)
+    );
+}
+
 /// Re-review 2026-12-21: commits made after a `request_push` are offered for a push at the
 /// end of the plan, and the approval says the PR is already open.
 #[test]

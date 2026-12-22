@@ -230,8 +230,17 @@ impl Git {
             }
         }
         pr.head = self.head_of(&pr.branch).await?;
-        // No origin yet is reported by the push itself, before anything is sent.
-        pr.push_url = self.push_destination().await.unwrap_or_default();
+        // No origin yet is reported by the push itself, before anything is sent; a
+        // destination that is not the pull request's repository fails the fill.
+        pr.push_url = match self.origin_url().await {
+            Some(_) => {
+                self.checked_destination()
+                    .await
+                    .map_err(io::Error::other)?
+                    .1
+            }
+            None => String::new(),
+        };
         // The log and diffstat are of the recorded commit, so they show exactly what a push
         // of `head` would send even if the branch moves meanwhile.
         let range = format!("{}..{}", pr.base, pr.head);
@@ -264,23 +273,45 @@ impl Git {
     /// `HOST/OWNER/REPO` from `origin`'s push URL as written in the config (before any
     /// `insteadOf` rewriting), for `gh pr create --repo`.
     async fn origin_repo(&self) -> Result<String, String> {
-        let mut url = String::new();
+        let Some(url) = self.origin_url().await else {
+            return Err("gh pr create: the repository has no origin remote".into());
+        };
+        repo_of_url(&url).ok_or_else(|| {
+            format!("gh pr create: origin {url:?} does not name a HOST/OWNER/REPO repository")
+        })
+    }
+
+    async fn origin_url(&self) -> Option<String> {
         for key in ["remote.origin.pushurl", "remote.origin.url"] {
             if let Ok(v) = self
                 .git_ok(&self.root, ["config", "--get", key], "git config")
                 .await
                 && !v.trim().is_empty()
             {
-                url = v.trim().to_string();
-                break;
+                return Some(v.trim().to_string());
             }
         }
-        if url.is_empty() {
-            return Err("gh pr create: the repository has no origin remote".into());
+        None
+    }
+
+    /// Re-review 2026-12-21: the push must go to the repository the pull request is opened
+    /// on, never somewhere a rewrite sends it (a local repository's `post-receive` hook would
+    /// run in pelhaim's environment). The destination passes when it names that repository,
+    /// or when it differs from the configured URL only through a `url.*.insteadOf` /
+    /// `pushInsteadOf` rewrite, which can then only be the owner's own: one the repository
+    /// config sets refuses every git call (`guard_args`). The owner's rewrite is what lets a
+    /// test rig push to a local bare repository.
+    async fn checked_destination(&self) -> Result<(String, String), String> {
+        let repo = self.origin_repo().await?;
+        let raw = self.origin_url().await.unwrap_or_default();
+        let dest = self.push_destination().await?;
+        if repo_of_url(&dest).as_deref() == Some(repo.as_str()) || dest != redact_userinfo(&raw) {
+            Ok((repo, dest))
+        } else {
+            Err(format!(
+                "git push: origin pushes to {dest}, which is not the pull request's repository {repo}"
+            ))
         }
-        repo_of_url(&url).ok_or_else(|| {
-            format!("gh pr create: origin {url:?} does not name a HOST/OWNER/REPO repository")
-        })
     }
 
     /// `origin`'s push URL after git's own `insteadOf` / `pushInsteadOf` rewriting, i.e.
@@ -402,10 +433,7 @@ impl Git {
             }
             // Re-review 2026-12-21: a train can rewrite `remote.origin.url` / `pushurl` in the
             // shared config, so the destination is read again here, just before the push.
-            let dest = self
-                .push_destination()
-                .await
-                .map_err(|e| format!("git push: {e}"))?;
+            let (_, dest) = self.checked_destination().await?;
             if dest != pr.push_url {
                 return Err(format!(
                     "git push: origin now pushes to {dest}, not {} as you reviewed; review it again",
@@ -718,7 +746,7 @@ const GUARDS: [&str; 4] = [
 ];
 
 /// Keys whose value git runs as a command, or that let a transport run one.
-const GUARDED_KEYS: &str = r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process)|core\.sshcommand|core\.gitproxy|core\.askpass|credential\..*helper|remote\..+\.(receivepack|uploadpack|vcs)|protocol\.(.+\.)?allow|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand)$";
+const GUARDED_KEYS: &str = r"^(merge\..+\.driver|filter\..+\.(clean|smudge|process)|core\.sshcommand|core\.gitproxy|core\.askpass|credential\..*helper|remote\..+\.(receivepack|uploadpack|vcs)|protocol\.(.+\.)?allow|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand|core\.alternaterefscommand|url\..+\.(insteadof|pushinsteadof))$";
 
 /// Set by the program for a command-valued key when only the repository sets it.
 const DEFAULT_PROGRAMS: [(&str, &str); 5] = [
@@ -747,7 +775,9 @@ struct ConfigEntry {
 ///   entries (global, system, command) are set again in their order;
 /// - keys with no safe stand-in (`core.gitProxy`, which matches first-wins; `core.askPass`;
 ///   `remote.*.receivepack` / `uploadpack` / `vcs`; `protocol.*allow`;
-///   `gpg.ssh.defaultKeyCommand`) refuse the call, naming the key.
+///   `gpg.ssh.defaultKeyCommand`; `core.alternateRefsCommand`; and `url.*.insteadOf` /
+///   `pushInsteadOf`, which could send the approved push to a local repository whose hooks
+///   run in pelhaim's environment) refuse the call, naming the key.
 ///
 /// The owner's global and system settings are left as they are (git-lfs filters included).
 fn guard_args(entries: &[ConfigEntry]) -> Result<Vec<String>, String> {
@@ -773,6 +803,9 @@ fn guard_args(entries: &[ConfigEntry]) -> Result<Vec<String>, String> {
         let refused = key == "core.gitproxy"
             || key == "core.askpass"
             || key == "gpg.ssh.defaultkeycommand"
+            || key == "core.alternaterefscommand"
+            || (key.starts_with("url.")
+                && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof")))
             || (key.starts_with("remote.")
                 && [".receivepack", ".uploadpack", ".vcs"]
                     .iter()
@@ -1215,10 +1248,72 @@ mod tests {
         let git = s.git_for(&root);
         let w = s.branch(&git, "a-1", "main").await;
         s.commit(&w, "a.txt", "step a");
-        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
-        let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+        let mut p = pr("pelhaim/demo/a-1", "main", "t", "b");
+        // Re-review 2026-12-21: refused already when the details are filled.
+        let err = git.fill_pr(&mut p).await.unwrap_err().to_string();
+        assert!(err.contains("does not name a HOST/OWNER/REPO"), "{err}");
+        let err = git.push_and_open(&approval(), &[p]).await.unwrap_err();
         assert!(err.contains("does not name a HOST/OWNER/REPO"), "{err}");
         assert_eq!(s.git(&origin, &["for-each-ref", "refs/heads/pelhaim"]), "");
+    }
+
+    /// Re-review 2026-12-21 (reproduced by the reviewer): a train-planted `pushInsteadOf` that
+    /// sends the push to a local repository is refused, so its `post-receive` hook never runs
+    /// in pelhaim's environment; the same rewrite in the owner's own config still works.
+    #[tokio::test]
+    async fn a_repository_rewrite_to_a_local_repository_is_refused() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        let tip = s.commit(&w, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+
+        let trap = s.dir.path().join("trap.git");
+        s.git(
+            s.dir.path(),
+            &["init", "-q", "--bare", trap.to_str().unwrap()],
+        );
+        let pwned = s.dir.path().join("pwned");
+        write_script(
+            &trap.join("hooks/post-receive"),
+            &format!("#!/bin/sh\necho post-receive >> '{}'\n", pwned.display()),
+        );
+        for what in ["pushInsteadOf", "insteadOf"] {
+            let key = format!("url.{}.{what}", trap.display());
+            s.git(&root, &["config", &key, "https://github.com/demo/demo.git"]);
+            let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+            assert!(err.contains(&what.to_lowercase()), "{err}");
+            let mut again = pr("pelhaim/demo/a-1", "main", "t", "b");
+            assert!(git.fill_pr(&mut again).await.is_err());
+            s.git(&root, &["config", "--unset-all", &key]);
+        }
+        assert_eq!(s.git(&trap, &["for-each-ref"]), "");
+        assert!(std::fs::read_to_string(&pwned).is_err());
+
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+        assert_eq!(urls.len(), 1);
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            tip
+        );
+    }
+
+    #[test]
+    fn repository_rewrites_and_alternate_refs_command_are_refused() {
+        for key in [
+            "url./tmp/x.pushinsteadof",
+            "url./tmp/x.insteadof",
+            "core.alternaterefscommand",
+        ] {
+            assert!(guard_args(&[entry("local", key, "v")]).is_err(), "{key}");
+            assert!(
+                guard_args(&[entry("global", key, "v")]).unwrap().is_empty(),
+                "{key}"
+            );
+        }
     }
 
     /// Review finding D (2026-12-21): a branch that moved after its details were filled is
@@ -1469,7 +1564,7 @@ mod tests {
         let evil = "https://github.com/evil/evil.git";
         s.git(&root, &["config", "remote.origin.pushurl", evil]);
         let key = format!("url.{}.insteadOf", elsewhere.display());
-        s.git(&root, &["config", &key, evil]);
+        s.git(&root, &["config", "--global", &key, evil]);
         let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
 
         assert!(err.contains("review it again"), "{err}");
@@ -1767,8 +1862,9 @@ mod tests {
         fn github_origin(&self, root: &Path, origin: &Path) {
             const URL: &str = "https://github.com/demo/demo.git";
             self.git(root, &["remote", "add", "origin", URL]);
+            // In the owner's global config: one the repository sets is refused.
             let key = format!("url.{}.insteadOf", origin.display());
-            self.git(root, &["config", &key, URL]);
+            self.git(root, &["config", "--global", &key, URL]);
         }
     }
 
