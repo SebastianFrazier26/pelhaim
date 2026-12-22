@@ -866,6 +866,59 @@ async fn interrupt_in_band_reports_stopped_alive() {
     assert_eq!(lines.last().unwrap()["message"]["content"], "Go on.");
 }
 
+/// Owner ruling 2026-12-21: an interrupt that lands after the turn's `result` does nothing to
+/// the process (no control request, no SIGINT); it is reported as Stopped with the session
+/// alive, and the next message runs as a turn.
+#[tokio::test]
+async fn interrupt_after_the_turn_ended_is_a_no_op() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"on_interrupt": "ignore"},
+            {"emit": init()},
+            {"emit": result("first")},
+            {"await_stdin": "user"},
+            {"emit": text("the redirect")},
+            {"emit": result("second")},
+        ]),
+    );
+    let (handle, mut rx) = rig.spawn().await;
+    handle.set_grace(Grace {
+        interrupt_ack: Duration::from_millis(200),
+        ..Grace::default()
+    });
+    until(&mut rx, is_turn_ended).await;
+    let pid = rig.pid(0);
+    handle.interrupt().await;
+    let events = until(&mut rx, |e| matches!(e, OrchEvent::Stopped { .. })).await;
+    assert_eq!(
+        events.last(),
+        Some(&OrchEvent::Stopped {
+            train: TrainId(7),
+            session_alive: true
+        })
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(alive(pid), "no SIGINT after the ack deadline");
+
+    handle.send("Do this instead.").await.unwrap();
+    let after = until(&mut rx, is_turn_ended).await;
+    assert!(after.iter().any(|e| is_text(e, "the redirect")));
+    handle.close().await;
+    drain(&mut rx).await;
+    let control = rig
+        .log("stdin-claude.log")
+        .iter()
+        .filter(|l| {
+            l["line"]
+                .as_str()
+                .is_some_and(|t| t.contains("control_request"))
+        })
+        .count();
+    assert_eq!(control, 0, "no interrupt request was written");
+}
+
 #[tokio::test]
 async fn interrupt_falls_back_to_sigint_without_ack() {
     let rig = Rig::new();
