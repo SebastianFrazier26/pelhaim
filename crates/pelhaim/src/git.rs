@@ -236,7 +236,14 @@ impl Git {
         let log = self
             .git_ok(
                 &self.root,
-                ["log", "--no-color", "--format=%h %s", &range],
+                [
+                    "log",
+                    "--no-color",
+                    "--no-textconv",
+                    "--no-ext-diff",
+                    "--format=%h %s",
+                    &range,
+                ],
                 "git log",
             )
             .await
@@ -320,7 +327,18 @@ impl Git {
 
     async fn stat(&self, dir: &Path, range: &str) -> io::Result<String> {
         let out = self
-            .git_ok(dir, ["diff", "--no-color", "--stat", range], "git diff")
+            .git_ok(
+                dir,
+                [
+                    "diff",
+                    "--no-color",
+                    "--no-textconv",
+                    "--no-ext-diff",
+                    "--stat",
+                    range,
+                ],
+                "git diff",
+            )
             .await
             .map_err(io::Error::other)?;
         Ok(out
@@ -367,7 +385,8 @@ impl Git {
             // the destination keeps the push off every ref but the train's own.
             let refspec = format!("{}:refs/heads/{}", pr.head, pr.branch);
             let mut push = child(&self.git_bin);
-            push.arg("-C")
+            push.args(GUARDS)
+                .arg("-C")
                 .arg(&self.root)
                 .args(["push", "origin", &refspec]);
             let out = output_within(push, self.limits.push, None)
@@ -580,9 +599,47 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let drivers = self.repo_commands(dir).await?;
         let mut c = child(&self.git_bin);
-        c.arg("-C").arg(dir).args(args);
+        c.args(GUARDS).args(drivers).arg("-C").arg(dir).args(args);
         output_within(c, self.limits.other, None).await
+    }
+
+    /// `-c` overrides that switch off every merge driver and clean/smudge/process filter the
+    /// config names: a train can write the shared repository config, and pelhaim's own git
+    /// runs in pelhaim's environment, with its credentials (re-review 2026-12-21). An emptied
+    /// merge driver makes that file a conflict; an emptied filter leaves the bytes as stored.
+    async fn repo_commands(&self, dir: &Path) -> io::Result<Vec<String>> {
+        let mut c = child(&self.git_bin);
+        c.args(GUARDS).arg("-C").arg(dir).args([
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^(merge|filter)\..+\.(driver|clean|smudge|process)$",
+        ]);
+        let out = output_within(c, self.limits.other, None).await?;
+        // Exit 1 is "no such key"; anything else (not a repository yet) leaves nothing to undo.
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::new();
+        for key in String::from_utf8_lossy(&out.stdout).lines() {
+            let key = key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            args.push("-c".to_string());
+            args.push(format!("{key}="));
+            if let Some(name) = key
+                .strip_prefix("filter.")
+                .and_then(|k| k.rsplit_once('.'))
+                .map(|(n, _)| n)
+            {
+                args.push("-c".to_string());
+                args.push(format!("filter.{name}.required=false"));
+            }
+        }
+        Ok(args)
     }
 
     /// Stdout on success, else `"<what>: <first error line>"`.
@@ -602,6 +659,15 @@ impl Git {
         }
     }
 }
+
+/// Re-review 2026-12-21: no hook or fsmonitor command a train could configure runs inside
+/// pelhaim's own git calls, the approved push's pre-push hook included.
+const GUARDS: [&str; 4] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+];
 
 fn child(program: &Path) -> Command {
     let mut c = Command::new(program);
@@ -1137,6 +1203,90 @@ mod tests {
         );
     }
 
+    /// Re-review 2026-12-21: hooks, merge drivers and filters a train writes into the shared
+    /// repository config never run in pelhaim's own git calls; the approved push still works.
+    #[tokio::test]
+    async fn own_git_runs_no_repository_configured_command() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        let origin = s.dir.path().join("origin.git");
+        s.git(
+            s.dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                root.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
+        s.github_origin(&root, &origin);
+        let git = s.git_for(&root);
+        let wa = s.branch(&git, "a-1", "main").await;
+        s.commit(&wa, "f.txt", "from a");
+        let wb = s.branch(&git, "b-2", "main").await;
+        s.commit(&wb, "f.txt", "from b");
+        std::fs::write(
+            root.join(".gitattributes"),
+            "* merge=evil filter=evil diff=evil\n",
+        )
+        .unwrap();
+        s.git(&root, &["add", ".gitattributes"]);
+        s.git(&root, &["commit", "-q", "-m", "attributes"]);
+
+        let pwned = s.dir.path().join("pwned");
+        let mark = |what: &str| format!("echo {what} >> '{}'; cat", pwned.display());
+        let hooks = s.dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for hook in [
+            "pre-push",
+            "post-checkout",
+            "post-merge",
+            "pre-commit",
+            "reference-transaction",
+        ] {
+            write_script(&hooks.join(hook), &format!("#!/bin/sh\n{}\n", mark(hook)));
+        }
+        for (k, v) in [
+            ("core.hooksPath", hooks.display().to_string()),
+            ("merge.evil.driver", mark("merge-driver")),
+            ("filter.evil.smudge", mark("smudge")),
+            ("filter.evil.clean", mark("clean")),
+            ("filter.evil.process", mark("process")),
+            ("filter.evil.required", "true".into()),
+            ("diff.evil.textconv", mark("textconv")),
+            ("core.fsmonitor", mark("fsmonitor")),
+        ] {
+            s.git(&root, &["config", k, &v]);
+        }
+
+        let req = WorktreeReq {
+            station: StationId(3),
+            project: "demo".to_string(),
+            branch: "pelhaim/demo/c-3".to_string(),
+            path_leaf: "c-3".to_string(),
+            base: "main".to_string(),
+            merge: vec!["pelhaim/demo/a-1".into(), "pelhaim/demo/b-2".into()],
+        };
+        let out = git.prepare(&req, &s.dir.path().join("worktrees")).await;
+        assert!(matches!(out, WorktreeOutcome::Conflict { .. }), "{out:?}");
+        let prs = [pr("pelhaim/demo/a-1", "main", "Step a", "body")];
+        let urls = git
+            .push_and_open(&approval(), &filled(&git, &prs).await)
+            .await
+            .unwrap();
+        assert_eq!(urls, ["https://example.invalid/pr/1"]);
+        assert!(
+            !s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"])
+                .is_empty()
+        );
+        assert!(
+            std::fs::read_to_string(&pwned).is_err(),
+            "{}",
+            std::fs::read_to_string(&pwned).unwrap_or_default()
+        );
+    }
+
     #[tokio::test]
     async fn push_without_origin_reports_error() {
         let s = Sandbox::new();
@@ -1272,7 +1422,7 @@ mod tests {
         let mut git = s.git_for(&root);
         let w = s.branch(&git, "a-1", "main").await;
         s.commit(&w, "a.txt", "step a");
-        s.slow(false, "[ \"$3\" = push ]");
+        s.slow(false, "echo \" $* \" | grep -q ' push origin '");
         git.limits.push = SHORT;
 
         let started = std::time::Instant::now();
@@ -1318,7 +1468,7 @@ mod tests {
         let s = Sandbox::new();
         let root = s.repo();
         let mut git = s.git_for(&root);
-        s.slow(false, "[ \"$3 $4\" = \"worktree add\" ]");
+        s.slow(false, "echo \" $* \" | grep -q ' worktree add '");
         // Not SHORT: the fast calls before `worktree add` run under this limit too, and a
         // first `/usr/bin/git` (an xcrun shim on macOS) can take that long.
         git.limits.other = Duration::from_secs(3);
