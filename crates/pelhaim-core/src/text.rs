@@ -39,13 +39,14 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 
 /// GitHub notifies `@name` (and `@org/team`) wherever it starts a word. Each such `@`
 /// becomes the fullwidth `＠` (U+FF20), which GitHub does not parse and the owner can still
-/// read; an address like `a@b.org` is left alone.
+/// read; an address like `a@b.org` is left alone. One after a backtick is neutralised too
+/// (re-review 2026-12-21): a stray backtick opens no code span, and GitHub would notify.
 pub fn neutralize_mentions(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev: Option<char> = None;
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_' || p == '`'));
+        let starts_word = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_'));
         let names = chars
             .peek()
             .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '-' || *n == '_');
@@ -145,10 +146,10 @@ mod tests {
     }
 
     #[test]
-    fn mentions_are_neutralised_but_addresses_and_code_are_not() {
+    fn mentions_are_neutralised_but_addresses_are_not() {
         assert_eq!(
             neutralize_mentions("@a hi (@b-c), x@y.z, `@code`, @ alone, @@d"),
-            "\u{FF20}a hi (\u{FF20}b-c), x@y.z, `@code`, @ alone, @\u{FF20}d"
+            "\u{FF20}a hi (\u{FF20}b-c), x@y.z, `\u{FF20}code`, @ alone, @\u{FF20}d"
         );
     }
 }
