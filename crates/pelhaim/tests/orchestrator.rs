@@ -1765,3 +1765,57 @@ fn trains_cannot_push_or_publish_but_an_approved_push_still_does() {
         drop(o);
     }
 }
+
+/// Re-review 2026-12-21: acceptance checks run code the train wrote, so they run under the
+/// train's push block too.
+#[test]
+fn checks_cannot_push_or_publish() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    o.run(Job::PrepareWorktree(pelhaim_core::WorktreeReq {
+        station: StationId(1),
+        project: "proj".into(),
+        branch: "pelhaim/proj/check-7".into(),
+        path_leaf: "check-7".into(),
+        base: "main".into(),
+        merge: Vec::new(),
+    }));
+    let OrchEvent::WorktreeReady { path, .. } = next(&rt, &mut rx) else {
+        panic!("no worktree");
+    };
+    let origin = rig.root().join("origin.git");
+    let script = "git push origin HEAD:refs/heads/from-check; echo \"git $?\"; \
+                  gh pr create --title t --body b; echo \"gh $?\"; \
+                  echo \"token=$GH_TOKEN sock=${SSH_AUTH_SOCK:-none}\"";
+    o.run(Job::RunChecks {
+        station: StationId(1),
+        worktree: path,
+        project: "proj".into(),
+        base: "main".into(),
+        checks: vec![s(&["/bin/sh", "-c", script])],
+        attempt: 1,
+    });
+    let results = loop {
+        match next(&rt, &mut rx) {
+            OrchEvent::ChecksFinished { results, .. } => break results,
+            OrchEvent::JobFailed { reason, .. } => panic!("{reason}"),
+            _ => {}
+        }
+    };
+    let out = &results[0].output_tail;
+    assert!(!out.contains("git 0"), "{out}");
+    assert!(!out.contains("gh 0"), "{out}");
+    assert!(out.contains("pelhaim-push-blocked"), "{out}");
+    assert!(out.contains("sock=none"), "{out}");
+    assert!(
+        !out.contains("token=\n") && !out.contains("token= "),
+        "{out}"
+    );
+    assert_eq!(
+        rig.git(&origin, &["for-each-ref", "--format=%(refname)"]),
+        ""
+    );
+    assert!(rig.log("argv-gh.log").is_empty(), "gh never ran");
+    drop(o);
+}
