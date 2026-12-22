@@ -9,7 +9,12 @@ pub const CLAUDE_DISALLOWED: &[&str] = &[
     "Bash(git push *)",
     "Bash(git -C * push *)",
     "Bash(env git push *)",
+    // `send-pack` ignores `pushInsteadOf`, and a `gh` called by path skips the stand-in.
+    "Bash(git send-pack *)",
+    "Bash(git -C * send-pack *)",
+    "Bash(git-send-pack *)",
     "Bash(gh *)",
+    "Bash(*/gh *)",
     "Bash(git merge *)",
 ];
 
@@ -115,6 +120,17 @@ pub fn codex_permission_args(p: &Policy) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_pack_and_gh_by_path_are_denied() {
+        for t in [
+            "Bash(git send-pack *)",
+            "Bash(git -C * send-pack *)",
+            "Bash(*/gh *)",
+        ] {
+            assert!(CLAUDE_DISALLOWED.contains(&t), "{t}");
+        }
+    }
     use crate::config::{ApprovalOverride, ProjectEntry, ProjectOverride};
 
     fn s(v: &[&str]) -> Vec<String> {
