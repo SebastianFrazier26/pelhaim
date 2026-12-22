@@ -1641,6 +1641,45 @@ fn a_failed_stop_job_ends_the_wait() {
     assert_eq!(sends(&end_turn(&mut e, train)), [(train, "go".to_string())]);
 }
 
+/// Re-review 2026-12-21: a failed Stop on an idle train sends nothing; queued messages wait,
+/// as after any plain Stop.
+#[test]
+fn a_failed_stop_on_an_idle_train_keeps_the_queue_waiting() {
+    let (mut e, train) = running();
+    send_text(&mut e, train, "later");
+    cmd(
+        &mut e,
+        Command::StopTrain {
+            train,
+            at: t("09:25:00"),
+        },
+    );
+    orch(
+        &mut e,
+        OrchEvent::Stopped {
+            train,
+            session_alive: true,
+        },
+    );
+    cmd(
+        &mut e,
+        Command::StopTrain {
+            train,
+            at: t("09:26:00"),
+        },
+    );
+    let fx = orch(
+        &mut e,
+        OrchEvent::JobFailed {
+            what: "stop".into(),
+            train: Some(train),
+            reason: "no process".into(),
+        },
+    );
+    assert!(sends(&fx).is_empty(), "{:?}", sends(&fx));
+    assert_eq!(queued(&e), [("later".to_string(), false)]);
+}
+
 /// An exit instead of the interrupt's `Stopped` leaves nothing to wait for.
 #[test]
 fn an_exit_clears_a_pending_redirect_interrupt() {

@@ -755,15 +755,13 @@ impl Engine {
     /// Retry; otherwise, or once the station is no longer Active, a Failure is raised.
     pub(super) fn job_failed(&mut self, what: &str, train: Option<TrainId>, reason: &str) -> bool {
         let text = format!("{what} failed: {reason}");
-        // No interrupt is coming: stop waiting for it, and the train keeps its station.
+        // No interrupt is coming: stop waiting for it; the train keeps its station.
         if what == "stop"
             && let Some(t) = train.filter(|&t| self.drives(t))
         {
-            let a = self.agent(t);
-            a.interrupting = false;
-            if !a.in_turn {
-                self.flush_outbox(t);
-            }
+            // Queued messages keep waiting, as after any plain Stop; the turn's end (if one
+            // is running) sends a waiting redirect.
+            self.agent(t).interrupting = false;
             let line = self.tracks[&self.trains[&t].track].line.clone();
             let id = AlertId(format!("job-failed:{what}:{}", t.0));
             self.raise_failure(id, Some(t), line, text, self.now);
