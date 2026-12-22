@@ -684,7 +684,7 @@ impl Engine {
             return;
         };
         if self.drives(train) && self.active_step(train).is_some() {
-            self.send(train, text);
+            self.enqueue(train, text, false, self.now);
         }
     }
 

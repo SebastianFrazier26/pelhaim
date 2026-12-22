@@ -109,6 +109,8 @@ pub fn agent_actions(snap: &Snapshot, a: &Train) -> Vec<(InsetAction, &'static s
     }
     let mut out = Vec::new();
     if drives(a) {
+        out.push((InsetAction::Message, "[M] Message"));
+        out.push((InsetAction::Redirect, "[D] Redirect"));
         out.push((InsetAction::TakeOver, "[T] Take over"));
         out.push((InsetAction::Stop, "[S] Stop"));
     }
@@ -169,8 +171,25 @@ pub fn info_lines(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba)
         .collect()
 }
 
-/// `info_lines`, each with the agent it is the row of.
-fn info_rows(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba, Option<TrainId>)> {
+pub const QUEUED_CHARS: usize = 40;
+
+/// A queued message's inset row; clicking it cancels the message.
+pub fn queued_row(m: &pelhaim_core::QueuedMessage) -> String {
+    let kind = if m.redirect { "redirect" } else { "queued" };
+    format!(
+        "… {kind}: {}  [x]",
+        truncate_chars(&pelhaim_core::sanitize_line(&m.text), QUEUED_CHARS)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RowHit {
+    Agent(TrainId),
+    Queued(TrainId, u64),
+}
+
+/// `info_lines`, each with what clicking it does.
+fn info_rows(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba, Option<RowHit>)> {
     let lt = line_train_of(snap, t.id);
     let (number, state) = lt
         .as_ref()
@@ -210,8 +229,11 @@ fn info_rows(snap: &Snapshot, t: &Train, p: &Palette) -> Vec<(String, Rgba, Opti
             out.push((
                 agent_row(m),
                 block_color(p, block_state(&m.state)),
-                Some(m.id),
+                Some(RowHit::Agent(m.id)),
             ));
+            for q in snap.queued.iter().filter(|q| q.train == m.id) {
+                out.push((queued_row(q), p.wait, Some(RowHit::Queued(m.id, q.id))));
+            }
         }
     } else if members.len() > 1 {
         out.push((
@@ -383,21 +405,27 @@ pub fn draw(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     let action_rows = flow_buttons(&actions, wc);
     let text_end = buttons_y - action_rows.len() as f32 * LINE_H;
     let mut y = body.y + 16.0;
-    for (s, c, agent) in info_rows(inp.snap, t, &p) {
+    for (s, c, row_hit) in info_rows(inp.snap, t, &p) {
         if y + LINE_H > text_end {
             break;
         }
-        if let Some(id) = agent {
+        if let Some(rh) = row_hit {
             let rr = R {
                 x: x - 2.0,
                 y: y - 1.5,
                 w: w + 4.0,
                 h: LINE_H,
             };
-            if selected == Some(id) {
-                ov.rect(&mut out.list, rr, p.frame_dash.alpha(HIGHLIGHT_ALPHA));
-            }
-            ov.hit(out, rr, Hit::InsetAction(InsetAction::Agent(id)));
+            let act = match rh {
+                RowHit::Agent(id) => {
+                    if selected == Some(id) {
+                        ov.rect(&mut out.list, rr, p.frame_dash.alpha(HIGHLIGHT_ALPHA));
+                    }
+                    InsetAction::Agent(id)
+                }
+                RowHit::Queued(train, id) => InsetAction::CancelQueued(train, id),
+            };
+            ov.hit(out, rr, Hit::InsetAction(act));
         }
         ov.text(&mut out.list, &truncate_chars(&s, wc), x, y, Cut::C5x7, c);
         y += LINE_H;

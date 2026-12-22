@@ -1778,13 +1778,15 @@ fn request_push_raises_the_approval_and_the_train_hears_the_answer() {
     assert_eq!(out, AnswerOutcome::Accepted);
     assert!(pushes(&fx).is_empty(), "Decline pushes nothing");
     assert_eq!(decisions(&fx).len(), 1, "Decline is an owner decision");
-    assert!(
-        sends(&fx)
+    // The train is mid-turn, so the answer waits in its queue (M3a) rather than cutting in.
+    let told = |e: &Engine, word: &str| {
+        e.snapshot()
+            .queued
             .iter()
-            .any(|(t, s)| *t == train && s.contains("declined")),
-        "{:?}",
-        sends(&fx)
-    );
+            .any(|q| q.train == train && q.text.contains(word))
+    };
+    assert!(told(&e, "declined"), "{:?}", e.snapshot().queued);
+    assert!(sends(&fx).is_empty());
 
     let fx = signal(
         &mut e,
@@ -1814,11 +1816,8 @@ fn request_push_raises_the_approval_and_the_train_hears_the_answer() {
             urls: vec!["https://example.invalid/pr/1".into()],
         },
     );
-    assert!(
-        sends(&fx)
-            .iter()
-            .any(|(t, s)| *t == train && s.contains("approved"))
-    );
+    assert!(sends(&fx).is_empty());
+    assert!(told(&e, "approved"));
 
     // Re-review 2026-12-21: at the end the branch is offered again, marked as already open;
     // with no commit since the push nothing is raised.
@@ -1886,7 +1885,7 @@ fn a_request_push_with_nothing_new_tells_the_train() {
     let [(key, prs)] = &fills(&fx)[..] else {
         panic!("{:?}", jobs(&fx))
     };
-    let fx = orch(
+    orch(
         &mut e,
         OrchEvent::PrsFilled {
             alert_key: key.clone(),
@@ -1894,12 +1893,13 @@ fn a_request_push_with_nothing_new_tells_the_train() {
         },
     );
     assert!(!e.snapshot().alerts.iter().any(|a| a.id.0 == *key));
+    // The train is mid-turn, so the answer waits in its queue (M3a).
+    let queued = e.snapshot().queued;
     assert!(
-        sends(&fx)
+        queued
             .iter()
-            .any(|(t, s)| *t == train && s.contains("nothing new") && s.contains("pr/1")),
-        "{:?}",
-        sends(&fx)
+            .any(|q| q.train == train && q.text.contains("nothing new") && q.text.contains("pr/1")),
+        "{queued:?}"
     );
 }
 
@@ -1946,20 +1946,20 @@ fn a_nothing_new_answer_names_no_unknown_pull_request() {
     let [(key, prs)] = &fills(&fx)[..] else {
         panic!("{:?}", jobs(&fx))
     };
-    let fx = orch(
+    orch(
         &mut e,
         OrchEvent::PrsFilled {
             alert_key: key.clone(),
             prs: filled(prs),
         },
     );
-    assert!(!e.snapshot().alerts.iter().any(|a| a.id.0 == *key));
+    // The train is mid-turn, so the answer waits in its queue (M3a).
+    let queued = e.snapshot().queued;
     assert!(
-        sends(&fx)
-            .iter()
-            .any(|(t, s)| *t == train && s.contains("nothing new") && !s.contains("pull request:")),
-        "{:?}",
-        sends(&fx)
+        queued.iter().any(|q| q.train == train
+            && q.text.contains("nothing new")
+            && !q.text.contains("pull request:")),
+        "{queued:?}"
     );
 }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use super::owner::{DECISION_TITLE_CHARS, DecisionRow, QUESTION_TITLE_CHARS};
@@ -9,6 +9,7 @@ use crate::ids::{AlertId, DecisionId, PlanId, SessionKey, TrainId};
 use crate::model::{AlertKind, LineKey, Origin, RuntimeRef, StationStatus, TrainState, Who};
 use crate::number::format_train_number;
 use crate::orch::{Job, Signal};
+use crate::snapshot::QueuedMessage;
 use crate::text::truncate_chars;
 
 const PAUSED_LABEL: &str = "stopped by owner";
@@ -33,6 +34,13 @@ pub(super) struct Agent {
     owner_turn: bool,
     /// Its station is Done and the orchestrator reported its process gone.
     ended: bool,
+    /// A redirect's interrupt is in flight. Its `Stopped` can land after the turn ended on
+    /// its own; until it does nothing is sent, or that late `Stopped` would mark the
+    /// redirect's own turn as stopped and idle.
+    interrupting: bool,
+    /// Owner messages held until the turn ends (or, for a redirect, until the interrupt
+    /// lands): once written to the CLI they could no longer be cancelled.
+    outbox: VecDeque<QueuedMessage>,
 }
 
 /// The owner's answer to a parked default.
@@ -184,7 +192,9 @@ impl Engine {
         if !self.trains.contains_key(&train) {
             return false;
         }
-        self.agent(train).ended = true;
+        let a = self.agent(train);
+        a.ended = true;
+        a.interrupting = false;
         true
     }
 
@@ -214,6 +224,7 @@ impl Engine {
         a.signalled = false;
         a.dormant = false;
         a.ended = false;
+        a.interrupting = false;
         if let Some(label) = a.paused.take() {
             self.train_mut(train).label = label;
         }
@@ -235,6 +246,87 @@ impl Engine {
         }
         let key = self.trains[&train].session.clone();
         set_session(&mut e, key) && self.fold_event(e)
+    }
+
+    /// A redirect goes ahead of plain messages and interrupts a running turn; anything
+    /// else waits its turn. An idle train is sent the front message at once.
+    pub(super) fn enqueue(&mut self, train: TrainId, text: String, redirect: bool, at: Ts) {
+        self.next_msg += 1;
+        let msg = QueuedMessage {
+            id: self.next_msg,
+            train,
+            text,
+            at,
+            redirect,
+        };
+        let a = self.agent(train);
+        if redirect {
+            let pos = a.outbox.iter().take_while(|m| m.redirect).count();
+            a.outbox.insert(pos, msg);
+        } else {
+            a.outbox.push_back(msg);
+        }
+        if a.in_turn && !a.dormant {
+            if redirect && !a.interrupting {
+                a.interrupting = true;
+                self.effects.push(Effect::Job(Job::Stop { train }));
+            }
+        } else {
+            self.flush_outbox(train);
+        }
+    }
+
+    pub(super) fn cancel_queued(&mut self, train: TrainId, id: u64) -> bool {
+        let Some(a) = self.agents.get_mut(&train) else {
+            return false;
+        };
+        let before = a.outbox.len();
+        a.outbox.retain(|m| m.id != id);
+        a.outbox.len() != before
+    }
+
+    /// Sends the front queued message, if the train can take it now.
+    fn flush_outbox(&mut self, train: TrainId) -> bool {
+        if !self.drives(train) || self.station_failed(train) {
+            return false;
+        }
+        let Some(text) = self
+            .agents
+            .get(&train)
+            .filter(|a| !a.interrupting)
+            .and_then(|a| a.outbox.front())
+            .map(|m| m.text.clone())
+        else {
+            return false;
+        };
+        // Popped only once sent: a message the train cannot take stays queued, visible
+        // and cancellable, instead of vanishing.
+        let sent = self.send(train, text);
+        if sent {
+            self.agent(train).outbox.pop_front();
+            // Its turn's "stopped without declaring the step complete" is answered by this.
+            self.expire_where(|a| {
+                a.train == Some(train) && a.is_open() && matches!(a.kind, AlertKind::Stopped { .. })
+            });
+        }
+        sent
+    }
+
+    /// The owner's Stop. Like a redirect's interrupt, one sent during a turn is waited for:
+    /// if the turn ends on its own first, nothing queued goes out until its `Stopped`.
+    pub(super) fn stop_train(&mut self, train: TrainId) {
+        let a = self.agent(train);
+        if a.in_turn && !a.dormant {
+            a.interrupting = true;
+        }
+        self.effects.push(Effect::Job(Job::Stop { train }));
+    }
+
+    pub(super) fn queued_messages(&self) -> Vec<QueuedMessage> {
+        self.agents
+            .values()
+            .flat_map(|a| a.outbox.iter().cloned())
+            .collect()
     }
 
     /// Sends to a train pelhaim drives; the train runs again.
@@ -540,6 +632,7 @@ impl Engine {
         if !std::mem::take(&mut a.signalled) && !waiting {
             self.raise_stopped(train, true);
         }
+        self.flush_outbox(train);
         true
     }
 
@@ -583,6 +676,8 @@ impl Engine {
         if !self.drives(train) {
             return false;
         }
+        // An exit, not a `Stopped`: no interrupt is left to wait for.
+        self.agent(train).interrupting = false;
         let Some((plan, step)) = self.active_step(train) else {
             return false;
         };
@@ -611,6 +706,7 @@ impl Engine {
         let a = self.agent(train);
         let (path, label) = (a.path.clone(), a.paused.take());
         a.in_turn = false;
+        a.interrupting = false;
         let t = self.train_mut(train);
         if let Some(label) = label {
             t.label = label;
@@ -659,6 +755,18 @@ impl Engine {
     /// Retry; otherwise, or once the station is no longer Active, a Failure is raised.
     pub(super) fn job_failed(&mut self, what: &str, train: Option<TrainId>, reason: &str) -> bool {
         let text = format!("{what} failed: {reason}");
+        // No interrupt is coming: stop waiting for it; the train keeps its station.
+        if what == "stop"
+            && let Some(t) = train.filter(|&t| self.drives(t))
+        {
+            // Queued messages keep waiting, as after any plain Stop; the turn's end (if one
+            // is running) sends a waiting redirect.
+            self.agent(t).interrupting = false;
+            let line = self.tracks[&self.trains[&t].track].line.clone();
+            let id = AlertId(format!("job-failed:{what}:{}", t.0));
+            self.raise_failure(id, Some(t), line, text, self.now);
+            return true;
+        }
         if let Some(t) = train
             && self.drives(t)
             && let Some((plan, step)) = self.active_step(t)
@@ -684,6 +792,7 @@ impl Engine {
         let a = self.agent(train);
         a.in_turn = false;
         a.signalled = false;
+        a.interrupting = false;
         if !session_alive {
             self.fail_step(plan, &step, PAUSED_LABEL.into(), self.now);
             return true;
@@ -695,6 +804,14 @@ impl Engine {
         if !paused {
             let label = std::mem::replace(&mut t.label, PAUSED_LABEL.into());
             self.agent(train).paused = Some(label);
+        }
+        // A plain Stop leaves queued messages waiting; a redirect asked for this interrupt.
+        if self.agents[&train]
+            .outbox
+            .front()
+            .is_some_and(|m| m.redirect)
+        {
+            self.flush_outbox(train);
         }
         true
     }

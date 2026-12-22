@@ -31,6 +31,10 @@ pub struct ViewState {
     pub console_focused: bool,
     pub radio_log_open: bool,
     pub radio_log: Vec<CardRow>,
+    /// Rows scrolled back from the newest; 0 shows the newest.
+    pub radio_log_back: usize,
+    /// Planner requests already announced in the log, so each start and end shows once.
+    pub planning_seen: Vec<pelhaim_core::Planning>,
     pub paused: bool,
     /// The snapshot the board draws while paused; popups and the tray keep the live one.
     pub frozen: Option<Arc<Snapshot>>,
@@ -40,6 +44,17 @@ pub struct ViewState {
     pub field: Option<AlertId>,
     /// The inset's selected agent; `None` means its first row.
     pub inset_agent: Option<TrainId>,
+    /// The console is addressed to one train, so its number is never typed.
+    pub compose: Option<Compose>,
+    /// The console takes a goal for this project, picked in the palette.
+    pub plan_for: Option<String>,
+    pub cmd_palette: Option<crate::cmdpal::PaletteState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Compose {
+    pub train: TrainId,
+    pub redirect: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -83,11 +98,16 @@ impl Default for ViewState {
             console_focused: false,
             radio_log_open: false,
             radio_log: Vec::new(),
+            radio_log_back: 0,
+            planning_seen: Vec::new(),
             paused: false,
             frozen: None,
             shown: BTreeSet::new(),
             field: None,
             inset_agent: None,
+            compose: None,
+            plan_for: None,
+            cmd_palette: None,
         }
     }
 }
@@ -175,10 +195,74 @@ pub enum UiAction {
 }
 
 pub const KEY_ZOOM: f32 = 1.25;
+/// The reply log keeps this many rows; older ones are dropped.
+pub const LOG_KEEP: usize = 500;
+pub const LOG_PAGE: usize = 10;
+
+/// Appends rows to the reply log, dropping the oldest past `LOG_KEEP`, and keeps a
+/// scrolled-back view on the same rows.
+pub fn log_push(view: &mut ViewState, rows: impl IntoIterator<Item = CardRow>) {
+    let before = view.radio_log.len();
+    view.radio_log.extend(rows);
+    let added = view.radio_log.len() - before;
+    if view.radio_log_back > 0 {
+        view.radio_log_back += added;
+    }
+    let over = view.radio_log.len().saturating_sub(LOG_KEEP);
+    view.radio_log.drain(..over);
+    view.radio_log_back = view
+        .radio_log_back
+        .min(view.radio_log.len().saturating_sub(1));
+}
+
+fn log_scroll(view: &mut ViewState, rows: isize) {
+    let max = view.radio_log.len().saturating_sub(1) as isize;
+    view.radio_log_back = (view.radio_log_back as isize + rows).clamp(0, max) as usize;
+}
+
+/// Announces planner requests that started or ended since the last frame.
+fn sync_planning(view: &mut ViewState, snap: &Snapshot) {
+    let mut rows = Vec::new();
+    for p in &snap.planning {
+        if !view.planning_seen.iter().any(|s| s.id == p.id) {
+            let what = if p.revising { "revising" } else { "planning" };
+            rows.push(CardRow {
+                mark: Mark::Pending,
+                text: format!("… {what} {}: {}", p.project, p.goal),
+            });
+        }
+    }
+    for p in &view.planning_seen {
+        if snap.planning.iter().any(|s| s.id == p.id) {
+            continue;
+        }
+        let ready = snap.plans.values().any(|v| {
+            v.plan.status == pelhaim_core::PlanStatus::Draft
+                && v.plan.project == p.project
+                && v.plan.goal == p.goal
+        });
+        rows.push(if ready {
+            CardRow {
+                mark: Mark::Done,
+                text: format!("plan ready for review: {}", p.goal),
+            }
+        } else {
+            CardRow {
+                mark: Mark::Failed,
+                text: format!("planner ended without a plan: {} (see alerts)", p.goal),
+            }
+        });
+    }
+    if !rows.is_empty() {
+        log_push(view, rows);
+    }
+    view.planning_seen = snap.planning.clone();
+}
 pub const POPUP_PAGE: usize = 10;
 pub const DECISION_CARDS: usize = 10;
 
 pub fn sync(view: &mut ViewState, snap: &Snapshot) {
+    sync_planning(view, snap);
     let present = |id: &AlertId| snap.alerts.iter().any(|a| &a.id == id);
     view.shown.retain(|id| present(id));
     if view.popup.as_ref().is_some_and(|p| !present(&p.alert)) {
@@ -218,6 +302,11 @@ pub fn on_input(
     ev: UiInput,
 ) -> Vec<UiAction> {
     match ev {
+        UiInput::Key(k, m) if view.cmd_palette.is_some() => palette_key(view, snap, layout, k, m),
+        UiInput::Key(UiKey::Char('k' | 'K'), m) if m.cmd => {
+            open_palette(view);
+            vec![]
+        }
         UiInput::Key(k, m) if view.console_focused => console_key(view, snap, layout, k, m),
         UiInput::Key(k, m) => board_key(view, snap, layout, viewport, now_s, k, m),
         UiInput::Text(s) => {
@@ -234,7 +323,7 @@ pub fn on_input(
             vec![]
         }
         UiInput::Click { x, y, double } => match scene.hit_at(x, y).cloned() {
-            Some(h) => click(view, snap, now_s, h, double),
+            Some(h) => click(view, snap, layout, now_s, h, double),
             None => vec![],
         },
         UiInput::Move { x, y } => {
@@ -245,6 +334,10 @@ pub fn on_input(
                 view.hover = h;
                 vec![UiAction::Redraw]
             }
+        }
+        UiInput::Scroll { dy, .. } if view.radio_log_open && view.hover == Some(Hit::RadioLog) => {
+            log_scroll(view, (dy / 11.0).round() as isize);
+            vec![]
         }
         UiInput::Drag { dx, dy } | UiInput::Scroll { dx, dy } => {
             view.ox += dx;
@@ -270,8 +363,38 @@ fn console_key(
         UiKey::Esc => {
             view.console_focused = false;
             view.field = None;
+            view.compose = None;
+            view.plan_for = None;
         }
         UiKey::Enter => {
+            if let Some(project) = view.plan_for.clone() {
+                if c.text().trim().is_empty() {
+                    return vec![];
+                }
+                let goal = c.take().trim().to_string();
+                view.plan_for = None;
+                log_push(
+                    view,
+                    [CardRow {
+                        mark: Mark::Plain,
+                        text: format!("▸ plan {project}: {}", pelhaim_core::sanitize_line(&goal)),
+                    }],
+                );
+                view.radio_log_back = 0;
+                return vec![UiAction::Command(Command::PlanGoal {
+                    project,
+                    goal,
+                    at: snap.now,
+                })];
+            }
+            if let Some(to) = view.compose {
+                if c.text().trim().is_empty() {
+                    return vec![];
+                }
+                let s = c.take();
+                view.compose = None;
+                return compose_send(view, snap, to, s);
+            }
             let s = c.take();
             if let Some(id) = field_alert(view, snap) {
                 // A note may start with `/` or `@`: the field takes the raw text.
@@ -294,6 +417,8 @@ fn console_key(
         UiKey::Home => c.home(),
         UiKey::End => c.end(),
         UiKey::Up if m.cmd => view.radio_log_open = !view.radio_log_open,
+        UiKey::PageUp if view.radio_log_open => log_scroll(view, LOG_PAGE as isize),
+        UiKey::PageDown if view.radio_log_open => log_scroll(view, -(LOG_PAGE as isize)),
         _ => {}
     }
     vec![]
@@ -389,13 +514,96 @@ fn run_command(
         }
         ConsoleCmd::Unknown(s) => vec![card(Mark::Failed, &format!("unknown command: {s}"))],
     };
-    view.radio_log.extend(cards);
+    log_push(view, cards);
+    view.radio_log_back = 0;
     // The reply is only visible in the radio log, so a command that answers opens it.
     view.radio_log_open = true;
     vec![]
 }
 
 pub const HINT: &str = "type /plan <project> <goal>, or @<train> <text>";
+
+/// Addresses the console to `train`, if pelhaim drives it.
+pub fn start_compose(view: &mut ViewState, snap: &Snapshot, train: TrainId, redirect: bool) {
+    if !snap.trains.get(&train).is_some_and(inset::drives) {
+        return;
+    }
+    view.compose = Some(Compose { train, redirect });
+    view.plan_for = None;
+    view.field = None;
+    view.console_focused = true;
+}
+
+fn compose_send(view: &mut ViewState, snap: &Snapshot, to: Compose, text: String) -> Vec<UiAction> {
+    let Some(t) = snap.trains.get(&to.train).filter(|t| inset::drives(t)) else {
+        log_push(
+            view,
+            [CardRow {
+                mark: Mark::Failed,
+                text: "not sent: pelhaim no longer drives that train".into(),
+            }],
+        );
+        view.radio_log_open = true;
+        return vec![];
+    };
+    let n = format_train_number(t.number);
+    let (word, cmd) = if to.redirect {
+        (
+            "redirect",
+            Command::Redirect {
+                train: to.train,
+                text: text.clone(),
+                at: snap.now,
+            },
+        )
+    } else {
+        (
+            "to",
+            Command::SendToTrain {
+                train: to.train,
+                text: text.clone(),
+                at: snap.now,
+            },
+        )
+    };
+    log_push(
+        view,
+        [CardRow {
+            mark: Mark::Plain,
+            text: format!("▸ {word} {n}: {}", pelhaim_core::sanitize_line(&text)),
+        }],
+    );
+    view.radio_log_back = 0;
+    vec![UiAction::Command(cmd)]
+}
+
+/// The agent a Message or Redirect from the board goes to: the inset's selected agent, else
+/// the selected line train's first agent pelhaim drives.
+fn compose_target(view: &ViewState, snap: &Snapshot) -> Option<TrainId> {
+    if let Some(i) = &view.inset {
+        return inset::selected_agent(snap, i.train, view.inset_agent)
+            .filter(|id| snap.trains.get(id).is_some_and(inset::drives));
+    }
+    let sel = view.selected?;
+    let members = line_train_of(snap, sel).map_or_else(|| vec![sel], |lt| lt.members.clone());
+    members
+        .into_iter()
+        .find(|id| snap.trains.get(id).is_some_and(inset::drives))
+}
+
+/// `X` in the inset cancels the selected agent's newest queued message.
+fn cancel_newest(view: &ViewState, snap: &Snapshot) -> Vec<UiAction> {
+    let Some(train) = compose_target(view, snap) else {
+        return vec![];
+    };
+    snap.queued
+        .iter()
+        .rev()
+        .find(|q| q.train == train)
+        .map(|q| UiAction::Command(Command::CancelQueued { train, id: q.id }))
+        .into_iter()
+        .collect()
+}
 
 /// A launched train pelhaim still drives (not taken over), by its shown number.
 fn driven_train(snap: &Snapshot, number: &str) -> Option<TrainId> {
@@ -424,6 +632,133 @@ fn field_alert(view: &ViewState, snap: &Snapshot) -> Option<AlertId> {
         .iter()
         .any(|b| b.button == AlertButton::Field && b.enabled)
         .then(|| id.clone())
+}
+
+fn open_palette(view: &mut ViewState) {
+    view.cmd_palette = Some(crate::cmdpal::PaletteState::default());
+    view.console_focused = false;
+}
+
+fn palette_key(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    layout: &Layout,
+    k: UiKey,
+    m: Mods,
+) -> Vec<UiAction> {
+    use crate::cmdpal::{Stage, entries};
+    let Some(st) = view.cmd_palette.as_mut() else {
+        return vec![];
+    };
+    let n = entries(snap, st).len();
+    match k {
+        UiKey::Char('k' | 'K') if m.cmd => view.cmd_palette = None,
+        _ if m.cmd => {}
+        UiKey::Esc if st.stage == Stage::Actions => view.cmd_palette = None,
+        UiKey::Esc => *st = crate::cmdpal::PaletteState::default(),
+        UiKey::Up => st.highlighted = st.highlighted.saturating_sub(1),
+        UiKey::Down => st.highlighted = (st.highlighted + 1).min(n.saturating_sub(1)),
+        UiKey::Backspace => {
+            st.filter.pop();
+            st.highlighted = 0;
+        }
+        UiKey::Space => {
+            st.filter.push(' ');
+            st.highlighted = 0;
+        }
+        UiKey::Char(c) => {
+            st.filter.push(c);
+            st.highlighted = 0;
+        }
+        UiKey::Enter => {
+            let i = st.highlighted;
+            return palette_pick(view, snap, layout, i);
+        }
+        _ => {}
+    }
+    vec![]
+}
+
+fn palette_pick(view: &mut ViewState, snap: &Snapshot, layout: &Layout, i: usize) -> Vec<UiAction> {
+    use crate::cmdpal::{Action, Pick, Stage, TrainAct, entries};
+    let Some(st) = view.cmd_palette.as_mut() else {
+        return vec![];
+    };
+    let Some(e) = entries(snap, st).into_iter().nth(i) else {
+        return vec![];
+    };
+    let next = |stage| crate::cmdpal::PaletteState {
+        stage,
+        ..Default::default()
+    };
+    let cmd = match e.pick {
+        Pick::Action(Action::PlanGoal) => {
+            *st = next(Stage::Project);
+            return vec![];
+        }
+        Pick::Action(Action::Train(a)) => {
+            *st = next(Stage::Train(a));
+            return vec![];
+        }
+        Pick::Action(Action::CancelQueued) => {
+            *st = next(Stage::Queued);
+            return vec![];
+        }
+        Pick::Action(Action::GotoLine) => {
+            *st = next(Stage::Line);
+            return vec![];
+        }
+        Pick::Action(Action::Decisions) => Some(ConsoleCmd::Decisions),
+        Pick::Action(Action::ExportDecisions) => Some(ConsoleCmd::DecisionsExport),
+        Pick::Action(Action::Mode) => Some(ConsoleCmd::Mode),
+        Pick::Action(Action::Help) => Some(ConsoleCmd::Help),
+        _ => None,
+    };
+    view.cmd_palette = None;
+    if let Some(c) = cmd {
+        return run_command(view, snap, layout, c);
+    }
+    let note = |view: &mut ViewState, text: String| {
+        log_push(
+            view,
+            [CardRow {
+                mark: Mark::Plain,
+                text,
+            }],
+        );
+        view.radio_log_back = 0;
+    };
+    match e.pick {
+        Pick::Project(slug) => {
+            view.plan_for = Some(slug);
+            view.compose = None;
+            view.field = None;
+            view.console_focused = true;
+            vec![]
+        }
+        Pick::Train(TrainAct::Stop, train) => {
+            note(view, format!("▸ stop {}", e.label));
+            vec![UiAction::Command(Command::StopTrain {
+                train,
+                at: snap.now,
+            })]
+        }
+        Pick::Train(act, train) => {
+            start_compose(view, snap, train, act == TrainAct::Redirect);
+            vec![]
+        }
+        Pick::Queued(train, id) => {
+            note(view, format!("▸ cancelled {}", e.label));
+            vec![UiAction::Command(Command::CancelQueued { train, id })]
+        }
+        Pick::Line(key) => {
+            if let Some(b) = layout.lines.iter().find(|b| b.key == key) {
+                view.oy = -b.top * view.k;
+            }
+            vec![]
+        }
+        Pick::Action(_) => vec![],
+    }
 }
 
 fn goto_top(snap: &Snapshot, layout: &Layout, name: &str) -> Option<f32> {
@@ -463,6 +798,16 @@ fn board_key(
             UiKey::Up => return select_agent(view, snap, -1),
             UiKey::Down => return select_agent(view, snap, 1),
             UiKey::Char(c) => {
+                match c.to_ascii_lowercase() {
+                    'm' | 'd' => {
+                        if let Some(t) = compose_target(view, snap) {
+                            start_compose(view, snap, t, c.eq_ignore_ascii_case(&'d'));
+                        }
+                        return vec![];
+                    }
+                    'x' => return cancel_newest(view, snap),
+                    _ => {}
+                }
                 let act = match c.to_ascii_lowercase() {
                     't' => Some(InsetAction::TakeOver),
                     's' => Some(InsetAction::Stop),
@@ -496,6 +841,11 @@ fn board_key(
                 ps.highlighted = Some(i);
             }
         }
+        UiKey::Char(c @ ('m' | 'M' | 'd' | 'D')) if view.popup.is_none() => {
+            if let Some(t) = compose_target(view, snap) {
+                start_compose(view, snap, t, c.eq_ignore_ascii_case(&'d'));
+            }
+        }
         UiKey::Char('0') => view.set_view(fit(layout.content, viewport)),
         UiKey::Char('f' | 'F') => {
             if let Some(r) = selection_rect(view, layout) {
@@ -518,6 +868,9 @@ fn board_key(
                 ps.scroll.saturating_sub(POPUP_PAGE)
             };
         }
+        // An open popup takes the page keys first; the reply log gets them otherwise.
+        UiKey::PageUp if view.radio_log_open => log_scroll(view, LOG_PAGE as isize),
+        UiKey::PageDown if view.radio_log_open => log_scroll(view, -(LOG_PAGE as isize)),
         UiKey::Enter if view.popup.is_some() => return send_popup(view, snap),
         UiKey::Enter => {
             if let Some(t) = view.selected.filter(|t| snap.trains.contains_key(t)) {
@@ -767,7 +1120,14 @@ fn train_alert(snap: &Snapshot, t: TrainId) -> Option<AlertId> {
         .map(|a| a.id.clone())
 }
 
-fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool) -> Vec<UiAction> {
+fn click(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    layout: &Layout,
+    now_s: f64,
+    h: Hit,
+    double: bool,
+) -> Vec<UiAction> {
     match h {
         Hit::Train(t) => {
             view.selected = Some(t);
@@ -793,6 +1153,8 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
             view.console_focused = true;
             vec![]
         }
+        Hit::RadioLog => vec![],
+        Hit::PaletteRow(i) => palette_pick(view, snap, layout, i),
         Hit::Lamp => vec![UiAction::PauseKeepAwake],
         Hit::InsetAction(a) => {
             let train = view.inset.as_ref().and_then(|i| snap.trains.get(&i.train));
@@ -813,6 +1175,15 @@ fn click(view: &mut ViewState, snap: &Snapshot, now_s: f64, h: Hit, double: bool
                 InsetAction::Agent(id) => {
                     view.inset_agent = Some(id);
                     vec![]
+                }
+                InsetAction::Message | InsetAction::Redirect => {
+                    if let Some(t) = compose_target(view, snap) {
+                        start_compose(view, snap, t, a == InsetAction::Redirect);
+                    }
+                    vec![]
+                }
+                InsetAction::CancelQueued(train, id) => {
+                    vec![UiAction::Command(Command::CancelQueued { train, id })]
                 }
                 InsetAction::TakeOver
                 | InsetAction::Stop

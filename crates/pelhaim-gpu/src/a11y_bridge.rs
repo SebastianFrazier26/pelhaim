@@ -17,6 +17,10 @@ pub fn focus_id(view: &ViewState, nodes: &[A11yNode]) -> String {
     let present = |id: &str| nodes.iter().any(|n| n.id == id);
     let dialog = view.popup.as_ref().map(|p| format!("dialog:{}", p.alert.0));
     let train = view.selected.map(|t| format!("train:{}", t.0));
+    if let Some(st) = &view.cmd_palette {
+        let row = format!("palette:{}", st.highlighted);
+        return if present(&row) { row } else { "palette".into() };
+    }
     if view.console_focused {
         return CONSOLE_ID.into();
     }

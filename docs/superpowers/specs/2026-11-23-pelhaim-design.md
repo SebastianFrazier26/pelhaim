@@ -64,7 +64,7 @@ pelhaim has to do that orchestrator's job day to day:
 These are not in v1. Each could come later.
 
 - A terminal emulator. "Take over a train" opens a real terminal; it does not embed one. **[Agent's call]**
-- An IDE, diff viewer or code browser. The board links out to these.
+- An IDE, diff viewer or code browser. The board links out to these. *Diff viewer reversed 2026-12-21 (owner): a review modal shows diffs and code; still no editing. See `2026-12-21-pelhaim-m3.md` §1 R1.*
 - Multi-user use or a web UI. pelhaim is local and single-owner.
   - Remote control from the owner's own iPhone is planned for M5 (§8.7). It is the only remote surface.
 - A replacement for GitHub Issues, PRs or Actions. Lines map to repos; they do not mirror the tracker.
@@ -372,6 +372,7 @@ pub trait Tool: Send + Sync {                              // direct mode tools
   - Projected tables `projects, tracks, stations, trains, alerts, decisions` exist for fast startup.
   - `station_timings(sample_key, project, estimate_secs, actual_secs, at)` holds the learned arrival-time correction (§7.10, **[Owner], 2026-11-24**). It holds numbers only: the key is `<session key>#<station ordinal>`, never a station name, and `INSERT OR IGNORE` on it makes a catch-up replay record nothing twice. Schema version 2 adds it.
   - On start, load the projections and replay events newer than the last snapshot.
+- *Reversed 2026-12-21 (owner, "save everything, full conversations included"): from M3c, conversations are saved under `<data_dir>/conversations`. See `2026-12-21-pelhaim-m3.md` §1 R2 and §5. Until M3c lands, the rules below still describe the code.*
 - **Observe mode stores no transcript text.** It stores only:
   - the path,
   - the byte offset it has read to,
@@ -599,7 +600,7 @@ Real agents don't report percentage progress, so pelhaim uses a rule that is hon
 - A train never passes the next station until that station's task is done. It stops one block short and waits.
 - When the task completes, the train berths at the station (the platform bar lights), then departs on the next leg.
 
-So a train's motion means activity, never invented progress.
+So a train's motion means activity, never invented progress. *Reversed 2026-12-21 (owner): from M3d, motion blends the agent's checklist and the clock, still holding short until the task is done. See `2026-12-21-pelhaim-m3.md` §1 R3 and §6.*
 
 **Observe mode, 2026-11-24 (§5.3):** stations come only from milestone markers (§7.10).
 
@@ -1261,7 +1262,7 @@ The dotted underline under a tag is a **context-use meter**: dots fill as the se
 **Motion**
 
 - Trains **step** block to block. There is no sliding; this matches the ATS boards the visual spec infers.
-- A waiting train's tag pulses slowly, about 1 Hz, between `wait` and a dimmer `wait`. Nothing else animates by itself.
+- A waiting train's tag pulses slowly, about 1 Hz, between `wait` and a dimmer `wait`. Nothing else animates by itself. *Bent 2026-12-21 (owner): from M3d, lights also flash on leaving, arriving and needing the owner; reduced motion turns that off. See `2026-12-21-pelhaim-m3.md` §1 R4.*
 - `motion = "reduced"` turns off the pulse and the inset zoom tween.
 - An optional "on-set" post pass (gentle bloom, slight black lift; VISUAL-SPEC §10) is off by default, given the owner's matte direction. It is an M4 nicety.
 
@@ -1609,6 +1610,8 @@ One command: `cargo test --workspace`. Goldens are updated with `cargo insta rev
 7. Definition of done (§7.9): `step_complete` (MCP tool or final-line JSON), checks, sign-off states and alerts.
 8. The console sends to the dispatcher; `@train` messages.
 - **Done when:** the owner can type a goal, approve a 4-step plan with one dependency fork, and watch 2 trains run in parallel, each in its own worktree. Along the way they answer one question from the board, take over one train in a terminal, see a dependent station branch off its predecessor's branch, sign off one flagged step, approve one PR (opened, never merged, by pelhaim), and see every decision recorded.
+
+*Order changed 2026-12-21 (owner): M3a–M3f of `2026-12-21-pelhaim-m3.md` come first; Direct mode below follows them.*
 
 **M3: Direct mode**
 

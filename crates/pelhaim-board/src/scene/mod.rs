@@ -1,3 +1,4 @@
+pub mod cmdpal;
 pub mod console;
 pub mod fold;
 pub mod inset;
@@ -73,8 +74,12 @@ pub enum Hit {
     },
     TrayItem(AlertId),
     Console,
+    /// The open radio log: the scroll wheel over it scrolls it.
+    RadioLog,
     Lamp,
     InsetAction(InsetAction),
+    /// A command palette row, by its index in the filtered list.
+    PaletteRow(usize),
     /// A popup's or the inset's background: swallows the click so it cannot reach the board.
     Blocker,
 }
@@ -108,6 +113,10 @@ pub enum InsetAction {
     Stop,
     Retry,
     OpenWorktree,
+    Message,
+    Redirect,
+    /// Cancels one queued message: `(train, message id)`.
+    CancelQueued(TrainId, u64),
 }
 
 pub fn build_scene(inp: &SceneInput) -> Scene {
@@ -136,6 +145,7 @@ pub fn build_overlays(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     console::draw(out, inp);
     inset::draw(out, inp, layout);
     popup::draw(out, inp, layout);
+    cmdpal::draw(out, inp);
     lamp::draw_tooltip(out, inp);
 }
 

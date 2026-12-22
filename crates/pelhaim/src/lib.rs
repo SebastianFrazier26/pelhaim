@@ -9,6 +9,7 @@ pub mod git;
 mod group;
 pub mod keep_awake;
 pub mod mcp_step;
+pub mod notify;
 pub mod orchestrator;
 pub mod plan_file;
 pub mod policy;

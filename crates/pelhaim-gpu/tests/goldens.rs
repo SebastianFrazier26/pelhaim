@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pelhaim_board::cmdpal::{PaletteState, Stage, TrainAct};
 use pelhaim_board::{
-    CardRow, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
+    CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
     ViewState, build_scene, palette,
 };
 use pelhaim_core::testkit::sample_board;
-use pelhaim_core::{AlertId, Snapshot, TrainId};
+use pelhaim_core::{AlertId, Planning, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
 use pelhaim_gpu::{adapter_info, render_offscreen};
 
 const W: u32 = 1600;
@@ -192,6 +193,124 @@ fn console_golden() {
     view.console.preedit = Some("ica".into());
     let px = render_scene(&sample_board(), &view, 0.0);
     check_golden("console", &px);
+}
+
+/// M3a: a launched train's inset with Message / Redirect, two queued messages, and the
+/// console addressed to the train for a redirect.
+#[test]
+fn inset_launched_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    let train = TrainId(7);
+    let t = snap.trains.get_mut(&train).expect("train 7");
+    t.runtime = RuntimeRef::LaunchedClaude {
+        session_id: "S".into(),
+    };
+    t.state = TrainState::Working;
+    snap.queued = vec![
+        QueuedMessage {
+            id: 1,
+            train,
+            text: "also update the README".into(),
+            at: snap.now,
+            redirect: false,
+        },
+        QueuedMessage {
+            id: 2,
+            train,
+            text: "run the tests before anything else".into(),
+            at: snap.now,
+            redirect: true,
+        },
+    ];
+    let mut view = ViewState {
+        inset: Some(InsetState {
+            train,
+            opened_s: 0.0,
+        }),
+        compose: Some(Compose {
+            train,
+            redirect: true,
+        }),
+        console_focused: true,
+        ..ViewState::default()
+    };
+    view.console.insert("stop and fix the failing test");
+    let px = render_scene(&snap, &view, 1.0);
+    check_golden("inset_launched", &px);
+}
+
+/// M3a: the reply log scrolled back, with a running planner on DISPATCH.
+#[test]
+fn reply_log_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    snap.planning = vec![Planning {
+        id: 1,
+        project: "safeascent".into(),
+        goal: "Add the Stage C3 register".into(),
+        revising: false,
+    }];
+    let mut view = ViewState {
+        radio_log: (0..60)
+            .map(|i| CardRow {
+                mark: if i % 7 == 0 { Mark::Done } else { Mark::Plain },
+                text: format!("reply row {i}"),
+            })
+            .collect(),
+        radio_log_open: true,
+        radio_log_back: 5,
+        ..ViewState::default()
+    };
+    view.radio_log.push(CardRow {
+        mark: Mark::Pending,
+        text: "… planning safeascent: Add the Stage C3 register".into(),
+    });
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("reply_log", &px);
+}
+
+/// M3a: the command palette's train picker, filtered.
+#[test]
+fn palette_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    snap.launch_enabled = true;
+    for id in [TrainId(7), TrainId(8)] {
+        if let Some(t) = snap.trains.get_mut(&id) {
+            t.runtime = RuntimeRef::LaunchedClaude {
+                session_id: format!("S{}", id.0),
+            };
+            t.state = TrainState::Working;
+        }
+    }
+    let view = ViewState {
+        cmd_palette: Some(PaletteState {
+            stage: Stage::Train(TrainAct::Message),
+            filter: "14".into(),
+            highlighted: 0,
+        }),
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("palette", &px);
+}
+
+/// M3a: the palette's first page of actions, in launch mode.
+#[test]
+fn palette_actions_golden() {
+    let _gpu = gpu();
+    let mut snap = sample_board();
+    snap.launch_enabled = true;
+    let view = ViewState {
+        cmd_palette: Some(PaletteState {
+            highlighted: 1,
+            ..PaletteState::default()
+        }),
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("palette_actions", &px);
 }
 
 /// Review finding B (2026-12-21): the pull-request approval shows the public title and the

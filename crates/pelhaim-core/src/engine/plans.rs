@@ -179,8 +179,21 @@ impl Engine {
                     self.refuse_send(train, at);
                     return true;
                 }
-                self.send(train, text)
+                self.enqueue(train, text, false, at);
+                true
             }
+            Command::Redirect { train, text, at } => {
+                if !self.drives(train) {
+                    return false;
+                }
+                if self.station_failed(train) {
+                    self.refuse_send(train, at);
+                    return true;
+                }
+                self.enqueue(train, text, true, at);
+                true
+            }
+            Command::CancelQueued { train, id } => self.cancel_queued(train, id),
             Command::TakeOver { train, force, .. } => {
                 if self.drives(train) {
                     self.effects
@@ -190,7 +203,7 @@ impl Engine {
             }
             Command::StopTrain { train, .. } => {
                 if self.drives(train) {
-                    self.effects.push(Effect::Job(Job::Stop { train }));
+                    self.stop_train(train);
                 }
                 false
             }
@@ -272,6 +285,18 @@ impl Engine {
             reason,
             at,
         );
+    }
+
+    pub(super) fn planning(&self) -> Vec<crate::snapshot::Planning> {
+        self.planners
+            .iter()
+            .map(|(id, r)| crate::snapshot::Planning {
+                id: *id,
+                project: r.project.clone(),
+                goal: r.goal.clone(),
+                revising: r.revise.is_some(),
+            })
+            .collect()
     }
 
     fn plan_request(&mut self, project: String, goal: String, revise: Option<(Plan, String)>) {

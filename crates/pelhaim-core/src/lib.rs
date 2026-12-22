@@ -34,7 +34,7 @@ pub use orch::{
     RetryableJob, Signal, WorktreeReq,
 };
 pub use plan::{Check, FlagReason, Plan, PlanError, PlanLayout, PlanStatus, PlanStep, SignoffFlag};
-pub use snapshot::{LineView, PlanView, Snapshot};
+pub use snapshot::{LineView, PlanView, Planning, QueuedMessage, Snapshot};
 pub use tag::{
     DISPATCH_SLUG, TagParse, closest_slug, is_valid_slug, levenshtein, parse_tag, slugify,
 };

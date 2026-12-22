@@ -482,6 +482,9 @@ enum Stop {
 
 struct Shared {
     stop: Mutex<Stop>,
+    /// A turn is running: from the prompt or a send until its `result`. Changed only while
+    /// `stop` is locked, so `interrupt` and the turn's end cannot cross.
+    in_turn: AtomicBool,
     takeover: AtomicBool,
     grace: Mutex<Grace>,
     /// Tool inputs of open permission requests, echoed back as `updatedInput` on allow.
@@ -489,8 +492,15 @@ struct Shared {
 }
 
 enum Ctl {
-    ArmAck { id: String, at: Instant },
-    WriteFailed { id: String },
+    /// An interrupt found no running turn.
+    Idle,
+    ArmAck {
+        id: String,
+        at: Instant,
+    },
+    WriteFailed {
+        id: String,
+    },
     Sigint,
     KillGroup,
 }
@@ -542,6 +552,10 @@ impl ClaudeHandle {
     }
 
     pub(super) async fn send(&self, text: &str) -> std::io::Result<()> {
+        {
+            let _stop = lock(&self.shared.stop);
+            self.shared.in_turn.store(true, Ordering::SeqCst);
+        }
         self.write(&user_message(text)).await
     }
 
@@ -579,6 +593,13 @@ impl ClaudeHandle {
         {
             let mut stop = lock(&self.shared.stop);
             if !matches!(*stop, Stop::Idle) {
+                return;
+            }
+            // Owner ruling 2026-12-21: an interrupt that finds no running turn does nothing to
+            // the process (before, the unanswered ack killed it). It is reported as Stopped,
+            // as Codex does, so the engine sends a waiting redirect as the next message.
+            if !self.shared.in_turn.load(Ordering::SeqCst) {
+                let _ = self.ctl.send(Ctl::Idle);
                 return;
             }
             *stop = Stop::Pending {
@@ -677,6 +698,7 @@ pub async fn spawn_claude(
         .unwrap_or_else(|| SessionKey::claude(session_id));
     let shared = Arc::new(Shared {
         stop: Mutex::new(Stop::Idle),
+        in_turn: AtomicBool::new(true),
         takeover: AtomicBool::new(false),
         grace: Mutex::new(Grace::default()),
         permissions: Mutex::new(HashMap::new()),
@@ -795,9 +817,16 @@ async fn supervise(s: Supervisor) {
                             events
                         }
                         Line::Result => match &*stop {
-                            Stop::Idle if shutting_down => Vec::new(),
-                            Stop::Idle => events,
+                            Stop::Idle if shutting_down => {
+                                shared.in_turn.store(false, Ordering::SeqCst);
+                                Vec::new()
+                            }
+                            Stop::Idle => {
+                                shared.in_turn.store(false, Ordering::SeqCst);
+                                events
+                            }
                             Stop::Pending { acked: true, .. } => {
+                                shared.in_turn.store(false, Ordering::SeqCst);
                                 *stop = Stop::Idle;
                                 ack = None;
                                 vec![OrchEvent::Stopped { train, session_alive: true }]
@@ -833,6 +862,9 @@ async fn supervise(s: Supervisor) {
                     group.signal(Sig::Int, false);
                 }
                 Some(Ctl::KillGroup) => group.signal(Sig::Kill, true),
+                Some(Ctl::Idle) => {
+                    let _ = tx.send(OrchEvent::Stopped { train, session_alive: true }).await;
+                }
                 Some(Ctl::ArmAck { id, at }) => {
                     if matches!(&*lock(&shared.stop), Stop::Pending { id: p, .. } if *p == id) {
                         ack = Some((id, at));
