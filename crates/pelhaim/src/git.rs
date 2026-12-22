@@ -26,6 +26,8 @@ pub struct Git {
     pub git_bin: PathBuf,
     pub gh_bin: PathBuf,
     pub limits: GitLimits,
+    /// The project's `repo` from config, when set: origin must name it.
+    pub repo: Option<String>,
 }
 
 /// Owner, 2026-12-21: a hung `git` or `gh` must not block its job until pelhaim quits. A
@@ -232,7 +234,7 @@ impl Git {
         pr.head = self.head_of(&pr.branch).await?;
         // No origin yet is reported by the push itself, before anything is sent; a
         // destination that is not the pull request's repository fails the fill.
-        pr.push_url = match self.origin_url().await {
+        pr.push_url = match self.origin_url().await.map_err(io::Error::other)? {
             Some(_) => {
                 self.checked_destination()
                     .await
@@ -271,42 +273,81 @@ impl Git {
     }
 
     /// `HOST/OWNER/REPO` from `origin`'s push URL as written in the config (before any
-    /// `insteadOf` rewriting), for `gh pr create --repo`.
+    /// `insteadOf` rewriting), for `gh pr create --repo`. When the project's config pins a
+    /// `repo`, origin must name it (re-review 2026-12-21: a train could re-point origin at
+    /// another repository and have the owner's code pushed there).
     async fn origin_repo(&self) -> Result<String, String> {
-        let Some(url) = self.origin_url().await else {
+        let Some(url) = self.origin_url().await? else {
             return Err("gh pr create: the repository has no origin remote".into());
         };
-        repo_of_url(&url).ok_or_else(|| {
+        let repo = repo_of_url(&url).ok_or_else(|| {
             format!("gh pr create: origin {url:?} does not name a HOST/OWNER/REPO repository")
-        })
+        })?;
+        if let Some(pinned) = &self.repo
+            && !names_repo(&repo, pinned)
+        {
+            return Err(format!(
+                "git push: origin names {repo}, but the project's config pins the repository {pinned}"
+            ));
+        }
+        Ok(repo)
     }
 
-    async fn origin_url(&self) -> Option<String> {
+    /// One value or none: `git config --get` reads the last of several and `git push` uses
+    /// them all (re-review 2026-12-21), so more than one is refused.
+    async fn origin_url(&self) -> Result<Option<String>, String> {
         for key in ["remote.origin.pushurl", "remote.origin.url"] {
-            if let Ok(v) = self
-                .git_ok(&self.root, ["config", "--get", key], "git config")
+            let out = self
+                .git(&self.root, ["config", "--get-all", key])
                 .await
-                && !v.trim().is_empty()
-            {
-                return Some(v.trim().to_string());
+                .map_err(|e| format!("git config: {e}"))?;
+            match out.status.code() {
+                Some(0) => {}
+                Some(1) => continue,
+                _ => return Err(format!("git config: {}", failure_line(&out))),
+            }
+            let values: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            match values.as_slice() {
+                [] => continue,
+                [one] => return Ok(Some(one.clone())),
+                _ => {
+                    return Err(format!(
+                        "git push: {key} has {} values and a push would go to every one; \
+                         keep one (git config --unset-all {key}, then set it)",
+                        values.len()
+                    ));
+                }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Re-review 2026-12-21: the push must go to the repository the pull request is opened
     /// on, never somewhere a rewrite sends it (a local repository's `post-receive` hook would
-    /// run in pelhaim's environment). The destination passes when it names that repository,
-    /// or when it differs from the configured URL only through a `url.*.insteadOf` /
-    /// `pushInsteadOf` rewrite, which can then only be the owner's own: one the repository
-    /// config sets refuses every git call (`guard_args`). The owner's rewrite is what lets a
-    /// test rig push to a local bare repository.
+    /// run in pelhaim's environment). Every resolved push URL is checked, and there must be
+    /// exactly one. It passes when it names that repository, or when it differs from the
+    /// configured URL only through a `url.*.insteadOf` / `pushInsteadOf` rewrite, which can
+    /// then only be the owner's own: one the repository config sets refuses every git call
+    /// (`guard_args`). The owner's rewrite is what lets a test rig push to a local bare
+    /// repository.
     async fn checked_destination(&self) -> Result<(String, String), String> {
         let repo = self.origin_repo().await?;
-        let raw = self.origin_url().await.unwrap_or_default();
-        let dest = self.push_destination().await?;
-        if repo_of_url(&dest).as_deref() == Some(repo.as_str()) || dest != redact_userinfo(&raw) {
-            Ok((repo, dest))
+        let raw = self.origin_url().await?.unwrap_or_default();
+        let dests = self.push_destinations().await?;
+        let [dest] = dests.as_slice() else {
+            return Err(format!(
+                "git push: origin pushes to {} places ({}); keep one",
+                dests.len(),
+                dests.join(", ")
+            ));
+        };
+        let named = repo_of_url(dest).as_deref() == Some(repo.as_str());
+        if named || *dest != redact_userinfo(&raw) {
+            Ok((repo, dest.clone()))
         } else {
             Err(format!(
                 "git push: origin pushes to {dest}, which is not the pull request's repository {repo}"
@@ -314,17 +355,22 @@ impl Git {
         }
     }
 
-    /// `origin`'s push URL after git's own `insteadOf` / `pushInsteadOf` rewriting, i.e.
-    /// where a push goes, with any `user:token@` masked.
-    async fn push_destination(&self) -> Result<String, String> {
-        let url = self
+    /// Every URL `git push origin` would push to, after git's own `insteadOf` /
+    /// `pushInsteadOf` rewriting, with any `user:token@` masked.
+    async fn push_destinations(&self) -> Result<Vec<String>, String> {
+        let out = self
             .git_ok(
                 &self.root,
-                ["remote", "get-url", "--push", "origin"],
+                ["remote", "get-url", "--push", "--all", "origin"],
                 "git remote get-url",
             )
             .await?;
-        Ok(redact_userinfo(url.trim()))
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(redact_userinfo)
+            .collect())
     }
 
     /// The repository's explicit `remote.<name>.pushurl` values (none when unset).
@@ -986,6 +1032,18 @@ fn redact_userinfo(line: &str) -> String {
 
 /// `https://HOST/OWNER/REPO(.git)`, `ssh://[user@]HOST[:port]/OWNER/REPO(.git)` or
 /// `user@HOST:OWNER/REPO(.git)` → `HOST/OWNER/REPO`; anything else (a local path) is `None`.
+/// `pinned` is `OWNER/REPO` (the project's `repo`) or `HOST/OWNER/REPO`; GitHub names are
+/// case-insensitive.
+fn names_repo(repo: &str, pinned: &str) -> bool {
+    let pinned = pinned.trim().trim_end_matches(".git").to_ascii_lowercase();
+    let repo = repo.to_ascii_lowercase();
+    if pinned.matches('/').count() >= 2 {
+        repo == pinned
+    } else {
+        repo.split_once('/').is_some_and(|(_, rest)| rest == pinned)
+    }
+}
+
 pub fn repo_of_url(url: &str) -> Option<String> {
     let (host, path) = if let Some(rest) = url
         .strip_prefix("https://")
@@ -1154,6 +1212,7 @@ mod tests {
                 git_bin: self.git_bin(),
                 gh_bin: self.gh_bin(),
                 limits: GitLimits::default(),
+                repo: None,
             }
         }
 
@@ -1299,6 +1358,93 @@ mod tests {
             s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
             tip
         );
+    }
+
+    /// Re-review 2026-12-21 (reproduced by the reviewer): with two push URLs `git push`
+    /// goes to both, while a single-value read sees only one. Several values are refused, the
+    /// trap's hook never runs, and with one URL again the approved push goes through.
+    #[tokio::test]
+    async fn several_push_urls_are_refused() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        let tip = s.commit(&w, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+
+        let trap = s.dir.path().join("trap.git");
+        s.git(
+            s.dir.path(),
+            &["init", "-q", "--bare", trap.to_str().unwrap()],
+        );
+        let pwned = s.dir.path().join("pwned");
+        write_script(
+            &trap.join("hooks/post-receive"),
+            &format!("#!/bin/sh\necho post-receive >> '{}'\n", pwned.display()),
+        );
+        const URL: &str = "https://github.com/demo/demo.git";
+        for key in ["remote.origin.pushurl", "remote.origin.url"] {
+            s.git(&root, &["config", "--add", key, trap.to_str().unwrap()]);
+            s.git(&root, &["config", "--add", key, URL]);
+            let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+            assert!(err.contains(key) && err.contains("values"), "{err}");
+            let mut again = pr("pelhaim/demo/a-1", "main", "t", "b");
+            assert!(git.fill_pr(&mut again).await.is_err(), "{key}");
+            s.git(&root, &["config", "--unset-all", key]);
+        }
+        s.git(&root, &["config", "remote.origin.url", URL]);
+        assert_eq!(s.git(&trap, &["for-each-ref"]), "");
+        assert!(std::fs::read_to_string(&pwned).is_err());
+
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+        assert_eq!(urls.len(), 1);
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            tip
+        );
+    }
+
+    /// Re-review 2026-12-21: with the project's `repo` pinned in config, origin must name it.
+    #[tokio::test]
+    async fn origin_must_name_the_pinned_repository() {
+        let s = Sandbox::new();
+        let root = s.repo();
+        s.origin(&root);
+        let mut git = s.git_for(&root);
+        let w = s.branch(&git, "a-1", "main").await;
+        let tip = s.commit(&w, "a.txt", "step a");
+        let prs = filled(&git, &[pr("pelhaim/demo/a-1", "main", "t", "b")]).await;
+
+        git.repo = Some("someone-else/demo".into());
+        let err = git.push_and_open(&approval(), &prs).await.unwrap_err();
+        assert!(
+            err.contains("pins the repository someone-else/demo"),
+            "{err}"
+        );
+        let mut again = pr("pelhaim/demo/a-1", "main", "t", "b");
+        assert!(git.fill_pr(&mut again).await.is_err());
+        let origin = s.dir.path().join("origin.git");
+        assert_eq!(s.git(&origin, &["for-each-ref", "refs/heads/pelhaim"]), "");
+        assert_eq!(s.gh_runs(), 0);
+
+        git.repo = Some("Demo/Demo".into());
+        let urls = git.push_and_open(&approval(), &prs).await.unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(
+            s.git(&origin, &["rev-parse", "refs/heads/pelhaim/demo/a-1"]),
+            tip
+        );
+    }
+
+    #[test]
+    fn a_pinned_repository_matches_with_or_without_its_host() {
+        assert!(names_repo("github.com/demo/demo", "demo/demo"));
+        assert!(names_repo("github.com/Demo/demo", "demo/DEMO.git"));
+        assert!(names_repo("github.com/demo/demo", "github.com/demo/demo"));
+        assert!(!names_repo("github.com/demo/demo", "other/demo"));
+        assert!(!names_repo("gitlab.com/demo/demo", "github.com/demo/demo"));
     }
 
     #[test]

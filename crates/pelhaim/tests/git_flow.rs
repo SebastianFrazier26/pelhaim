@@ -151,6 +151,7 @@ impl Sandbox {
             git_bin: self.git_bin.clone(),
             gh_bin: self.path().join("gh-must-not-run"),
             limits: GitLimits::default(),
+            repo: None,
         }
     }
 
