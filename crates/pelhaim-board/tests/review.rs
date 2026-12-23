@@ -631,3 +631,58 @@ fn missing_review_shows_why() {
         "a loaded review wins"
     );
 }
+
+/// Review fix 2026-12-23 (Trojan Source): a bidi override or zero-width character in a diff
+/// line, a commit subject or a path is shown as `<U+XXXX>`, never handed to the shaper.
+#[test]
+fn format_chars_are_shown_not_applied() {
+    let b = board();
+    let mut l = loaded_for(&b.snap, b.a);
+    l.review.files[0].hunks[0].lines[3].text = "if admin \u{202E} { // \u{2066}safe\u{2069}".into();
+    l.review.files[0].path = "src/pa\u{200B}rse.rs".into();
+    l.review.commits[0].subject = "fix: tidy\u{202E}txt.exe".into();
+    let mut view = opened(&b, b.a);
+    let raw = |t: &[String]| {
+        t.iter()
+            .any(|s| s.chars().any(pelhaim_core::is_format_char))
+    };
+
+    key_l(&mut view, &b.snap, &l, UiKey::Right);
+    let t = texts(&scene(&b.snap, &view, Some(&l)));
+    assert!(!raw(&t), "{t:#?}");
+    assert!(
+        t.iter()
+            .any(|s| s == "+if admin <U+202E> { // <U+2066>safe<U+2069>"),
+        "{t:#?}"
+    );
+    assert!(
+        t.iter().any(|s| s.contains("src/pa<U+200B>rse.rs")),
+        "{t:#?}"
+    );
+    let tree = a11y_tree_with(&b.snap, &view, Some(&l));
+    assert!(
+        tree.iter()
+            .all(|n| !n.name.chars().any(pelhaim_core::is_format_char))
+    );
+    assert!(
+        tree.iter()
+            .any(|n| n.name.starts_with("src/pa<U+200B>rse.rs"))
+    );
+
+    key_l(&mut view, &b.snap, &l, UiKey::Right);
+    let t = texts(&scene(&b.snap, &view, Some(&l)));
+    assert!(!raw(&t), "{t:#?}");
+    assert!(
+        t.iter().any(|s| s.ends_with("fix: tidy<U+202E>txt.exe")),
+        "{t:#?}"
+    );
+    let tree = a11y_tree_with(&b.snap, &view, Some(&l));
+    assert!(
+        tree.iter()
+            .all(|n| !n.name.chars().any(pelhaim_core::is_format_char))
+    );
+    assert!(
+        tree.iter()
+            .any(|n| n.name.ends_with("fix: tidy<U+202E>txt.exe"))
+    );
+}

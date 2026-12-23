@@ -123,14 +123,17 @@ pub fn scroll_chars(viewport_w: f32, tab: ReviewTab) -> usize {
     }
 }
 
-/// Tabs become spaces and other control characters go, so the fixed advance holds.
-fn clean(s: &str) -> String {
+/// Tabs become spaces and other control characters go, so the fixed advance holds. Review
+/// fix 2026-12-23: a format character (a bidi override, a zero-width space) is shown as
+/// `<U+XXXX>`, never applied: this screen exists to check what an agent wrote.
+pub fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
             '\t' => out.push_str("    "),
             '\r' | '\n' => {}
             c if c.is_control() => out.push(' '),
+            c if pelhaim_core::is_format_char(c) => out.push_str(&pelhaim_core::format_marker(c)),
             c => out.push(c),
         }
     }

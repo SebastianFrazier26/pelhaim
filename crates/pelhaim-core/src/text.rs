@@ -3,8 +3,43 @@ use crate::tag::{TagParse, parse_tag};
 const TITLE_MAX: usize = 40;
 const UNTITLED: &str = "(untitled)";
 
-/// Control chars and whole `ESC [ … final` sequences each become one space,
-/// whitespace runs collapse to one space, and the ends are trimmed.
+/// Unicode general category Cf (format characters, Unicode 15.1): bidi overrides and
+/// isolates, zero-width characters, BOM, tags. They draw nothing, so a shaper would reorder
+/// or hide text around them unseen (Trojan Source), and they break fixed-advance clipping.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0xAD | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// A format character shown, not applied: `<U+202E>`. ASCII, so both fonts have it.
+pub fn format_marker(c: char) -> String {
+    format!("<U+{:04X}>", u32::from(c))
+}
+
+/// Control chars and whole `ESC [ … final` sequences each become one space, format chars
+/// (`is_format_char`) a visible `<U+XXXX>`, whitespace runs collapse to one space, and the
+/// ends are trimmed.
 pub fn sanitize_line(s: &str) -> String {
     let mut spaced = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -17,6 +52,8 @@ pub fn sanitize_line(s: &str) -> String {
             spaced.push(' ');
         } else if c.is_control() {
             spaced.push(' ');
+        } else if is_format_char(c) {
+            spaced.push_str(&format_marker(c));
         } else {
             spaced.push(c);
         }
@@ -73,6 +110,32 @@ pub fn title_from_prompt(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Review fix 2026-12-23: bidi overrides, isolates and zero-width characters show.
+    #[test]
+    fn format_chars_become_visible_markers() {
+        assert_eq!(
+            sanitize_line("abc\u{202E}fed\u{2066}x\u{2069}"),
+            "abc<U+202E>fed<U+2066>x<U+2069>"
+        );
+        assert_eq!(sanitize_line("a\u{200B}b\u{FEFF}"), "a<U+200B>b<U+FEFF>");
+        for c in [
+            '\u{200E}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{202A}',
+            '\u{E0041}',
+        ] {
+            assert!(is_format_char(c), "{:04X}", u32::from(c));
+            assert!(!sanitize_line(&format!("x{c}y")).contains(c));
+        }
+        for c in ['a', ' ', 'é', '\u{2212}', '\u{4E2D}', '\u{1F600}'] {
+            assert!(!is_format_char(c), "{:04X}", u32::from(c));
+        }
+    }
+
     use super::*;
 
     #[test]

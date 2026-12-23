@@ -39,4 +39,7 @@ pub use snapshot::{LineView, PlanView, Planning, QueuedMessage, Snapshot};
 pub use tag::{
     DISPATCH_SLUG, TagParse, closest_slug, is_valid_slug, levenshtein, parse_tag, slugify,
 };
-pub use text::{neutralize_mentions, sanitize_line, title_from_prompt, truncate_chars};
+pub use text::{
+    format_marker, is_format_char, neutralize_mentions, sanitize_line, title_from_prompt,
+    truncate_chars,
+};
