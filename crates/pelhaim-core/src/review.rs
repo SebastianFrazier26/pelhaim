@@ -110,6 +110,10 @@ pub struct StationReview {
     /// 0 for an observed review.
     #[serde(default)]
     pub capture_seq: u64,
+    /// `[review].max_diff` when it was captured, so a cut note names the real limit; `None`
+    /// for an observed review (no diff) and for rows saved before it was recorded.
+    #[serde(default)]
+    pub max_diff: Option<u64>,
 }
 
 /// What `CaptureReview` read from git; the engine adds the summary, checks and times.
@@ -120,6 +124,8 @@ pub struct Captured {
     pub commits: Vec<ReviewCommit>,
     pub uncommitted: Option<u32>,
     pub truncated: bool,
+    #[serde(default)]
+    pub max_diff: u64,
 }
 
 /// An observed stop's review window (spec §8.1): from the previous station's close (else

@@ -1908,6 +1908,7 @@ fn capture_job_reports_review() {
             assert_eq!(captured.commits[0].subject, "add the parser");
             assert_eq!(captured.uncommitted, Some(1));
             assert!(!captured.truncated);
+            assert_eq!(captured.max_diff, 2 << 20, "[review].max_diff's default");
         }
         other => panic!("{other:?}"),
     }

@@ -635,6 +635,7 @@ pub fn sample_review(
         approximate: false,
         uncommitted: Some(0),
         capture_seq: seq,
+        max_diff: Some(2 << 20),
     }
 }
 

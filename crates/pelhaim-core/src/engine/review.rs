@@ -122,6 +122,7 @@ impl Engine {
             approximate: false,
             uncommitted: captured.uncommitted,
             capture_seq: seq,
+            max_diff: Some(captured.max_diff),
         };
         s.review = Some(review.brief());
         s.review_seq = seq;

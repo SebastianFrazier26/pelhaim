@@ -616,6 +616,7 @@ async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
                         commits: c.commits,
                         uncommitted: c.uncommitted,
                         truncated: c.truncated,
+                        max_diff: sh.cfg.review.max_diff.0 as u64,
                     }),
                 },
                 Err(error) => OrchEvent::ReviewCaptureFailed {

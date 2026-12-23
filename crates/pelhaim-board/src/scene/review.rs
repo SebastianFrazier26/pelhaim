@@ -26,7 +26,8 @@ const LIST_FRAC: f32 = 0.34;
 pub const APPROXIMATE: &str =
     "approximate: commits made during this stop, not proven to be this agent's";
 pub const LOADING: &str = "loading…";
-pub const CUT_NOTE: &str = "diff cut at 2 MiB: open the worktree for the rest";
+/// For a review saved before its limit was recorded.
+pub const CUT_NOTE_UNKNOWN: &str = "diff cut at the size limit: open the worktree for the rest";
 pub const NO_COMMITS: &str = "no commits in this stop";
 pub const NO_CHANGES: &str = "no changes recorded";
 pub const NO_SUMMARY: &str = "no summary recorded";
@@ -145,6 +146,27 @@ fn estimate(secs: u32) -> String {
 pub fn brief_text(b: &ReviewBrief) -> String {
     let files = if b.files == 1 { "file" } else { "files" };
     format!("+{} −{} in {} {files}", b.added, b.removed, b.files)
+}
+
+/// `2 MiB`, `512 KiB`, or bytes when the limit is not a whole unit.
+pub fn size_text(bytes: u64) -> String {
+    for (unit, name) in [(1u64 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
+        if bytes >= unit && bytes.is_multiple_of(unit) {
+            return format!("{} {name}", bytes / unit);
+        }
+    }
+    format!("{bytes} B")
+}
+
+/// Plan wording (proposal), with the limit the review was captured under.
+pub fn cut_note(max_diff: Option<u64>) -> String {
+    match max_diff {
+        Some(b) => format!(
+            "diff cut at {}: open the worktree for the rest",
+            size_text(b)
+        ),
+        None => CUT_NOTE_UNKNOWN.into(),
+    }
 }
 
 pub fn dirty_text(n: u32) -> String {
@@ -298,7 +320,7 @@ fn file_rows(p: &Palette, r: &StationReview, selected: usize, width: usize) -> V
         rows.push(Row::new(brief_text(&r.brief()), p.label));
     }
     if r.truncated {
-        wrapped(&mut rows, CUT_NOTE, width, p.wait);
+        wrapped(&mut rows, &cut_note(r.max_diff), width, p.wait);
     }
     if let Some(n) = r.uncommitted.filter(|n| *n > 0) {
         wrapped(&mut rows, &dirty_text(n), width, p.wait);

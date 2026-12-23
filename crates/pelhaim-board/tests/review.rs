@@ -1,6 +1,6 @@
 //! M3b: the review modal (spec §8.1): opening it, its tabs and keys, sign-off from it.
 
-use pelhaim_board::scene::review::{APPROXIMATE, CUT_NOTE, LOADING, NO_COMMITS};
+use pelhaim_board::scene::review::{APPROXIMATE, CUT_NOTE_UNKNOWN, LOADING, NO_COMMITS, size_text};
 use pelhaim_board::{
     A11yRole, AlertButton, Hit, InsetState, Layout, Mods, PaletteKind, PopupState, Prim, ReviewTab,
     Scene, SceneInput, UiAction, UiInput, UiKey, ViewState, a11y_tree_with, board_layout,
@@ -340,11 +340,27 @@ fn truncated_note_shown() {
     let mut l = loaded_for(&b.snap, b.a);
     let mut view = opened(&b, b.a);
     key_l(&mut view, &b.snap, &l, UiKey::Right);
-    assert!(!texts(&scene(&b.snap, &view, Some(&l))).contains(&CUT_NOTE.to_string()));
+    let cut = |t: &[String]| t.iter().find(|s| s.starts_with("diff cut at")).cloned();
+    assert_eq!(cut(&texts(&scene(&b.snap, &view, Some(&l)))), None);
     l.review.truncated = true;
+    l.review.max_diff = Some(512 << 10);
     let t = texts(&scene(&b.snap, &view, Some(&l)));
-    assert!(t.contains(&CUT_NOTE.to_string()), "{t:#?}");
+    assert_eq!(
+        cut(&t).as_deref(),
+        Some("diff cut at 512 KiB: open the worktree for the rest"),
+        "the limit the review was captured under"
+    );
     assert!(t.contains(&"+9 −3 in 3 files".to_string()));
+    l.review.max_diff = None;
+    let t = texts(&scene(&b.snap, &view, Some(&l)));
+    assert_eq!(
+        cut(&t).as_deref(),
+        Some(CUT_NOTE_UNKNOWN),
+        "a row saved before the limit was"
+    );
+    assert_eq!(size_text(2 << 20), "2 MiB");
+    assert_eq!(size_text(1 << 30), "1 GiB");
+    assert_eq!(size_text(1500), "1500 B");
 }
 
 #[test]

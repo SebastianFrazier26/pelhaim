@@ -223,6 +223,7 @@ async fn observed_review(
             approximate: true,
             uncommitted: None,
             capture_seq: 0,
+            max_diff: None,
         },
         decisions: Vec::new(),
     })

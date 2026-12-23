@@ -1021,6 +1021,7 @@ fn review(plan: u32, step: &str, seq: u64, head: &str) -> StationReview {
         approximate: false,
         uncommitted: Some(0),
         capture_seq: seq,
+        max_diff: Some(2 << 20),
     }
 }
 
