@@ -5,9 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use pelhaim_core::{AlertId, PrSpec, RefSnapshot, WorktreeReq};
+use pelhaim_core::review::{
+    BranchScope, ReviewCommit, ReviewFile, cap_diff, merge_diff, parse_log, parse_numstat,
+    parse_status_count, parse_unified_diff,
+};
+use pelhaim_core::{AlertId, PrSpec, RefSnapshot, Ts, WorktreeReq};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::group::{GroupGuard, limit_text};
@@ -745,31 +749,67 @@ impl Git {
 
     /// The `-c` overrides for `dir`'s repository config (see `guard_args`).
     async fn repo_commands(&self, dir: &Path) -> io::Result<Vec<String>> {
-        let mut c = child(&self.git_bin);
-        c.args(GUARDS).arg("-C").arg(dir).args([
-            "config",
-            "--show-scope",
-            "-z",
-            "--get-regexp",
-            GUARDED_KEYS,
-        ]);
-        let out = output_within(c, self.limits.other, None).await?;
-        // Exit 1 is "no such key"; anything else (not a repository yet) leaves nothing to undo.
-        if !out.status.success() {
-            return Ok(Vec::new());
+        repo_commands(&self.git_bin, dir, self.limits.other).await
+    }
+
+    /// M3b: what a station's branch did since `base`, read-only (see `read_only`). The diff
+    /// is read only up to `max_diff` plus `DIFF_MARGIN`; past that the child is killed and
+    /// the review is marked cut.
+    pub async fn capture_review(
+        &self,
+        worktree: &Path,
+        base: &str,
+        max_diff: usize,
+    ) -> io::Result<Capture> {
+        if !plain_ref(base) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing base {base:?}"),
+            ));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut entries = Vec::new();
-        let mut parts = text.split('\0');
-        while let (Some(scope), Some(kv)) = (parts.next(), parts.next()) {
-            let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
-            entries.push(ConfigEntry {
-                scope: scope.to_string(),
-                key: key.to_string(),
-                value: value.to_string(),
-            });
-        }
-        guard_args(&entries).map_err(io::Error::other)
+        let limit = self.limits.other;
+        let drivers = repo_commands(&self.git_bin, worktree, limit).await?;
+        let run = |args: &[&str]| {
+            let mut c = read_only(&self.git_bin, worktree, &drivers);
+            c.args(args);
+            c
+        };
+        let range3 = format!("{base}...HEAD");
+        let range2 = format!("{base}..HEAD");
+        let head = String::from_utf8_lossy(&checked(run(&["rev-parse", "HEAD"]), limit).await?)
+            .trim()
+            .to_string();
+        let numstat = checked(
+            run(&[&DIFF_ARGS[..], &["--numstat", "-z", &range3]].concat()),
+            limit,
+        )
+        .await?;
+        let (raw, over) = read_capped(
+            run(&[&DIFF_ARGS[..], &["-U3", &range3]].concat()),
+            limit,
+            max_diff.saturating_add(DIFF_MARGIN),
+        )
+        .await?;
+        let (kept, cut) = cap_diff(&raw, max_diff);
+        let log = checked(
+            run(&[
+                "log",
+                "--no-color",
+                "--no-show-signature",
+                LOG_FORMAT,
+                &range2,
+            ]),
+            limit,
+        )
+        .await?;
+        let status = checked(run(&["status", "--porcelain", "-z"]), limit).await?;
+        Ok(Capture {
+            head,
+            files: merge_diff(parse_numstat(&numstat), parse_unified_diff(kept)),
+            commits: parse_log(&log),
+            uncommitted: parse_status_count(&status),
+            truncated: over || cut,
+        })
     }
 
     /// Stdout on success, else `"<what>: <first error line>"`.
@@ -788,6 +828,184 @@ impl Git {
             Err(format!("{what}: {}", failure_line(&out)))
         }
     }
+}
+
+/// The `-c` overrides for `dir`'s repository config (see `guard_args`).
+async fn repo_commands(git_bin: &Path, dir: &Path, limit: Duration) -> io::Result<Vec<String>> {
+    let mut c = child(git_bin);
+    c.args(GUARDS).arg("-C").arg(dir).args([
+        "config",
+        "--show-scope",
+        "-z",
+        "--get-regexp",
+        GUARDED_KEYS,
+    ]);
+    let out = output_within(c, limit, None).await?;
+    // Exit 1 is "no such key"; anything else (not a repository yet) leaves nothing to undo.
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut entries = Vec::new();
+    let mut parts = text.split('\0');
+    while let (Some(scope), Some(kv)) = (parts.next(), parts.next()) {
+        let (key, value) = kv.split_once('\n').unwrap_or((kv, ""));
+        entries.push(ConfigEntry {
+            scope: scope.to_string(),
+            key: key.to_string(),
+            value: value.to_string(),
+        });
+    }
+    guard_args(&entries).map_err(io::Error::other)
+}
+
+/// What `Git::capture_review` read.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Capture {
+    pub head: String,
+    pub files: Vec<ReviewFile>,
+    pub commits: Vec<ReviewCommit>,
+    pub uncommitted: u32,
+    pub truncated: bool,
+}
+
+/// Read past `max_diff` before the diff child is stopped, so its last line can finish.
+pub const DIFF_MARGIN: usize = 64 * 1024;
+
+/// Explicit prefixes: the owner's `diff.noprefix` / `diff.mnemonicPrefix` would change them.
+const DIFF_ARGS: [&str; 6] = [
+    "diff",
+    "--no-color",
+    "--no-textconv",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
+const LOG_FORMAT: &str = "--format=%H%x00%h%x00%an%x00%cI%x00%s";
+
+/// A git call that never writes: `GIT_OPTIONAL_LOCKS=0` keeps `status` from refreshing the
+/// index, and the guards and the repository's command-key overrides keep its hooks, drivers
+/// and gpg program from running.
+fn read_only(git_bin: &Path, dir: &Path, drivers: &[String]) -> Command {
+    let mut c = child(git_bin);
+    c.env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("--no-pager")
+        .args(GUARDS)
+        .args(drivers)
+        .arg("-C")
+        .arg(dir);
+    c
+}
+
+/// Stdout of a successful call, else an error naming git's first line.
+async fn checked(cmd: Command, limit: Duration) -> io::Result<Vec<u8>> {
+    let out = output_within(cmd, limit, None).await?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(io::Error::other(failure_line(&out)))
+    }
+}
+
+/// Stdout up to a little over `cap` bytes; `true` when the child had more and was killed for
+/// it. Stderr is drained beside it so a chatty child cannot block on a full pipe.
+async fn read_capped(mut cmd: Command, limit: Duration, cap: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut running = cmd.spawn()?;
+    let pid = running.id();
+    let mut stdout = running
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("no stdout"))?;
+    let stderr = running.stderr.take();
+    let mut group = GroupGuard(pid);
+    let work = async {
+        let out = async {
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let n = stdout.read(&mut chunk).await?;
+                if n == 0 {
+                    return io::Result::Ok((buf, false));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap {
+                    let mut stop = GroupGuard(pid);
+                    stop.kill();
+                    stop.0 = None;
+                    return Ok((buf, true));
+                }
+            }
+        };
+        let err = async {
+            let mut kept = Vec::new();
+            if let Some(mut e) = stderr {
+                let _ = (&mut e).take(16 * 1024).read_to_end(&mut kept).await;
+                let _ = tokio::io::copy(&mut e, &mut tokio::io::sink()).await;
+            }
+            kept
+        };
+        let (out, err) = tokio::join!(out, err);
+        let status = running.wait().await?;
+        let (buf, over) = out?;
+        if over || status.success() {
+            Ok((buf, over))
+        } else {
+            let line = first_line(&err);
+            Err(io::Error::other(if line.is_empty() {
+                status.to_string()
+            } else {
+                line
+            }))
+        }
+    };
+    match tokio::time::timeout(limit, work).await {
+        Ok(r) => {
+            group.0 = None;
+            r
+        }
+        Err(_) => {
+            group.kill();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("timed out after {}", limit_text(limit)),
+            ))
+        }
+    }
+}
+
+/// Spec §8.1: commits whose committer time lies in `from..=to`, newest first, at most
+/// `limit`, from `HEAD` of `dir` or from every local branch. Read-only, like `capture_review`,
+/// plus `--no-show-signature`, so a repository's `log.showSignature` runs no gpg program.
+#[allow(clippy::too_many_arguments)]
+pub async fn observed_log(
+    git_bin: &Path,
+    dir: &Path,
+    scope: BranchScope,
+    from: Ts,
+    to: Ts,
+    max: usize,
+    limit: Duration,
+) -> io::Result<Vec<ReviewCommit>> {
+    let drivers = repo_commands(git_bin, dir, limit).await?;
+    let mut c = read_only(git_bin, dir, &drivers);
+    c.args([
+        "log",
+        "--no-color",
+        "--no-show-signature",
+        "--no-textconv",
+        "--no-ext-diff",
+        "--date=iso-strict",
+        LOG_FORMAT,
+    ])
+    .arg(format!("--since={}", from.to_rfc3339()))
+    .arg(format!("--until={}", to.to_rfc3339()))
+    .arg(format!("--max-count={max}"))
+    .arg(match scope {
+        BranchScope::Head => "HEAD",
+        BranchScope::AllLocal => "--branches",
+    });
+    Ok(parse_log(&checked(c, limit).await?))
 }
 
 /// Re-review 2026-12-21: no hook or fsmonitor command a train could configure runs inside

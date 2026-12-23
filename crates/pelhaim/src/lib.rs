@@ -14,6 +14,7 @@ pub mod orchestrator;
 pub mod plan_file;
 pub mod policy;
 pub mod prompts;
+pub mod review;
 pub mod run;
 pub mod store_worker;
 pub mod terminal;

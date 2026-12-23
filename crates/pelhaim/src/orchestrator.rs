@@ -88,7 +88,7 @@ const NOT_ON_PATH: &str = "/pelhaim-not-on-PATH";
 /// A bare name is looked up on the `PATH` of `env` only. Leaving a miss bare would let the
 /// OS find it on the process's real `PATH`: a test rig without a fake `gh` ran the real one
 /// that way (2026-12-17).
-fn resolve_bin(name: &str, env: &dyn Env) -> PathBuf {
+pub(crate) fn resolve_bin(name: &str, env: &dyn Env) -> PathBuf {
     if name.contains('/') {
         return expand_tilde(name, env);
     }
