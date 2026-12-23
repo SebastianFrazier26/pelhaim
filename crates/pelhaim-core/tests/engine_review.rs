@@ -535,6 +535,31 @@ fn restore_with_review_row_removes() {
     assert_eq!(removals(&fx), ["a"]);
 }
 
+/// Review fix (2026-12-23): a saved row opens the gate only until the next capture is asked
+/// for; a step that reaches Done after the restart waits for that capture's reply.
+#[test]
+fn restore_with_saved_row_waits_for_a_later_capture() {
+    let (mut r, _) = started(true, true);
+    one(&r.complete("a", t("10:00:00")));
+    let awaiting = one(&r.pass_checks("a", 1));
+    r.reply(&awaiting, "abc");
+    assert_eq!(r.status("a"), StationStatus::AwaitingSignoff);
+    let mut r2 = r.restart(true);
+    let fx = r2.tick(t("11:00:00"));
+    assert!(captures(&fx).is_empty() && removals(&fx).is_empty());
+    let alert = r2.signoff_alert();
+    let fx = r2.answer(&alert, Choice::Options(vec![0]));
+    assert_eq!(r2.status("a"), StationStatus::Done);
+    let c = one(&fx);
+    assert!(c.seq > awaiting.seq, "resumes above the saved seq");
+    assert!(
+        removals(&fx).is_empty(),
+        "the saved row is older than this capture"
+    );
+    let fx = r2.reply(&c, "def");
+    assert_eq!(removals(&fx), ["a"]);
+}
+
 #[test]
 fn restore_without_review_recaptures_then_removes() {
     let (mut r, _) = started(true, false);

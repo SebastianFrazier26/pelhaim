@@ -18,10 +18,11 @@ pub(super) struct CaptureState {
 }
 
 impl CaptureState {
-    /// Review Focus 1: a worktree is removed only once its newest capture has replied, or a
-    /// saved review exists. A capture that never replies keeps the worktree.
+    /// Review Focus 1: a worktree is removed only once its newest capture has replied; a
+    /// saved review counts as one only until another capture is asked for (restore sets
+    /// `issued = replied` to its seq). A capture that never replies keeps the worktree.
     pub(super) fn gate_open(&self) -> bool {
-        self.saved || (self.issued > 0 && self.replied >= self.issued)
+        self.replied >= self.issued && (self.issued > 0 || self.saved)
     }
 }
 
