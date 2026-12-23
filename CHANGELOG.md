@@ -94,3 +94,4 @@
 - 2026-12-23: Docs for M3b: the README gains "Reviewing a stop", the review keys in the keyboard table and `[review] max_diff` in the config sample; the repo notes name the review modules.
 - 2026-12-23: A review records the `[review] max_diff` it was captured under, so the Changes tab's cut note names the real limit (`diff cut at 512 KiB: …`); a review saved before this says `diff cut at the size limit: …`. Stored in the review's saved body, so schema 5 is unchanged.
 - 2026-12-23: The review modal no longer shows "loading…" forever: a stop pelhaim launched with no saved review shows "No review saved for this stop.", and another stop whose commits could not be read shows "Couldn't read this stop's commits." (both proposals).
+- 2026-12-23: Docs: the README's Launch mode section said worktrees are never removed; it now describes `[git] remove_worktrees` (branches are still never removed).
