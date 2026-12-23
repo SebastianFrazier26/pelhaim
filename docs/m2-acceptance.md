@@ -1,14 +1,14 @@
-# Launch acceptance run (owner checklist): M2 launch mode and M3a
+# Launch acceptance run (owner checklist): M2 launch mode, M3a and M3b
 
-This is the live run of launch mode with the real `claude`, `codex` and `gh`: spec §13's "done when" for M2 (sections 0–6), then the M3a controls (section 7, spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7), step by step, on current `main`. Write your results in the hand-off report, not in this repo.
+This is the live run of launch mode with the real `claude`, `codex` and `gh`: spec §13's "done when" for M2 (sections 0–6), then the M3a controls (section 7, spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7) and M3b's review at the stop (section 8, the same spec §8.1), step by step, on current `main`. Sections 9 and 10 are the optional checks and the clean-up. Write your results in the hand-off report, not in this repo.
 
-Checklist updated 2026-12-23 for `main` at 3eccccb (M2 #4, M3a #5, schema 4 #7). Before that it pointed at the old `feat/m2-launch` checkout.
+Checklist updated 2026-12-23 for `main` at 3eccccb (M2 #4, M3a #5, schema 4 #7). Before that it pointed at the old `feat/m2-launch` checkout. Section 8 (M3b, schema 5) added 2026-12-23 for `feat/m3b` (draft PR #10); run it once that branch is on `main`.
 
 **Read this first.**
 
-- **The tests never run a real `claude`, `codex` or `gh`.** Every launch test drives a scripted fake (`pelhaim-fakes`), a temp git repository and a bare local `origin`. Real runs so far: the Task 1 spike on 2026-11-24 (`claude` 2.1.332, `codex` 0.158.0, in a throwaway repo), and an agent's launch on 2026-12-21 (three real Claude sessions in a throwaway project; agent-reported in the decision log). That run passed plan, edit, approve, worktrees, stacking, the question, checks, sign-off, the PR popup, decisions and timings. It did **not** cover the real window, Codex steps, take-over or a real push and PR: steps 9–12 and 16–17 below, which are yours (owner decision 2026-12-22). Nothing in section 7 (M3a) has been seen in a real window or against a real agent (PR #5). The list of what has never been checked is at the end.
+- **The tests never run a real `claude`, `codex` or `gh`.** Every launch test drives a scripted fake (`pelhaim-fakes`), a temp git repository and a bare local `origin`. Real runs so far: the Task 1 spike on 2026-11-24 (`claude` 2.1.332, `codex` 0.158.0, in a throwaway repo), and an agent's launch on 2026-12-21 (three real Claude sessions in a throwaway project; agent-reported in the decision log). That run passed plan, edit, approve, worktrees, stacking, the question, checks, sign-off, the PR popup, decisions and timings. It did **not** cover the real window, Codex steps, take-over or a real push and PR: steps 9–12 and 16–17 below, which are yours (owner decision 2026-12-22). Nothing in section 7 (M3a) has been seen in a real window or against a real agent (PR #5), nor anything in section 8 (M3b, PR #10). The list of what has never been checked is at the end.
 - **Use a throwaway repository, not a real project.** Agents will commit to branches in it, and approving a pull request pushes those branches and opens pull requests on GitHub. Create a new scratch repository on GitHub for this run.
-- **The first run of this build creates or migrates the database at schema 4** (`SCHEMA_VERSION` in `crates/pelhaim-store/src/db.rs`). An existing older database is first copied to `pelhaim.db.schema<N>.bak` beside it. After that, an older pelhaim, such as the app you installed earlier, refuses to open it with "the store has schema version 4, newer than this pelhaim (N)". Step 0 keeps the trial in its own data directory so your real database is untouched.
+- **The first run of this build creates or migrates the database at schema 5** (schema 4 before M3b; `SCHEMA_VERSION` in `crates/pelhaim-store/src/db.rs`). An existing older database is first copied to `pelhaim.db.schema<N>.bak` beside it. After that, an older pelhaim, such as the app you installed earlier, refuses to open it with "the store has schema version 5, newer than this pelhaim (N)". Step 0 keeps the trial in its own data directory so your real database is untouched.
 - **Launch mode is on by default.** With this build, a bare `pelhaim` opens the board **and starts the orchestrator** (so it can run planners and agents). `pelhaim observe` never starts it, whatever the config says. The installed app opens `pelhaim observe`.
 - **Accepted risk.** Launched Claude agents run in auto mode, which does not ask before network reads or writes outside their worktree. `network = "ask"` and `outside_worktree = "ask"` are not enforced for Claude (owner decision 2026-11-24, spec §10.1 R17). Trains cannot push or publish by themselves: they run under the push block (owner ruling 2026-12-21, design doc §7.8), and a push happens only when you press Approve.
 
@@ -170,7 +170,7 @@ Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7, built in #5 (18a81f6
 
 **Mac notifications (§7.6)**
 
-33. [ ] Click into another app so pelhaim's window is not focused. When a launched train starts waiting on you, a notification titled `pelhaim` reads `<number> Trial: waiting on you (Question)` (or the kind of wait). When a plan review opens it reads `a plan is ready for your review`; when a station turns done, `<number> Trial arrived: <station title>` (the line name as written in your config). The question text, transcript text and file paths **never** appear in a notification.
+33. [ ] Click into another app so pelhaim's window is not focused. When a launched train starts waiting on you, a notification titled `pelhaim` reads `<number> Trial: waiting on you (Question)` (or the kind of wait). When a plan review opens it reads `a plan is ready for your review`; when a station turns done or starts waiting for your sign-off (since M3b, the rule the arrival card uses; signing off no longer counts), `<number> Trial arrived: <station title>` (the line name as written in your config). The question text, transcript text and file paths **never** appear in a notification.
     - The first time, macOS may ask whether Script Editor may post notifications, and the notifications may be attributed to Script Editor; clicking one may not bring pelhaim forward. The spec records this from memory, never checked (§7.6, Q11; owner took "live with it" for now). Note what you actually see.
 34. [ ] Several notices at once are batched: at most one notification every 5 seconds, with the rest counted (`… (and 2 more)`). With pelhaim's window focused, nothing is posted. A restart's catch-up posts nothing.
 35. [ ] Optional: `[notify]` with `enabled = false` in the trial config, then restart: no notifications at all.
@@ -179,18 +179,33 @@ Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7, built in #5 (18a81f6
 
 36. [ ] After step 16 (or any approved push), `sqlite3 "$PELHAIM_DATA_DIR/pelhaim.db" 'select branch, head, push_url, pr_url from pushed_heads'` lists each pushed branch with the commit pushed and its PR address; `push_url` has no credentials in it. Quit and restart pelhaim: a branch already pushed with no new commit is **not** offered again in a pull-request approval.
 
-## 8. Optional checks
+## 8. M3b: review at the stop
+
+Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §8.1, plan `docs/superpowers/plans/2026-12-23-pelhaim-m3b.md`. Steps 38 and 43 happen during the run in sections 3–5 (when `a` finishes, and while `c` awaits sign-off): do them when you get there. For step 44, set `remove_worktrees = true` under `[git]` in the trial config before you start the run. The review tab keys (`←`/`→`/`Tab`), the `[V] View review` label and the modal's notes and empty-state texts are proposals: note anything that reads wrong.
+
+37. [ ] Upgrade: the first run creates `pelhaim.db.schema4.bak`; `pelhaim decisions` from an old build refuses the file.
+38. [ ] When `a` finishes, a card shows beside its stop for about 5 s with the title, `+N −M in K files` and "click to review". It does not show after a restart.
+39. [ ] Clicking the card opens the review in normal lettering. Summary shows the agent's summary and times.
+40. [ ] Changes lists the files with counts; selecting one shows its diff, added lines green and removed lines red.
+41. [ ] History lists the commits on `a`'s branch since `main`, newest first, matching `git log main..<branch>`.
+42. [ ] Checks shows each check's command, result and output tail.
+43. [ ] For `c` (sign-off), open the review from its stop while it awaits sign-off, and also from the popup's `[V] View review`. Press `[1] Sign off` in the review: the alert closes as it would from the popup. (On another run, `[R] Reject with note` asks for the note in the console.)
+44. [ ] With `[git] remove_worktrees = true`, after the worktree is removed the review still opens with the same diff.
+45. [ ] Observed: in a terminal Claude Code session on a configured repo, emit two markers with a commit between them. Clicking the first stop shows that commit under the approximate label, and no diff.
+46. [ ] With a train selected and no inset open, `R` opens its line's newest reviewable stop; `[` / `]` step between stops. Optionally, a diff over 2 MiB shows the cut note, and a dirty worktree shows the `N files changed but not committed` row.
+
+## 9. Optional checks
 
 - [ ] **Restart while running.** Start a second short plan, quit while an agent works, and run `./target/release/pelhaim` again (with the trial variables set). No `claude`/`codex` from the first run is left (`pgrep` as above). The station that was running comes back Failed "interrupted by restart" with `[R] Retry station`; Retry resumes it without a second worktree or branch.
 - [ ] **One agent, no plan.** `./target/release/pelhaim launch --project trial --estimate 30m "Add a docstring to every public function"` runs one train with an arrival clock.
 - [ ] **`@train` and `/plan`.** In the console, `@<train number> <text>` sends text to a launched agent; `/plan trial <goal>` drafts a plan.
 
-## 9. After
+## 10. After
 
 Close the PRs on GitHub without merging, delete the remote branches, and delete the scratch repository if you no longer need it (your call; pelhaim never does). Locally:
 
 ```sh
-git -C ~/pelhaim-trial worktree list      # pelhaim never removes its worktrees
+git -C ~/pelhaim-trial worktree list      # pelhaim keeps its worktrees unless [git] remove_worktrees = true
 git -C ~/pelhaim-trial worktree remove <path>      # for each pelhaim worktree
 unset PELHAIM_DATA_DIR PELHAIM_CONFIG
 git -C ~/Developer/pelhaim worktree remove ~/Developer/pelhaim-trial-build   # the build checkout from step 0, when you no longer need it
@@ -221,6 +236,9 @@ Rechecked against `main` (3eccccb) on 2026-12-23. Each item is one an earlier ta
 - **Notifications (M3a):** no notification has been posted on a real Mac by this code; the Script Editor attribution and permission prompt are from memory (spec §7.6). Steps 33–35.
 - **Schema 4 upgrade:** the 3 → 4 upgrade and its backup ran only on test databases (#7). The trial starts from an empty folder, so it does not exercise it either; your installed app's database meets it the first time you run this build without the trial variables.
 - **Restart:** station ids restart at 1 each run, so an old dismissed alert with the same id can make a restored alert come back dismissed; how often is unknown. (Task 8)
+- **M3b review (section 8):** nothing has been seen in a real window or against a real agent's branch. The modal, the arrival card and the sign-off buttons in the review were checked only by unit tests, insta snapshots and offscreen goldens (matte palette, 1× scale, bundled font only). Never checked: normal lettering on a Retina display (2× scale), the system-font fallback for characters JetBrains Mono lacks (live window only), the card's 5 s expiry with the real window's wake-up, the capture against a real train's worktree (Checking, AwaitingSignoff and Done), and the observed `git log` on a real session (steps 38–46).
+- **Schema 5 upgrade:** the 4 → 5 upgrade and its backup ran only on test databases. As for schema 4, the trial starts from an empty folder; step 37 needs your installed app's database (or a copy of it).
+- **Review save versus worktree removal (known gap, plan Risk 9):** the removal gate opens on the capture's reply, not on the database write, so a failed review save can still let `[git] remove_worktrees` remove the worktree. Not built for M3b; never provoked.
 - **Linux:** not run; process-group signals (`rustix` `kill_process_group` since 2026-12-21, open question 13; before that `/bin/kill -- -<pgid>`) were exercised on macOS only. (Tasks 9, 12, 13) Notifications post nothing off macOS by design.
 
 ## Open questions for you (parked, not decided)
