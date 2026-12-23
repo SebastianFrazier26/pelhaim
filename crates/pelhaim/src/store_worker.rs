@@ -3,15 +3,20 @@ use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 
+use pelhaim_core::review::{LoadedReview, ReviewKey, StationReview};
 use pelhaim_core::{Decision, Event, Input, OwnerEvent, Ts};
 use pelhaim_store::Store;
 use pelhaim_store::decision_log::{LogProject, open_decisions, write_decision};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub enum StoreJob {
     Persist(OwnerEvent, Ts),
     Export(Decision),
     RefreshOpenCounts,
+    SaveReview(Box<StationReview>, Ts),
+    /// A planned station's saved review and its step's decisions; `None` for an observed key
+    /// (computed by the backend, never saved) or a step with no saved review.
+    LoadReview(ReviewKey, oneshot::Sender<Option<LoadedReview>>),
 }
 
 /// SQLite and the decision log are blocking IO, so they run on their own
@@ -101,7 +106,34 @@ impl Worker {
                     self.reply(Event::OpenDecisionCounts { counts });
                 }
             }
+            // No transcript text in the log: ids only.
+            StoreJob::SaveReview(r, at) => {
+                if let Err(e) = self.store.save_review(&r, at) {
+                    tracing::error!(seq = r.capture_seq, error = %e, "saving a review failed");
+                }
+            }
+            StoreJob::LoadReview(key, reply) => {
+                let _ = reply.send(self.load_review(&key));
+            }
         }
+    }
+
+    fn load_review(&self, key: &ReviewKey) -> Option<LoadedReview> {
+        let ReviewKey::Planned { plan, step } = key else {
+            return None;
+        };
+        let loaded = self.store.review(*plan, step).and_then(|r| {
+            r.map(|review| {
+                self.store
+                    .decisions_for(*plan, step)
+                    .map(|decisions| LoadedReview { review, decisions })
+            })
+            .transpose()
+        });
+        loaded.unwrap_or_else(|e| {
+            tracing::warn!(plan = plan.0, error = %e, "loading a review failed");
+            None
+        })
     }
 
     /// Writes the file before the engine records `DecisionExported`. A crash in
@@ -438,5 +470,48 @@ mod tests {
         }
         drop(w);
         assert_eq!(Store::open(&f.db).unwrap().load().unwrap().tray.len(), 50);
+    }
+
+    #[test]
+    fn load_review_replies() {
+        let f = fixture(Some(LOG));
+        let (plan, step) = (pelhaim_core::PlanId(4), "b");
+        let mut linked = decision("ethica");
+        linked.plan_step = Some((plan, step.into()));
+        let mut other = decision("ethica");
+        other.id = DecisionId(2);
+        other.plan_step = Some((plan, "c".into()));
+        let (w, _rx) = worker(&f);
+        for d in [&linked, &other] {
+            w.send(StoreJob::Persist(
+                OwnerEvent::DecisionLogged(d.clone()),
+                chrono::Utc::now(),
+            ));
+        }
+        let review = pelhaim_core::testkit::sample_review(plan, step, 3);
+        w.send(StoreJob::SaveReview(
+            Box::new(review.clone()),
+            chrono::Utc::now(),
+        ));
+        let ask = |key: ReviewKey| {
+            let (tx, rx) = oneshot::channel();
+            w.send(StoreJob::LoadReview(key, tx));
+            rx.blocking_recv().unwrap()
+        };
+        let got = ask(review.key.clone()).expect("a saved review");
+        assert_eq!(got.review, review);
+        assert_eq!(got.decisions, vec![linked]);
+        let missing = ReviewKey::Planned {
+            plan,
+            step: "z".into(),
+        };
+        assert_eq!(ask(missing), None);
+        let observed = ReviewKey::Observed {
+            repo_dir: PathBuf::from("/nonexistent"),
+            from: chrono::Utc::now(),
+            to: chrono::Utc::now(),
+            branch_scope: pelhaim_core::review::BranchScope::Head,
+        };
+        assert_eq!(ask(observed), None);
     }
 }

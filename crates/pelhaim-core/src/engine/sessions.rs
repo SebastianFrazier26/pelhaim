@@ -541,6 +541,7 @@ impl Engine {
                 releasable: false,
                 closed: None,
                 review: None,
+                review_seq: 0,
             },
         );
         self.tracks

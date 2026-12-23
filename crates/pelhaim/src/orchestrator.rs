@@ -7,6 +7,7 @@ use std::time::Duration;
 use pelhaim_adapters::launch::{
     ClaudeLaunch, CodexLaunch, Grace, TrainHandle, spawn_claude, spawn_codex,
 };
+use pelhaim_core::review::Captured;
 use pelhaim_core::{
     AlertId, Input, Job, LaunchSpec, OrchEvent, Plan, PlanId, PlanRequest, PrSpec, SessionKey,
     Signal, Tool, TrainId, WorktreeReq, format_train_number,
@@ -300,6 +301,9 @@ fn log_event(e: &OrchEvent) {
         OrchEvent::RefsCheckFailed { station, .. } => {
             tracing::warn!(what = "verify refs", station = station.0, "job failed");
         }
+        OrchEvent::ReviewCaptureFailed { station, .. } => {
+            tracing::warn!(what = "capture review", station = station.0, "job failed");
+        }
         _ => {}
     }
 }
@@ -585,10 +589,44 @@ fn opener(argv: &[String]) -> Result<tokio::process::Child, String> {
 
 async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
     match job {
-        // M3b stub until the capture is wired (2026-12-23): no reply at all, because a
-        // ReviewCaptureFailed would open the removal gate and `[git].remove_worktrees` would
-        // delete a worktree whose review was never saved.
-        Job::CaptureReview { .. } => {}
+        Job::CaptureReview {
+            station,
+            project,
+            worktree,
+            base,
+            attempt,
+            capture_seq,
+            ..
+        } => {
+            let captured = match sh.git(&project) {
+                Ok(git) => git
+                    .capture_review(&worktree, &base, sh.cfg.review.max_diff.0)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(why) => Err(why),
+            };
+            let e = match captured {
+                Ok(c) => OrchEvent::ReviewCaptured {
+                    station,
+                    attempt,
+                    capture_seq,
+                    captured: Box::new(Captured {
+                        head: c.head,
+                        files: c.files,
+                        commits: c.commits,
+                        uncommitted: c.uncommitted,
+                        truncated: c.truncated,
+                    }),
+                },
+                Err(error) => OrchEvent::ReviewCaptureFailed {
+                    station,
+                    attempt,
+                    capture_seq,
+                    error,
+                },
+            };
+            send(&ev, e).await;
+        }
         Job::Plan(req) => plan(&sh, &ev, req).await,
         Job::PrepareWorktree(req) => {
             let outcome = match sh.git(&req.project) {

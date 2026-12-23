@@ -503,3 +503,137 @@ pub fn sample_board() -> Snapshot {
     tick(&mut e, t("14:30:00"));
     e.snapshot()
 }
+
+/// M3b: a planned stop's review with a changed file, a new file, a binary file, two commits
+/// and two checks; times are 2026-11-23.
+pub fn sample_review(
+    plan: crate::ids::PlanId,
+    step: &str,
+    seq: u64,
+) -> crate::review::StationReview {
+    use crate::review::{DiffLine, Hunk, LineKind, ReviewCommit, ReviewFile, ReviewKey};
+    let line = |kind, text: &str| DiffLine {
+        kind,
+        text: text.into(),
+    };
+    let t = |hm: &str| ts(&format!("2026-11-23T{hm}Z"));
+    crate::review::StationReview {
+        key: ReviewKey::Planned {
+            plan,
+            step: step.into(),
+        },
+        head: "4f2a9c1e0b7d3a5f6e8c9d0a1b2c3d4e5f6a7b8c".into(),
+        base: "main".into(),
+        summary: "Parser handles quoted fields and CRLF line ends; tests cover both.".into(),
+        notes: Some("The error path for an unterminated quote returns the line number.".into()),
+        started: t("10:00:00"),
+        closed: Some(t("11:42:00")),
+        estimate_secs: Some(7200),
+        files: vec![
+            ReviewFile {
+                path: "src/parse.rs".into(),
+                old_path: None,
+                added: 6,
+                removed: 2,
+                binary: false,
+                hunks: vec![Hunk {
+                    header: "@@ -10,6 +10,13 @@ pub fn parse(input: &str) -> Result<Vec<Row>>"
+                        .into(),
+                    old_start: 10,
+                    new_start: 10,
+                    lines: vec![
+                        line(LineKind::Ctx, "    let mut rows = Vec::new();"),
+                        line(LineKind::Del, "    for l in input.split('\\n') {"),
+                        line(LineKind::Del, "        rows.push(row(l)?);"),
+                        line(LineKind::Add, "    for l in input.lines() {"),
+                        line(
+                            LineKind::Add,
+                            "        let l = l.strip_suffix('\\r').unwrap_or(l);",
+                        ),
+                        line(LineKind::Add, "        if l.is_empty() {"),
+                        line(LineKind::Add, "            continue;"),
+                        line(LineKind::Add, "        }"),
+                        line(
+                            LineKind::Add,
+                            "        rows.push(row(l).map_err(|e| e.at(n))?);",
+                        ),
+                        line(LineKind::Ctx, "    }"),
+                        line(LineKind::Ctx, "    Ok(rows)"),
+                    ],
+                }],
+            },
+            ReviewFile {
+                path: "tests/parse.rs".into(),
+                old_path: None,
+                added: 3,
+                removed: 1,
+                binary: false,
+                hunks: vec![Hunk {
+                    header: "@@ -1,2 +1,4 @@".into(),
+                    old_start: 1,
+                    new_start: 1,
+                    lines: vec![
+                        line(LineKind::Del, "#[test] fn empty() {}"),
+                        line(
+                            LineKind::Add,
+                            "#[test] fn crlf() { assert_eq!(parse(\"a\\r\\n\"), ok(\"a\")); }",
+                        ),
+                        line(
+                            LineKind::Add,
+                            "#[test] fn quoted() { assert!(parse(\"\\\"a,b\\\"\").is_ok()); }",
+                        ),
+                        line(
+                            LineKind::Add,
+                            "#[test] fn unterminated() { assert!(parse(\"\\\"a\").is_err()); }",
+                        ),
+                        line(LineKind::Meta, "\\ No newline at end of file"),
+                    ],
+                }],
+            },
+            ReviewFile {
+                path: "assets/logo.png".into(),
+                old_path: None,
+                added: 0,
+                removed: 0,
+                binary: true,
+                hunks: Vec::new(),
+            },
+        ],
+        commits: vec![
+            ReviewCommit {
+                sha: "4f2a9c1e0b7d3a5f6e8c9d0a1b2c3d4e5f6a7b8c".into(),
+                short: "4f2a9c1".into(),
+                author: "Pelhaim Test".into(),
+                committed: t("11:40:00"),
+                subject: "parse: skip CRLF and blank lines".into(),
+            },
+            ReviewCommit {
+                sha: "9b8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b".into(),
+                short: "9b8a7c6".into(),
+                author: "Pelhaim Test".into(),
+                committed: t("10:55:00"),
+                subject: "parse: quoted fields".into(),
+            },
+        ],
+        checks: vec![
+            CheckResult {
+                argv: vec!["cargo".into(), "test".into()],
+                passed: true,
+                exit: Some(0),
+                timed_out: false,
+                output_tail: "test result: ok. 14 passed; 0 failed".into(),
+            },
+            CheckResult {
+                argv: vec!["cargo".into(), "clippy".into()],
+                passed: false,
+                exit: Some(101),
+                timed_out: false,
+                output_tail: "error: unused variable `n`\n  --> src/parse.rs:16:9".into(),
+            },
+        ],
+        truncated: false,
+        approximate: false,
+        uncommitted: 0,
+        capture_seq: seq,
+    }
+}

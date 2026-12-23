@@ -470,3 +470,28 @@ fn send_event_and_watch() {
     });
     assert_eq!(s.trains.len(), 1);
 }
+
+/// M3b privacy: the compact board carries no review data, not even a station's counts, and
+/// the snapshot it is built from holds counts only (the body stays in the store).
+#[test]
+fn compact_has_no_review_text() {
+    let mut snap = pelhaim_core::testkit::sample_board();
+    let review = pelhaim_core::testkit::sample_review(pelhaim_core::PlanId(1), "a", 1);
+    let id = *snap.stations.keys().next().unwrap();
+    let st = snap.stations.get_mut(&id).unwrap();
+    st.review = Some(review.brief());
+    st.review_seq = 1;
+    let full = serde_json::to_string(&snap).unwrap();
+    let compact = serde_json::to_string(&pelhaim_remote::compact(&snap)).unwrap();
+    for text in [
+        review.summary.as_str(),
+        review.notes.as_deref().unwrap(),
+        review.files[0].path.as_str(),
+        review.commits[0].subject.as_str(),
+        review.checks[1].output_tail.as_str(),
+    ] {
+        assert!(!full.contains(text), "snapshot holds {text:?}");
+        assert!(!compact.contains(text), "compact holds {text:?}");
+    }
+    assert!(!compact.contains("review"), "{compact}");
+}

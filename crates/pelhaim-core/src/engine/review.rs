@@ -123,6 +123,7 @@ impl Engine {
             capture_seq: seq,
         };
         s.review = Some(review.brief());
+        s.review_seq = seq;
         self.effects.push(Effect::SaveReview(Box::new(review)));
         true
     }
@@ -155,6 +156,7 @@ impl Engine {
             };
             if let Some(s) = st.station.and_then(|sid| self.stations.get_mut(&sid)) {
                 s.review = Some(brief);
+                s.review_seq = seq;
             }
         }
         let recapture: Vec<(PlanId, String)> = self

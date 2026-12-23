@@ -330,7 +330,11 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
         mode = mode.name(),
         "board started"
     );
-    let backend = Backend::new(handle.clone(), rt.handle().clone());
+    let backend = Backend::new(
+        handle.clone(),
+        rt.handle().clone(),
+        crate::backend::ReviewSource::new(cfg, env),
+    );
     if cfg.notify.enabled {
         rt.spawn(crate::notify::run(
             handle.watch(),

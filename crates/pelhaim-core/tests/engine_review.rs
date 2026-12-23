@@ -486,6 +486,7 @@ fn captured_review_sets_brief_and_saves() {
     };
     let s = r.e.snapshot();
     assert_eq!(s.stations[&r.sid("a")].review, Some(brief));
+    assert_eq!(s.stations[&r.sid("a")].review_seq, review.capture_seq);
     assert_eq!(s.stations[&r.sid("a")].closed, Some(t("10:00:00")));
 }
 

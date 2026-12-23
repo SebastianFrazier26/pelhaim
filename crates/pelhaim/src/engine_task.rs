@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use pelhaim_core::review::{LoadedReview, ReviewKey};
 use pelhaim_core::{
     AlertEvent, AlertId, Answer, AnswerOutcome, Command, Effect, Engine, Event, Input, Job, Origin,
     Snapshot,
@@ -32,6 +33,7 @@ pub trait JobRunner: Send {
 enum Request {
     Answer(Answer, oneshot::Sender<AnswerOutcome>),
     Dismiss(AlertId, oneshot::Sender<Result<(), RemoteError>>),
+    LoadReview(ReviewKey, oneshot::Sender<Option<LoadedReview>>),
 }
 
 #[derive(Clone)]
@@ -114,6 +116,19 @@ impl EngineHandle {
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.borrow().clone()
+    }
+
+    /// Never blocks (the window calls it): through the engine task, which owns the store
+    /// worker, so the load queues behind every review save already sent. A full queue drops
+    /// the request, and `reply` is dropped with it.
+    pub fn load_review(&self, key: ReviewKey, reply: oneshot::Sender<Option<LoadedReview>>) {
+        if self
+            .requests
+            .try_send(Request::LoadReview(key, reply))
+            .is_err()
+        {
+            tracing::warn!("engine request queue full or stopped; review load dropped");
+        }
     }
 
     /// F45: changes once per new `Snapshot.version`; feeds the UI waker.
@@ -229,6 +244,7 @@ impl EngineTask {
                 };
                 let _ = reply.send(result);
             }
+            Request::LoadReview(key, reply) => self.store.send(StoreJob::LoadReview(key, reply)),
         }
     }
 
@@ -257,8 +273,9 @@ impl EngineTask {
                     let env = self.keep_awake_env();
                     self.step(env);
                 }
-                // M3b stub until the store has `station_reviews` (2026-12-23).
-                Effect::SaveReview(_) => {}
+                Effect::SaveReview(r) => {
+                    self.store.send(StoreJob::SaveReview(r, chrono::Utc::now()))
+                }
                 Effect::Job(job) => match &mut self.jobs {
                     Some(jobs) => jobs.run(job),
                     // Observe only: with `launch: None` the engine emits none. Never log

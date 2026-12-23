@@ -355,6 +355,32 @@ fn launch_mode_in_config_is_accepted() {
 }
 
 #[test]
+fn review_max_diff_parses_and_rejects_bad() {
+    let rig = Rig::new();
+    let doctor = |body: &str| {
+        let path = rig.p("review.toml");
+        fs::write(&path, body).unwrap();
+        stdout(&rig.run(&["--config", path.to_str().unwrap(), "doctor"]))
+    };
+    let config_ok = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("config: "))
+            .is_some_and(|l| l.ends_with(" ok"))
+    };
+    let ok = doctor("[review]\nmax_diff = \"512KiB\"\n");
+    assert!(config_ok(&ok), "{ok}");
+    for (bad, why) in [
+        ("\"2MB\"", "invalid size"),
+        ("\"0B\"", "above zero"),
+        ("\"lots\"", "invalid size"),
+        ("2048", "a string"),
+    ] {
+        let text = doctor(&format!("[review]\nmax_diff = {bad}\n"));
+        assert!(!config_ok(&text) && text.contains(why), "{bad}: {text}");
+    }
+}
+
+#[test]
 fn bare_and_observe_accept_no_extra_modes() {
     let rig = Rig::new();
     for args in [

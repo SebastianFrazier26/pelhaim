@@ -7,7 +7,8 @@ use pelhaim_board::{
     A11yNode, BlockState, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction, UiInput,
     ViewState, a11y_tree, board_layout, build_board, build_overlays, on_input, palette, sync,
 };
-use pelhaim_core::Snapshot;
+use pelhaim_core::review::LoadedReview;
+use pelhaim_core::{Snapshot, StationId};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -25,6 +26,13 @@ pub trait UiBackend: Send + 'static {
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>);
     /// Whether the board window has keyboard focus; notifications post only without it.
     fn set_focused(&self, _focused: bool) {}
+    /// M3b: starts loading a stop's review, if it is not cached or loading. Never blocks;
+    /// the waker fires when it arrives.
+    fn request_review(&self, _station: StationId) {}
+    /// The cached review, `None` while it loads.
+    fn review(&self, _station: StationId) -> Option<Arc<LoadedReview>> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]

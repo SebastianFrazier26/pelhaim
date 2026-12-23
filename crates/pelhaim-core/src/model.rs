@@ -131,6 +131,10 @@ pub struct Station {
     /// A planned station's captured review, counts only; the body stays in the store.
     #[serde(default)]
     pub review: Option<ReviewBrief>,
+    /// The `capture_seq` behind `review`: a recapture with the same counts still changes it,
+    /// so the window's review cache knows its copy is stale.
+    #[serde(default)]
+    pub review_seq: u64,
 }
 
 impl Station {
