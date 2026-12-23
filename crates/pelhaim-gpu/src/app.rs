@@ -1,19 +1,19 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use pelhaim_board::scene::{TRACK_PITCH, block_state, inset};
 use pelhaim_board::{
     A11yNode, BlockState, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction, UiInput,
-    ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review, on_input,
-    palette, sync,
+    ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
+    next_arrival_expiry, on_input, palette, sync, sync_arrivals,
 };
 use pelhaim_core::review::LoadedReview;
 use pelhaim_core::{Snapshot, StationId};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
@@ -258,6 +258,12 @@ impl App {
         let (_, viewport) = self.viewport()?;
         let live = self.backend.snapshot();
         sync(&mut self.view, &live);
+        let now_s = self.now_s();
+        let prev = self.frame.as_ref().map(|f| f.live.clone());
+        match &prev {
+            Some(prev) => sync_arrivals(&mut self.view, prev, &live, now_s),
+            None => sync_arrivals(&mut self.view, &live, &live, now_s),
+        }
         let review = self.view.review.as_ref().and_then(|rv| {
             self.backend.request_review(rv.station);
             self.backend.review(rv.station)
@@ -267,7 +273,7 @@ impl App {
             &live,
             &self.view,
             viewport,
-            self.now_s(),
+            now_s,
             &self.opts,
             review.as_deref(),
         );
@@ -541,6 +547,20 @@ impl ApplicationHandler<AppEvent> for App {
         if let Err(e) = self.open(el) {
             self.error = Some(e);
             el.exit();
+        }
+    }
+
+    /// An arrival card must go after 5 s even when nothing animates (`motion = "reduced"`).
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        el.set_control_flow(match next_arrival_expiry(&self.view) {
+            Some(t) => ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(t.max(0.0))),
+            None => ControlFlow::Wait,
+        });
+    }
+
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.request_redraw();
         }
     }
 

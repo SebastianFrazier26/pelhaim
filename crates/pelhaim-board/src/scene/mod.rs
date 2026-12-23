@@ -1,3 +1,4 @@
+pub mod arrival;
 pub mod cmdpal;
 pub mod console;
 pub mod fold;
@@ -89,6 +90,8 @@ pub enum Hit {
     /// A file in the review's Changes list, by index.
     ReviewRow(usize),
     ReviewClose,
+    /// An arrival card, by its stop.
+    Arrival(StationId),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -153,6 +156,7 @@ pub fn build_overlays(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     tray::draw(out, inp);
     console::draw(out, inp);
     inset::draw(out, inp, layout);
+    arrival::draw(out, inp, layout);
     popup::draw(out, inp, layout);
     if let Some(rv) = &inp.view.review {
         review::build_review(out, inp, rv, inp.review);

@@ -17,8 +17,9 @@ pub use color::{Rgba, oklab_l, oklab_mute};
 pub use console_cmd::{ConsoleCmd, parse_console};
 pub use display::{DisplayList, MONO_ADVANCE, P, Prim, R, TEXT_LINE, TextStyle};
 pub use input::{
-    Compose, InsetState, Mods, PopupState, ReviewTab, ReviewView, UiAction, UiInput, UiKey,
-    ViewState, clamp_review, on_input, open_stop_review, reviewable, sync,
+    ArrivalCard, Compose, InsetState, Mods, PopupState, ReviewTab, ReviewView, UiAction, UiInput,
+    UiKey, ViewState, clamp_review, next_arrival_expiry, on_input, open_stop_review, reviewable,
+    sync, sync_arrivals,
 };
 pub use palette::{
     BlockState, LineColor, Palette, PaletteKind, assign_line_colors, block_color, line_color,

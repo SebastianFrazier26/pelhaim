@@ -52,6 +52,15 @@ pub struct ViewState {
     pub cmd_palette: Option<crate::cmdpal::PaletteState>,
     /// M3b: the open review modal.
     pub review: Option<ReviewView>,
+    /// M3b: arrival cards, oldest first.
+    pub arrivals: Vec<ArrivalCard>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ArrivalCard {
+    pub station: StationId,
+    /// The window clock (`now_s`) when it arrived.
+    pub at_s: f64,
 }
 
 /// Spec §8.1's tabs, in its order.
@@ -160,6 +169,7 @@ impl Default for ViewState {
             plan_for: None,
             cmd_palette: None,
             review: None,
+            arrivals: Vec::new(),
         }
     }
 }
@@ -1285,6 +1295,11 @@ fn click(
             close_review(view);
             vec![]
         }
+        Hit::Arrival(st) => {
+            view.arrivals.retain(|c| c.station != st);
+            open_stop_review(view, snap, st);
+            vec![]
+        }
         Hit::Blocker => vec![],
     }
 }
@@ -1607,4 +1622,35 @@ pub fn clamp_review(
     let width = crate::scene::review::scroll_chars(viewport_w, rv.tab);
     let rows = crate::scene::review::content_rows(snap, rv, l, width).len();
     rv.scroll = rv.scroll.min(rows.saturating_sub(1));
+}
+
+/// An arrival older than this when the window first sees it is a catch-up replay (an
+/// observed stop closes at its marker's transcript time), so it gets no card.
+const ARRIVAL_FRESH: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
+/// Adds a card for each stop a train reached between the last two frames (answer 1(b):
+/// shown 5 s) and drops expired ones. A stop must be in `prev`, so a restart shows none.
+pub fn sync_arrivals(view: &mut ViewState, prev: &Snapshot, next: &Snapshot, now_s: f64) {
+    view.arrivals.retain(|c| {
+        crate::scene::arrival::live(c, now_s) && next.stations.contains_key(&c.station)
+    });
+    for st in next.stations.values() {
+        let fresh = st.closed.is_none_or(|c| next.now - c <= ARRIVAL_FRESH);
+        if fresh && pelhaim_core::review::is_arrival(prev, next, st.id) {
+            view.arrivals.retain(|c| c.station != st.id);
+            view.arrivals.push(ArrivalCard {
+                station: st.id,
+                at_s: now_s,
+            });
+        }
+    }
+}
+
+/// When the next card expires, on the window clock, so the window can wake for it even
+/// with nothing else animating.
+pub fn next_arrival_expiry(view: &ViewState) -> Option<f64> {
+    view.arrivals
+        .iter()
+        .map(|c| c.at_s + crate::scene::arrival::ARRIVAL_S)
+        .reduce(f64::min)
 }

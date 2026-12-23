@@ -557,3 +557,38 @@ fn review_history_observed_golden() {
     let px = render_review(&snap, &review_view(st, ReviewTab::History), 0.0, Some(&l));
     check_golden("review_history_observed", &px);
 }
+
+/// M3b: a planned stop's arrival card, in the pixel font beside the stop.
+#[test]
+fn arrival_card_golden() {
+    let _gpu = gpu();
+    let (mut e, ..) = review_board();
+    let b = e
+        .snapshot()
+        .stations
+        .values()
+        .find(|s| s.plan.as_ref().is_some_and(|(_, id)| id == "b"))
+        .expect("step b")
+        .id;
+    pelhaim_core::testkit::finish_station_with(
+        &mut e,
+        b,
+        pelhaim_core::testkit::ts("2026-11-23T10:45:00Z"),
+        "Parser built.",
+    );
+    let mut snap = e.snapshot();
+    snap.stations.get_mut(&b).expect("b").review = Some(pelhaim_core::review::ReviewBrief {
+        files: 4,
+        added: 12,
+        removed: 3,
+    });
+    let view = ViewState {
+        arrivals: vec![pelhaim_board::ArrivalCard {
+            station: b,
+            at_s: 0.0,
+        }],
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 1.0);
+    check_golden("arrival_card", &px);
+}
