@@ -173,10 +173,29 @@ destructive = "allow"            # example: loosening outside_worktree, secrets 
 [git]
 branch_prefix = "pelhaim/"
 # worktree_root = "~/.local/share/pelhaim/worktrees"
-remove_worktrees = false         # true: remove a Done, signed-off station's worktree once its agent has exited (never forced; the branch is kept)
+remove_worktrees = false         # true: remove a Done, signed-off station's worktree once its agent has exited and its review is captured (never forced; the branch is kept)
+
+[review]
+max_diff = "2MiB"                # a review keeps this much of a stop's diff (B, KiB, MiB, GiB); the rest is cut with a note
 ```
 
 `[direct]` and a `direct` mode are rejected until Direct mode lands in M4. There is no key for any permission-bypass flag.
+
+## Reviewing a stop
+
+When a train reaches a stop, a card shows beside it for 5 s: the stop's title, `+12 −3 in 4 files` for a stop pelhaim launched, and "click to review". Clicking the card or the stop (or `R` with the train selected) opens the review, in normal lettering, above the console. It has five tabs:
+
+- **Summary**: the agent's completion summary and notes, when the stop started and closed, and its estimate.
+- **Changes**: the files the step's branch changed since its base (`base...HEAD`, what a push would send), with `+N −M` each; pick one to see its diff, added lines green and removed lines red, with no syntax colouring. A diff over `[review] max_diff` is cut, with a note; a worktree with uncommitted edits shows `N files changed but not committed` (counted, not diffed).
+- **History**: the branch's commits since the base, newest first (at most 200, proposal).
+- **Checks**: each check's command, result and output tail.
+- **Decisions**: the decisions logged for that step (decisions logged before this version are not linked).
+
+While the stop awaits your sign-off, the review shows the popup's `[1] Sign off` and `[R] Reject with note`, and the sign-off popup has `[V] View review`. The review never edits, pushes, merges or opens a pull request.
+
+pelhaim captures a launched stop's review read-only from its worktree each time the stop starts checking, awaits sign-off and is done, and saves it in `pelhaim.db`, so it survives a restart and `[git] remove_worktrees` (a worktree is removed only after its review is captured, or the capture failed). For a session pelhaim did not start, the review lists the commits made during that stop, from one read-only `git log` in the line's project directory (the session's own checkout when it is inside that repository), labelled "approximate: commits made during this stop, not proven to be this agent's", with no diff, summary or checks. It runs only when you open the review, also in `pelhaim observe`.
+
+The tab keys, `[V] View review`, the modal's title and its notes and empty-state texts are proposals for the owner to confirm.
 
 ## Install and run
 
@@ -228,6 +247,13 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | `⌘↑` | Toggle the radio log. |
 | `/` | Focus the console: `/goto <train>`, `/decisions`, `/decisions export`, `/mode`, `/plan <project> <goal>`, `@<train> <text>` (send to a launched agent), `/help`. |
 | `T` / `S` / `R` / `O` in the inset | For a launched agent: take over in a terminal (`Shift-T` forces it mid-turn), stop, retry the station, open the worktree in a terminal. |
+| Click a stop, or its arrival card | Review it (a stop pelhaim launched once it is checking, awaits sign-off or is done; any other stop once it has closed). |
+| `R` (train selected, no inset) | Review the newest reviewable stop on that train's line. |
+| `←` / `→`, `Tab` in a review | Switch tabs (proposal). |
+| `↑` / `↓`, `PgUp` / `PgDn` in a review | Pick a file in Changes; scroll. |
+| `[` / `]` in a review | Previous / next reviewable stop on the line. |
+| `1` / `R` in a review | While the stop awaits sign-off: sign off, or reject with a note typed in the console. |
+| `V` in a sign-off popup | Open the stop's review (`[V] View review`, proposal). |
 
 ## Guarantees
 
