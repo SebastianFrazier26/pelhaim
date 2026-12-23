@@ -183,7 +183,7 @@ Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7, built in #5 (18a81f6
 
 Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §8.1, plan `docs/superpowers/plans/2026-12-23-pelhaim-m3b.md`. Steps 38 and 43 happen during the run in sections 3–5 (when `a` finishes, and while `c` awaits sign-off): do them when you get there. For step 44, set `remove_worktrees = true` under `[git]` in the trial config before you start the run. The review tab keys (`←`/`→`/`Tab`), the `[V] View review` label and the modal's notes and empty-state texts are proposals: note anything that reads wrong.
 
-37. [ ] Upgrade: the first run creates `pelhaim.db.schema4.bak`; `pelhaim decisions` from an old build refuses the file.
+37. [ ] Upgrade: copy your installed `pelhaim.db` into `$PELHAIM_DATA_DIR` before the first run; that run creates `pelhaim.db.schema4.bak`; `pelhaim decisions` from an old build refuses the file.
 38. [ ] When `a` finishes, a card shows beside its stop for about 5 s with the title, `+N −M in K files` and "click to review". It does not show after a restart.
 39. [ ] Clicking the card opens the review in normal lettering. Summary shows the agent's summary and times.
 40. [ ] Changes lists the files with counts; selecting one shows its diff, added lines green and removed lines red.
