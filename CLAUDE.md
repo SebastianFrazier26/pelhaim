@@ -30,7 +30,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 `crates/pelhaim-core` (pure engine, no IO) ← `pelhaim-store`, `pelhaim-adapters`, `pelhaim-board`, `pelhaim-remote`; `pelhaim-board` ← `pelhaim-gpu`; everything ← `crates/pelhaim` (the binary, with logic in `src/lib.rs` and a thin `main.rs`). `pelhaim-fakes` is test-only (a dev-dependency).
 
 - `pelhaim-core`: the reducer (`Engine`), events, commands, snapshot, tag and milestone-marker parsing, the ETA correction factor, train numbers; M2's plans (`plan.rs`: validation, derived flags, layout chains), the orchestrator contract (`orch.rs`: `Job`, `OrchEvent`, `Signal`), and the engine's plan, launched-agent and definition-of-done logic (`engine/{plans,launched,done}.rs`). `testkit` (feature) has `plan4()` and `finish_station`.
-- `pelhaim-store`: SQLite owner events and projections (schema 4: plans, stations and pushed heads; migration is forward-only, with a backup first); the `DECISION-LOG.md` writer and open-decision reader.
+- `pelhaim-store`: SQLite owner events and projections (schema 5: plans, stations, pushed heads, and M3b's `station_reviews`, which is not a projection and survives `rebuild_projections`; migration is forward-only, with a backup first); the `DECISION-LOG.md` writer and open-decision reader.
 - `pelhaim-adapters`: read-only tailer, home watcher, `ObserveClaude` / `ObserveCodex`, tested CLI versions; `launch/` builds the exact `claude` / `codex` argv, parses their JSON streams and completion signals, and owns the child processes (`TrainHandle`).
 - `pelhaim-board`: palette, pixel font, layout, scene (display list + hits), input handling, a11y tree; M3a: `cmdpal` (command palette entries and pickers), compose mode and the reply log in `input`.
 - `pelhaim-gpu`: wgpu renderer, winit app (`run_app`, `UiBackend`), offscreen render.
@@ -49,7 +49,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - Never copy anything from `~/Developer/pelhaim-reference` into this repo.
 - Observe code never writes: adapters open session files with `File::open` only, and never write, rename, create or delete anything under `~/.claude` or `~/.codex`, or touch another process.
-- No transcript text is persisted or logged.
+- No transcript text is persisted or logged, except review records (summary, diffs, commits, check tails) in `pelhaim.db`; nothing is logged.
 - No `unsafe` (workspace lint `unsafe_code = "deny"`).
 - Never pass a dangerous permission flag (`--dangerously-skip-permissions`, `bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`) and add no config key for one. Permission argv comes only from `policy`; `git push` and `gh pr create` run only from an answered GitApproval (`ApprovedPush`); pelhaim never runs `gh pr merge` and never commits to, merges into or pushes the base branch.
 - Owner ruling 2026-12-21: nothing is pushed and no PR is opened unless the owner presses Approve. Every train is spawned with the environment from `train_env::prepare` (dead push URLs, no git credential helpers, invalid gh tokens, empty `GH_CONFIG_DIR`, a refusing `gh` first on `PATH`, no `SSH_AUTH_SOCK`); never launch a train without it. A train asks for a push only through `request_push`. This is a strong hurdle, not a sandbox: see the design doc §7.8.
