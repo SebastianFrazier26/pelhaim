@@ -168,13 +168,16 @@ impl Sandbox {
     }
 }
 
+/// Running, not merely unreaped: a killed child of a tokio test runtime can stay a zombie
+/// until the runtime next polls its reaper.
 fn alive(pid: i32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+    let out = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    !stat.is_empty() && !stat.starts_with('Z')
 }
 
 /// `feat` branches from `main`, then `main` moves on: the review is `main...feat`.
@@ -465,7 +468,7 @@ async fn git_timeout_kills_and_errors() {
     );
     let mut git = s.git_for(&root);
     git.git_bin = hang.clone();
-    git.limits.other = Duration::from_millis(300);
+    git.limits.other = Duration::from_secs(3);
     let e = git.capture_review(&root, "main", 1024).await.unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
     let e = observed_commits(
@@ -474,7 +477,7 @@ async fn git_timeout_kills_and_errors() {
         BranchScope::Head,
         ts(T0),
         ts(T0 + 1),
-        Duration::from_millis(300),
+        Duration::from_secs(3),
     )
     .await
     .unwrap_err();
