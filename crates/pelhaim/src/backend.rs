@@ -40,7 +40,15 @@ pub struct ReviewSource {
     agent_homes: Vec<PathBuf>,
     git_bin: PathBuf,
     limit: Duration,
+    retry_after: Duration,
 }
+
+/// Review fix 2026-12-23: a lookup that failed for a reason that may pass (the engine's
+/// request queue was full, or `git log` failed or timed out) is tried again after this,
+/// at most `REVIEW_RETRIES` times for the same stamp; a missing row or a non-repository
+/// path is final until the stamp changes.
+pub const REVIEW_RETRY_AFTER: Duration = Duration::from_secs(5);
+pub const REVIEW_RETRIES: u32 = 3;
 
 impl ReviewSource {
     pub fn new(cfg: &Config, env: &dyn Env) -> ReviewSource {
@@ -53,6 +61,7 @@ impl ReviewSource {
             agent_homes: vec![cfg.claude_home(env), cfg.codex_home(env)],
             git_bin: git_bin(env),
             limit: GitLimits::default().other,
+            retry_after: REVIEW_RETRY_AFTER,
         }
     }
 }
@@ -108,11 +117,27 @@ pub fn review_stamp(
     })
 }
 
+enum Outcome {
+    Ready(Box<LoadedReview>),
+    Missing,
+    Transient,
+}
+
+/// A missing or failed lookup is kept too, so the window's per-frame requests never
+/// repeat it (a transient one only after its back-off).
+enum Entry {
+    Ready(Arc<LoadedReview>),
+    Missing,
+    Transient {
+        failures: u32,
+        retry_at: std::time::Instant,
+    },
+}
+
 #[derive(Default)]
 struct Cache {
-    /// Oldest first; `None` is a lookup that found nothing or failed, kept so the window's
-    /// per-frame requests never repeat it.
-    entries: VecDeque<(StationId, ReviewStamp, Option<Arc<LoadedReview>>)>,
+    /// Oldest first.
+    entries: VecDeque<(StationId, ReviewStamp, Entry)>,
     pending: HashMap<StationId, ReviewStamp>,
 }
 
@@ -127,21 +152,55 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Reviews {
-    fn finish(&self, station: StationId, stamp: ReviewStamp, loaded: Option<LoadedReview>) {
+    fn wake(&self) {
+        if let Some(w) = lock(&self.wake).clone() {
+            w();
+        }
+    }
+
+    /// Runs on the runtime: a transient failure schedules the wake its retry needs.
+    fn finish(self: &Arc<Self>, station: StationId, stamp: ReviewStamp, outcome: Outcome) {
+        let mut retry = false;
         {
             let mut c = lock(&self.cache);
             if c.pending.get(&station) != Some(&stamp) {
                 return;
             }
             c.pending.remove(&station);
+            let before = c
+                .entries
+                .iter()
+                .find_map(|(s, st, e)| match e {
+                    Entry::Transient { failures, .. } if *s == station && *st == stamp => {
+                        Some(*failures)
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let entry = match outcome {
+                Outcome::Ready(l) => Entry::Ready(Arc::new(*l)),
+                Outcome::Missing => Entry::Missing,
+                Outcome::Transient => {
+                    retry = before < REVIEW_RETRIES;
+                    Entry::Transient {
+                        failures: before + 1,
+                        retry_at: std::time::Instant::now() + self.src.retry_after,
+                    }
+                }
+            };
             c.entries.retain(|(s, _, _)| *s != station);
-            c.entries.push_back((station, stamp, loaded.map(Arc::new)));
+            c.entries.push_back((station, stamp, entry));
             while c.entries.len() > REVIEW_CACHE {
                 c.entries.pop_front();
             }
         }
-        if let Some(w) = lock(&self.wake).clone() {
-            w();
+        self.wake();
+        if retry {
+            let (me, after) = (self.clone(), self.src.retry_after);
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                me.wake();
+            });
         }
     }
 }
@@ -177,7 +236,7 @@ async fn observed_review(
     station: StationId,
     stamp: ReviewStamp,
     src: Arc<Reviews>,
-) -> Option<LoadedReview> {
+) -> Outcome {
     let ReviewStamp::Observed {
         project,
         cwd,
@@ -185,25 +244,31 @@ async fn observed_review(
         to,
     } = stamp
     else {
-        return None;
+        return Outcome::Missing;
     };
-    let st = snap.stations.get(&station)?;
+    let Some(st) = snap.stations.get(&station) else {
+        return Outcome::Missing;
+    };
     let homes = src.src.agent_homes.clone();
     let target = tokio::task::spawn_blocking(move || {
         observed_target(Some(&project), cwd.as_deref(), &homes)
     })
-    .await
-    .ok()??;
-    let (dir, scope) = target;
-    let commits =
-        match observed_commits(&src.src.git_bin, &dir, scope, from, to, src.src.limit).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(station = station.0, error = %e, "observed review lookup failed");
-                return None;
-            }
-        };
-    Some(LoadedReview {
+    .await;
+    let (dir, scope) = match target {
+        Ok(Some(t)) => t,
+        Ok(None) => return Outcome::Missing,
+        Err(_) => return Outcome::Transient,
+    };
+    let commits = match observed_commits(&src.src.git_bin, &dir, scope, from, to, src.src.limit)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(station = station.0, kind = ?e.kind(), "observed review lookup failed");
+            return Outcome::Transient;
+        }
+    };
+    Outcome::Ready(Box::new(LoadedReview {
         review: StationReview {
             key: ReviewKey::Observed {
                 repo_dir: dir,
@@ -228,7 +293,7 @@ async fn observed_review(
             max_diff: None,
         },
         decisions: Vec::new(),
-    })
+    }))
 }
 
 impl UiBackend for Backend {
@@ -303,8 +368,15 @@ impl UiBackend for Backend {
                 .position(|(s, st, _)| *s == station && *st == stamp)
             {
                 let hit = c.entries.remove(i).expect("entry");
+                let retry = matches!(
+                    hit.2,
+                    Entry::Transient { failures, retry_at }
+                        if failures <= REVIEW_RETRIES && std::time::Instant::now() >= retry_at
+                );
                 c.entries.push_back(hit);
-                return;
+                if !retry {
+                    return;
+                }
             }
             if c.pending.get(&station) == Some(&stamp) {
                 return;
@@ -323,15 +395,21 @@ impl UiBackend for Backend {
                     tx,
                 );
                 self.rt.spawn(async move {
-                    let loaded = rx.await.ok().flatten();
-                    reviews.finish(station, stamp, loaded);
+                    // A dropped reply means the request never reached the store (a full
+                    // queue): worth another try, unlike a row that is not there.
+                    let outcome = match rx.await {
+                        Ok(Some(l)) => Outcome::Ready(Box::new(l)),
+                        Ok(None) => Outcome::Missing,
+                        Err(_) => Outcome::Transient,
+                    };
+                    reviews.finish(station, stamp, outcome);
                 });
             }
             ReviewStamp::Observed { .. } => {
                 self.rt.spawn(async move {
-                    let loaded =
+                    let outcome =
                         observed_review(snap, station, stamp.clone(), reviews.clone()).await;
-                    reviews.finish(station, stamp, loaded);
+                    reviews.finish(station, stamp, outcome);
                 });
             }
         }
@@ -356,11 +434,9 @@ impl UiBackend for Backend {
             return ReviewStatus::Loading;
         };
         match (r, &stamp) {
-            (Some(r), _) => ReviewStatus::Ready(r.clone()),
-            (None, ReviewStamp::Planned { .. }) => ReviewStatus::Missing(ReviewMissing::NotSaved),
-            (None, ReviewStamp::Observed { .. }) => {
-                ReviewStatus::Missing(ReviewMissing::Unreadable)
-            }
+            (Entry::Ready(r), _) => ReviewStatus::Ready(r.clone()),
+            (_, ReviewStamp::Planned { .. }) => ReviewStatus::Missing(ReviewMissing::NotSaved),
+            (_, ReviewStamp::Observed { .. }) => ReviewStatus::Missing(ReviewMissing::Unreadable),
         }
     }
 }
@@ -473,6 +549,7 @@ mod tests {
             agent_homes: Vec::new(),
             git_bin: PathBuf::from("/nonexistent/git"),
             limit: Duration::from_secs(10),
+            retry_after: REVIEW_RETRY_AFTER,
         }
     }
 
@@ -642,6 +719,7 @@ mod tests {
             agent_homes: vec![root.join("claude-home"), root.join("codex-home")],
             git_bin: wrapper.clone(),
             limit: Duration::from_secs(30),
+            retry_after: REVIEW_RETRY_AFTER,
         };
         let b = Backend::new(handle, rt.handle().clone(), src);
         assert_eq!(b.review(ids[0]), ReviewStatus::Loading);
@@ -875,6 +953,138 @@ mod tests {
             settle(&b, c),
             ReviewStatus::Missing(ReviewMissing::NotSaved),
             "a planned stop with no saved review"
+        );
+    }
+
+    /// A repo in `root/proj` with one commit at 10:10 (inside `observed_engine`'s first
+    /// stop), and a git wrapper whose first `fails` `git log` calls exit 1. Returns the
+    /// wrapper, the repo and the file counting `git log` calls.
+    #[cfg(unix)]
+    fn flaky_git(root: &Path, fails: u32) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, repo) = (root.join("home"), root.join("proj"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let gitconfig = root.join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            "[user]\n\tname = Pelhaim Test\n\temail = pelhaim-test@example.invalid\n",
+        )
+        .unwrap();
+        let logs = root.join("logs.count");
+        let wrapper = root.join("git");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nHOME='{h}'; export HOME\nGIT_CONFIG_GLOBAL='{c}'; export GIT_CONFIG_GLOBAL\n\
+                 GIT_CONFIG_NOSYSTEM=1; export GIT_CONFIG_NOSYSTEM\n\
+                 case \" $* \" in *\" log \"*)\n  echo x >> '{l}'\n  \
+                 if [ \"$(wc -l < '{l}')\" -le {fails} ]; then exit 1; fi;;\nesac\n\
+                 exec '{g}' \"$@\"\n",
+                h = home.display(),
+                c = gitconfig.display(),
+                l = logs.display(),
+                g = real_git().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let git = |args: &[&str]| {
+            let date = t("10:10:00").to_rfc3339();
+            let out = std::process::Command::new(real_git())
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", &gitconfig)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_COMMITTER_DATE", &date)
+                .env("GIT_AUTHOR_DATE", &date)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "inside"]);
+        (wrapper, repo, logs)
+    }
+
+    fn log_calls(logs: &Path) -> usize {
+        std::fs::read_to_string(logs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// Review fix 2026-12-23: a failed `git log` is retried after a back-off, not cached
+    /// for good.
+    #[cfg(unix)]
+    #[test]
+    fn transient_lookup_failure_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (wrapper, repo, logs) = flaky_git(&root, 2);
+        let (engine, ids) = observed_engine(Some(&repo));
+        let src = ReviewSource {
+            projects: BTreeMap::from([("proj".to_string(), repo.clone())]),
+            agent_homes: Vec::new(),
+            git_bin: wrapper,
+            limit: Duration::from_secs(30),
+            retry_after: Duration::from_millis(50),
+        };
+        let (_rt, b) = spawned(engine, &root, src);
+        assert_eq!(
+            settle(&b, ids[0]),
+            ReviewStatus::Missing(ReviewMissing::Unreadable)
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let got = loop {
+            b.request_review(ids[0]);
+            if let ReviewStatus::Ready(r) = b.review(ids[0]) {
+                break r;
+            }
+            assert!(Instant::now() < deadline, "never retried to success");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(got.review.commits.len(), 1);
+        assert_eq!(
+            log_calls(&logs),
+            3,
+            "two failures, then the one that worked"
+        );
+    }
+
+    /// ... and the retries are bounded.
+    #[cfg(unix)]
+    #[test]
+    fn transient_retries_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (wrapper, repo, logs) = flaky_git(&root, u32::MAX);
+        let (engine, ids) = observed_engine(Some(&repo));
+        let src = ReviewSource {
+            projects: BTreeMap::from([("proj".to_string(), repo.clone())]),
+            agent_homes: Vec::new(),
+            git_bin: wrapper,
+            limit: Duration::from_secs(30),
+            retry_after: Duration::from_millis(20),
+        };
+        let (_rt, b) = spawned(engine, &root, src);
+        let want = 1 + REVIEW_RETRIES as usize;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while log_calls(&logs) < want {
+            b.request_review(ids[0]);
+            assert!(Instant::now() < deadline, "only {} tries", log_calls(&logs));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..40 {
+            b.request_review(ids[0]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(log_calls(&logs), want, "no try after the last retry");
+        assert_eq!(
+            b.review(ids[0]),
+            ReviewStatus::Missing(ReviewMissing::Unreadable)
         );
     }
 }
