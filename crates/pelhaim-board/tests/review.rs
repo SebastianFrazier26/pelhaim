@@ -57,11 +57,11 @@ fn send(
     loaded: Option<&LoadedReview>,
     ev: UiInput,
 ) -> Vec<UiAction> {
-    clamp_review(view, snap, loaded, VP.0);
+    clamp_review(view, snap, loaded, None, VP.0);
     let s = scene(snap, view, loaded);
     let l: Layout = board_layout(snap, VP.0);
     let out = on_input(view, &s, snap, &l, VP, 5.0, ev);
-    clamp_review(view, snap, loaded, VP.0);
+    clamp_review(view, snap, loaded, None, VP.0);
     out
 }
 
@@ -594,4 +594,40 @@ fn scroll_is_clamped_to_the_content() {
     assert!(rows < 10, "Summary has a handful of rows: {rows}");
     key_l(&mut view, &b.snap, &l, UiKey::PageUp);
     assert_eq!(view.review.as_ref().unwrap().scroll, 0);
+}
+
+/// Follow-up 2026-12-23: "loading…" ends; a stop with no review says why (proposal texts).
+#[test]
+fn missing_review_shows_why() {
+    use pelhaim_board::scene::review::{NOT_SAVED, UNREADABLE};
+    use pelhaim_core::review::ReviewMissing;
+    let b = board();
+    let mut view = opened(&b, b.a);
+    for (missing, want) in [
+        (None, LOADING),
+        (Some(ReviewMissing::NotSaved), NOT_SAVED),
+        (Some(ReviewMissing::Unreadable), UNREADABLE),
+    ] {
+        clamp_review(&mut view, &b.snap, None, missing, VP.0);
+        let t = texts(&scene(&b.snap, &view, None));
+        assert!(t.contains(&want.to_string()), "{missing:?}: {t:#?}");
+        let tree = a11y_tree_with(&b.snap, &view, None);
+        assert!(
+            tree.iter().any(|n| n.name == want),
+            "{missing:?} in the a11y tree"
+        );
+    }
+    let l = loaded_for(&b.snap, b.a);
+    clamp_review(
+        &mut view,
+        &b.snap,
+        Some(&l),
+        Some(ReviewMissing::NotSaved),
+        VP.0,
+    );
+    assert_eq!(
+        view.review.as_ref().unwrap().missing,
+        None,
+        "a loaded review wins"
+    );
 }

@@ -8,7 +8,7 @@ use pelhaim_board::{
     ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
     next_arrival_expiry, on_input, palette, sync, sync_arrivals,
 };
-use pelhaim_core::review::LoadedReview;
+use pelhaim_core::review::{LoadedReview, ReviewStatus};
 use pelhaim_core::{Snapshot, StationId};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -30,9 +30,9 @@ pub trait UiBackend: Send + 'static {
     /// M3b: starts loading a stop's review, if it is not cached or loading. Never blocks;
     /// the waker fires when it arrives.
     fn request_review(&self, _station: StationId) {}
-    /// The cached review, `None` while it loads.
-    fn review(&self, _station: StationId) -> Option<Arc<LoadedReview>> {
-        None
+    /// The cached review, or why there is none.
+    fn review(&self, _station: StationId) -> ReviewStatus {
+        ReviewStatus::Loading
     }
 }
 
@@ -264,11 +264,22 @@ impl App {
             Some(prev) => sync_arrivals(&mut self.view, prev, &live, now_s),
             None => sync_arrivals(&mut self.view, &live, &live, now_s),
         }
-        let review = self.view.review.as_ref().and_then(|rv| {
+        let status = self.view.review.as_ref().map(|rv| {
             self.backend.request_review(rv.station);
             self.backend.review(rv.station)
         });
-        clamp_review(&mut self.view, &live, review.as_deref(), viewport.0);
+        let (review, missing) = match status {
+            Some(ReviewStatus::Ready(r)) => (Some(r), None),
+            Some(ReviewStatus::Missing(m)) => (None, Some(m)),
+            Some(ReviewStatus::Loading) | None => (None, None),
+        };
+        clamp_review(
+            &mut self.view,
+            &live,
+            review.as_deref(),
+            missing,
+            viewport.0,
+        );
         let (scene, layout) = frame_scene(
             &live,
             &self.view,

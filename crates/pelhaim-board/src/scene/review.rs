@@ -26,6 +26,17 @@ const LIST_FRAC: f32 = 0.34;
 pub const APPROXIMATE: &str =
     "approximate: commits made during this stop, not proven to be this agent's";
 pub const LOADING: &str = "loading…";
+pub const NOT_SAVED: &str = "No review saved for this stop.";
+pub const UNREADABLE: &str = "Couldn't read this stop's commits.";
+
+/// The row shown while there is no review: loading, or why there is none.
+pub fn waiting_text(rv: &ReviewView) -> &'static str {
+    match rv.missing {
+        None => LOADING,
+        Some(pelhaim_core::review::ReviewMissing::NotSaved) => NOT_SAVED,
+        Some(pelhaim_core::review::ReviewMissing::Unreadable) => UNREADABLE,
+    }
+}
 /// For a review saved before its limit was recorded.
 pub const CUT_NOTE_UNKNOWN: &str = "diff cut at the size limit: open the worktree for the rest";
 pub const NO_COMMITS: &str = "no commits in this stop";
@@ -522,7 +533,7 @@ pub fn build_review(
         h: (body.y + body.h - INSET - y).max(0.0),
     };
     let Some(l) = loaded else {
-        draw_rows(out, &p, area, &[Row::new(LOADING, p.glyph)], 0);
+        draw_rows(out, &p, area, &[Row::new(waiting_text(rv), p.glyph)], 0);
         return;
     };
     if rv.tab == ReviewTab::Changes {

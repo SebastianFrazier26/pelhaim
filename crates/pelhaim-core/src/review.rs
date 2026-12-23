@@ -153,6 +153,23 @@ pub struct LoadedReview {
     pub decisions: Vec<Decision>,
 }
 
+/// Why a stop's review cannot be shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReviewMissing {
+    /// A planned stop with no saved review (its capture failed, or has not replied yet).
+    NotSaved,
+    /// An observed stop whose commits could not be read (no project path, or git failed).
+    Unreadable,
+}
+
+/// What the window has for a stop's review.
+#[derive(Clone, PartialEq, Debug)]
+pub enum ReviewStatus {
+    Loading,
+    Missing(ReviewMissing),
+    Ready(std::sync::Arc<LoadedReview>),
+}
+
 /// A train arrived at `station` between two snapshots. `prev` must hold the station, so a
 /// catch-up replay or a restart (stations that appear already closed) never counts.
 pub fn is_arrival(prev: &Snapshot, next: &Snapshot, station: StationId) -> bool {

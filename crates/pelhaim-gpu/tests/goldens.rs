@@ -488,6 +488,7 @@ fn review_view(station: pelhaim_core::StationId, tab: ReviewTab) -> ViewState {
             file: 0,
             scroll: 0,
             restore: None,
+            missing: None,
         }),
         ..ViewState::default()
     }

@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use pelhaim_board::UiAction;
-use pelhaim_core::review::{LoadedReview, ReviewKey, StationReview, observed_window};
+use pelhaim_core::review::{
+    LoadedReview, ReviewKey, ReviewMissing, ReviewStatus, StationReview, observed_window,
+};
 use pelhaim_core::{Answer, Command, Input, LineKey, Origin, PlanId, Snapshot, StationId, Ts};
 use pelhaim_gpu::UiBackend;
 use pelhaim_remote::RemoteApi;
@@ -335,13 +337,31 @@ impl UiBackend for Backend {
         }
     }
 
-    fn review(&self, station: StationId) -> Option<Arc<LoadedReview>> {
-        let stamp = review_stamp(&self.handle.snapshot(), station, &self.reviews.src)?;
-        lock(&self.reviews.cache)
+    fn review(&self, station: StationId) -> ReviewStatus {
+        let snap = self.handle.snapshot();
+        let Some(stamp) = review_stamp(&snap, station, &self.reviews.src) else {
+            // Only an observed stop has no stamp: no window yet, or no project path to read.
+            return if observed_window(&snap, station).is_some() {
+                ReviewStatus::Missing(ReviewMissing::Unreadable)
+            } else {
+                ReviewStatus::Loading
+            };
+        };
+        let c = lock(&self.reviews.cache);
+        let Some((_, _, r)) = c
             .entries
             .iter()
             .find(|(s, st, _)| *s == station && *st == stamp)
-            .and_then(|(_, _, r)| r.clone())
+        else {
+            return ReviewStatus::Loading;
+        };
+        match (r, &stamp) {
+            (Some(r), _) => ReviewStatus::Ready(r.clone()),
+            (None, ReviewStamp::Planned { .. }) => ReviewStatus::Missing(ReviewMissing::NotSaved),
+            (None, ReviewStamp::Observed { .. }) => {
+                ReviewStatus::Missing(ReviewMissing::Unreadable)
+            }
+        }
     }
 }
 
@@ -624,11 +644,11 @@ mod tests {
             limit: Duration::from_secs(30),
         };
         let b = Backend::new(handle, rt.handle().clone(), src);
-        assert!(b.review(ids[0]).is_none());
+        assert_eq!(b.review(ids[0]), ReviewStatus::Loading);
         let deadline = Instant::now() + Duration::from_secs(20);
         let got = loop {
             b.request_review(ids[0]);
-            if let Some(r) = b.review(ids[0]) {
+            if let ReviewStatus::Ready(r) = b.review(ids[0]) {
                 break r;
             }
             assert!(Instant::now() < deadline, "observed review never arrived");
@@ -781,5 +801,80 @@ mod tests {
             assert!(Instant::now() < deadline, "waker never fired");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn spawned(
+        engine: Engine,
+        root: &Path,
+        src: ReviewSource,
+    ) -> (tokio::runtime::Runtime, Backend) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = Store::open(&root.join("data/pelhaim.db")).unwrap();
+        let (tx, rx) = crate::engine_task::input_channel();
+        let worker = StoreWorker::spawn(store, root.join("log.md"), Vec::new(), tx.clone());
+        let handle = EngineHandle::spawn(
+            rt.handle(),
+            engine,
+            worker,
+            Holder::new(None, std::process::id(), false),
+            (tx, rx),
+        );
+        let b = Backend::new(handle, rt.handle().clone(), src);
+        (rt, b)
+    }
+
+    fn settle(b: &Backend, station: StationId) -> ReviewStatus {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            b.request_review(station);
+            match b.review(station) {
+                ReviewStatus::Loading => {}
+                s => return s,
+            }
+            assert!(Instant::now() < deadline, "the review never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Follow-up 2026-12-23: "loading…" must end: a missing review says why.
+    #[test]
+    fn missing_reviews_say_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        let (engine, ids) = observed_engine(Some(&root));
+        let (_rt, b) = spawned(engine, &root, no_source());
+        assert_eq!(
+            settle(&b, ids[0]),
+            ReviewStatus::Missing(ReviewMissing::Unreadable),
+            "no [[project]] path to read"
+        );
+        assert_eq!(
+            b.review(ids[1]),
+            ReviewStatus::Loading,
+            "no window yet: nothing to say"
+        );
+
+        let (engine, ids) = observed_engine(Some(&root));
+        let mut src = no_source();
+        src.projects.insert("proj".into(), root.join("not-a-repo"));
+        let (_rt2, b) = spawned(engine, &root, src);
+        assert_eq!(
+            settle(&b, ids[0]),
+            ReviewStatus::Missing(ReviewMissing::Unreadable),
+            "the project path is no repository"
+        );
+
+        let (e, _, c, _) = pelhaim_core::testkit::review_board();
+        let (_rt3, b) = spawned(e, &root.join("planned"), no_source());
+        assert_eq!(
+            settle(&b, c),
+            ReviewStatus::Missing(ReviewMissing::NotSaved),
+            "a planned stop with no saved review"
+        );
     }
 }

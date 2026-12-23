@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pelhaim_core::review::LoadedReview;
+use pelhaim_core::review::{LoadedReview, ReviewMissing};
 use pelhaim_core::{
     Alert, AlertId, AlertKind, AlertState, Answer, Choice, Command, LineKey, Origin, Snapshot,
     StationId, StationStatus, TrainId, TrainState, format_train_number,
@@ -109,6 +109,8 @@ pub struct ReviewView {
     pub scroll: usize,
     /// The selection when the modal opened, restored when it closes.
     pub restore: Option<TrainId>,
+    /// Set each frame from the backend: there is no review to load.
+    pub missing: Option<ReviewMissing>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1516,6 +1518,7 @@ pub fn open_stop_review(view: &mut ViewState, snap: &Snapshot, station: StationI
         file: 0,
         scroll: 0,
         restore,
+        missing: None,
     });
     view.cmd_palette = None;
     view.console_focused = false;
@@ -1606,6 +1609,7 @@ pub fn clamp_review(
     view: &mut ViewState,
     snap: &Snapshot,
     loaded: Option<&LoadedReview>,
+    missing: Option<ReviewMissing>,
     viewport_w: f32,
 ) {
     let Some(rv) = view.review.as_mut() else {
@@ -1615,6 +1619,7 @@ pub fn clamp_review(
         close_review(view);
         return;
     }
+    rv.missing = if loaded.is_some() { None } else { missing };
     let Some(l) = loaded else {
         return;
     };

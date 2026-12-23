@@ -494,7 +494,7 @@ fn review_nodes(
     top: &mut Vec<String>,
     out: &mut Vec<A11yNode>,
 ) {
-    use crate::scene::review::{LOADING, brief_text, content_rows, title};
+    use crate::scene::review::{brief_text, content_rows, title, waiting_text};
     let id = format!("review:{}", rv.station.0);
     let mut kids = Vec::new();
     let mut push = |kids: &mut Vec<String>, cid: String, role, name: String| {
@@ -532,7 +532,7 @@ fn review_nodes(
             &mut kids,
             format!("{id}:loading"),
             A11yRole::Text,
-            LOADING.into(),
+            waiting_text(rv).into(),
         ),
         Some(l) => {
             if rv.tab == ReviewTab::Changes {

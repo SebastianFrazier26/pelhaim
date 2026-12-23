@@ -195,7 +195,9 @@ While the stop awaits your sign-off, the review shows the popup's `[1] Sign off`
 
 pelhaim captures a launched stop's review read-only from its worktree each time the stop starts checking, awaits sign-off and is done, and saves it in `pelhaim.db`, so it survives a restart and `[git] remove_worktrees` (a worktree is removed only after its review is captured, or the capture failed). For a session pelhaim did not start, the review lists the commits made during that stop, from one read-only `git log` in the line's project directory (the session's own checkout when it is inside that repository), labelled "approximate: commits made during this stop, not proven to be this agent's", with no diff, summary or checks. It runs only when you open the review, also in `pelhaim observe`.
 
-The tab keys, `[V] View review`, the modal's title and its notes and empty-state texts are proposals for the owner to confirm.
+If there is nothing to show, the review says why instead of loading forever: "No review saved for this stop." for a stop pelhaim launched whose capture failed or has not replied yet, and "Couldn't read this stop's commits." for another stop whose commits could not be read (its line has no `[[project]]` path, or git failed).
+
+The tab keys, `[V] View review`, the modal's title and its notes and empty-state texts (including the two above) are proposals for the owner to confirm.
 
 ## Install and run
 
