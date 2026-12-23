@@ -111,6 +111,34 @@ pub struct StationReview {
     pub capture_seq: u64,
 }
 
+/// What `CaptureReview` read from git; the engine adds the summary, checks and times.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Captured {
+    pub head: String,
+    pub files: Vec<ReviewFile>,
+    pub commits: Vec<ReviewCommit>,
+    pub uncommitted: u32,
+    pub truncated: bool,
+}
+
+/// An observed stop's review window (spec §8.1): from the previous station's close (else
+/// this one's start) to this one's close (else the next station's start). `None` until one
+/// of those ends exists.
+pub fn observed_window(snap: &Snapshot, station: StationId) -> Option<(Ts, Ts)> {
+    let st = snap.stations.get(&station)?;
+    let list = &snap.tracks.get(&st.track)?.stations;
+    let i = list.iter().position(|s| *s == station)?;
+    let at = |j: Option<usize>| {
+        j.and_then(|j| list.get(j))
+            .and_then(|s| snap.stations.get(s))
+    };
+    let from = at(i.checked_sub(1))
+        .and_then(|p| p.closed)
+        .unwrap_or(st.started);
+    let to = st.closed.or_else(|| at(Some(i + 1)).map(|n| n.started))?;
+    Some((from, to.max(from)))
+}
+
 /// What the backend hands the board: the review and the decisions logged for its step.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct LoadedReview {

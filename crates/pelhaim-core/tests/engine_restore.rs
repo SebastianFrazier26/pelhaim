@@ -145,9 +145,12 @@ impl Run {
     }
 }
 
+/// Review captures (a restart recaptures closed steps) are left out: `engine_review.rs`
+/// covers them.
 fn jobs(fx: &[Effect]) -> Vec<Job> {
     fx.iter()
         .filter_map(|f| match f {
+            Effect::Job(Job::CaptureReview { .. }) => None,
             Effect::Job(j) => Some(j.clone()),
             _ => None,
         })

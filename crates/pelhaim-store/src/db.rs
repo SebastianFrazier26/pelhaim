@@ -240,6 +240,7 @@ impl Store {
             decisions,
             timings,
             plans: self.load_plans()?,
+            review_briefs: Vec::new(),
         })
     }
 

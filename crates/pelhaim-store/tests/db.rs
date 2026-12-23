@@ -27,6 +27,7 @@ fn decision(id: i64, alert: &str) -> Decision {
         source_alert: Some(AlertId(alert.into())),
         written_to_md: false,
         project_name: None,
+        plan_step: None,
     }
 }
 

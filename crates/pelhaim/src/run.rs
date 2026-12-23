@@ -550,6 +550,7 @@ mod tests {
             source_alert: Some(AlertId(format!("a{id}"))),
             written_to_md: false,
             project_name: None,
+            plan_step: None,
         }
     }
 

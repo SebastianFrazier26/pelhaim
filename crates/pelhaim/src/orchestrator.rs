@@ -267,6 +267,7 @@ fn train_of(job: &Job) -> Option<TrainId> {
         | Job::FillPrs { .. }
         | Job::PushAndOpenPrs { .. }
         | Job::RemoveWorktree { .. }
+        | Job::CaptureReview { .. }
         | Job::OpenTerminal { .. } => None,
     }
 }
@@ -584,6 +585,10 @@ fn opener(argv: &[String]) -> Result<tokio::process::Child, String> {
 
 async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
     match job {
+        // M3b stub until the capture is wired (2026-12-23): no reply at all, because a
+        // ReviewCaptureFailed would open the removal gate and `[git].remove_worktrees` would
+        // delete a worktree whose review was never saved.
+        Job::CaptureReview { .. } => {}
         Job::Plan(req) => plan(&sh, &ev, req).await,
         Job::PrepareWorktree(req) => {
             let outcome = match sh.git(&req.project) {

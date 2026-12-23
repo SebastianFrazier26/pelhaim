@@ -447,6 +447,7 @@ impl Engine {
             origin: Origin::Local,
             source_alert: Some(aid.clone()),
             at: self.now,
+            plan_step: self.plan_step_of_train(train),
         });
         let kind = AlertKind::ParkedDefault {
             question,
@@ -503,6 +504,7 @@ impl Engine {
             origin,
             source_alert: Some(AlertId(format!("{}:answer", alert.0))),
             at,
+            plan_step: train.and_then(|t| self.plan_step_of_train(t)),
         });
         if let ParkAnswer::Override(text) = a {
             match train.filter(|&t| self.drives(t)) {

@@ -257,6 +257,8 @@ impl EngineTask {
                     let env = self.keep_awake_env();
                     self.step(env);
                 }
+                // M3b stub until the store has `station_reviews` (2026-12-23).
+                Effect::SaveReview(_) => {}
                 Effect::Job(job) => match &mut self.jobs {
                     Some(jobs) => jobs.run(job),
                     // Observe only: with `launch: None` the engine emits none. Never log

@@ -247,6 +247,7 @@ mod tests {
             source_alert: Some(AlertId("q:claude:S1:toolu_q".into())),
             written_to_md: false,
             project_name: None,
+            plan_step: None,
         }
     }
 
@@ -333,6 +334,7 @@ mod tests {
     fn auto(project: &str, name: &str) -> Decision {
         Decision {
             project_name: Some(name.into()),
+            plan_step: None,
             ..decision(project)
         }
     }
