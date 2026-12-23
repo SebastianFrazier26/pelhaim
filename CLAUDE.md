@@ -49,7 +49,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 - Never copy anything from `~/Developer/pelhaim-reference` into this repo.
 - Observe code never writes: adapters open session files with `File::open` only, and never write, rename, create or delete anything under `~/.claude` or `~/.codex`, or touch another process.
-- No transcript text is persisted or logged, except review records (summary, diffs, commits, check tails) in `pelhaim.db`; nothing is logged.
+- No transcript text is persisted or logged, except review records (summary and notes, diffs, commit subjects and author names, check tails) in `pelhaim.db`; nothing is logged.
 - No `unsafe` (workspace lint `unsafe_code = "deny"`).
 - Never pass a dangerous permission flag (`--dangerously-skip-permissions`, `bypassPermissions`, `--dangerously-bypass-approvals-and-sandbox`, `danger-full-access`) and add no config key for one. Permission argv comes only from `policy`; `git push` and `gh pr create` run only from an answered GitApproval (`ApprovedPush`); pelhaim never runs `gh pr merge` and never commits to, merges into or pushes the base branch.
 - Owner ruling 2026-12-21: nothing is pushed and no PR is opened unless the owner presses Approve. Every train is spawned with the environment from `train_env::prepare` (dead push URLs, no git credential helpers, invalid gh tokens, empty `GH_CONFIG_DIR`, a refusing `gh` first on `PATH`, no `SSH_AUTH_SOCK`); never launch a train without it. A train asks for a push only through `request_push`. This is a strong hurdle, not a sandbox: see the design doc §7.8.

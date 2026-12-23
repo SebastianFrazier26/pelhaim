@@ -22,6 +22,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/pelhaim "$app/Contents/MacOS/pelhaim"
 cp assets/icon/pelhaim.icns "$app/Contents/Resources/pelhaim.icns"
+# OFL-1.1 requires the licence to travel with the font, which the binary embeds.
+cp assets/font/jetbrains-mono/OFL.txt "$app/Contents/Resources/JetBrainsMono-OFL.txt"
 
 # A launcher pins the mode, so a later change to the CLI's default never changes what the
 # Dock icon opens.
