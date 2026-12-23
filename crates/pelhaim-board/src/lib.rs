@@ -15,7 +15,7 @@ pub use a11y::{A11yNode, A11yRole, a11y_tree};
 pub use cards::{CardRow, Mark, parse_cards};
 pub use color::{Rgba, oklab_l, oklab_mute};
 pub use console_cmd::{ConsoleCmd, parse_console};
-pub use display::{DisplayList, P, Prim, R};
+pub use display::{DisplayList, MONO_ADVANCE, P, Prim, R, TEXT_LINE, TextStyle};
 pub use input::{
     Compose, InsetState, Mods, PopupState, UiAction, UiInput, UiKey, ViewState, on_input, sync,
 };

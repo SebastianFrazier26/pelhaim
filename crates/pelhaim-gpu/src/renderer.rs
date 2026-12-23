@@ -1,6 +1,7 @@
 use pelhaim_board::{DisplayList, Rgba};
 
-use crate::tessellate::{Vertex, linear_premul, tessellate};
+use crate::tessellate::{Layer, TextItem, Vertex, linear_premul, tessellate_layers};
+use crate::text::TextLayers;
 
 /// Triangle edges get their smoothing from MSAA; rects and segments do their own SDF coverage.
 const SAMPLES: u32 = 4;
@@ -21,10 +22,18 @@ pub struct Renderer {
     vertices: Option<wgpu::Buffer>,
     indices: Option<wgpu::Buffer>,
     msaa: Option<(wgpu::TextureView, (u32, u32))>,
+    text: TextLayers,
 }
 
 impl Renderer {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    /// `system_fonts`: the live window falls back to the system's fonts; offscreen renders
+    /// (goldens) use the bundled font only.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        system_fonts: bool,
+    ) -> Renderer {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/board.wgsl"));
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pelhaim globals"),
@@ -98,6 +107,7 @@ impl Renderer {
             vertices: None,
             indices: None,
             msaa: None,
+            text: TextLayers::new(device, queue, format, SAMPLES, system_fonts),
         }
     }
 
@@ -114,7 +124,21 @@ impl Renderer {
         scale: f32,
         clear: Rgba,
     ) {
-        let (vs, is, batches) = tessellate(dl, scale, viewport_px);
+        let t = tessellate_layers(dl, scale, viewport_px);
+        let (vs, is) = (t.vertices, t.indices);
+        let text_layers: Vec<&[TextItem]> = t
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                Layer::Text(items) => Some(items.as_slice()),
+                Layer::Quads(_) => None,
+            })
+            .collect();
+        // An atlas that cannot grow drops the frame's text rather than the frame.
+        let text_ok = self
+            .text
+            .prepare(device, queue, viewport_px, &text_layers)
+            .is_ok();
         let (w, h) = viewport_px;
         let msaa = self.msaa_view(device, viewport_px);
         let globals = [w as f32, h as f32, 0.0, 0.0];
@@ -155,22 +179,40 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let (Some(vbuf), Some(ibuf)) = (vbuf, ibuf) {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
-                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                for batch in &batches {
-                    let [x, y, sw, sh] = batch.scissor.unwrap_or([0, 0, w, h]);
-                    if sw == 0 || sh == 0 {
-                        continue;
+            let mut text_layer = 0;
+            for layer in &t.layers {
+                match layer {
+                    Layer::Quads(batches) => {
+                        let (Some(vbuf), Some(ibuf)) = (vbuf, ibuf) else {
+                            continue;
+                        };
+                        // Set again per layer: a text layer leaves glyphon's pipeline bound.
+                        pass.set_pipeline(&self.pipeline);
+                        pass.set_bind_group(0, &self.bind_group, &[]);
+                        pass.set_vertex_buffer(0, vbuf.slice(..));
+                        pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        for batch in batches {
+                            let [x, y, sw, sh] = batch.scissor.unwrap_or([0, 0, w, h]);
+                            if sw == 0 || sh == 0 {
+                                continue;
+                            }
+                            pass.set_scissor_rect(x, y, sw, sh);
+                            pass.draw_indexed(batch.range.clone(), 0, 0..1);
+                        }
                     }
-                    pass.set_scissor_rect(x, y, sw, sh);
-                    pass.draw_indexed(batch.range.clone(), 0, 0..1);
+                    Layer::Text(_) => {
+                        if text_ok {
+                            // Each area is clipped by its own `TextBounds`.
+                            pass.set_scissor_rect(0, 0, w, h);
+                            let _ = self.text.render(text_layer, &mut pass);
+                        }
+                        text_layer += 1;
+                    }
                 }
             }
         }
         queue.submit([encoder.finish()]);
+        self.text.trim();
     }
 
     fn msaa_view(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {

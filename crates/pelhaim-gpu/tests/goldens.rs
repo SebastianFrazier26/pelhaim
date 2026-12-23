@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use pelhaim_board::cmdpal::{PaletteState, Stage, TrainAct};
 use pelhaim_board::{
     CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
-    ViewState, build_scene, palette,
+    TextStyle, ViewState, build_scene, palette,
 };
 use pelhaim_core::testkit::sample_board;
 use pelhaim_core::{AlertId, Planning, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
@@ -349,4 +349,122 @@ fn pr_approval_golden() {
     };
     let px = render_scene(&snap, &view, 0.0);
     check_golden("pr_approval", &px);
+}
+
+fn text_prim(x: f32, y: f32, w: f32, text: &str, color: pelhaim_board::Rgba) -> Prim {
+    Prim::Text {
+        r: R { x, y, w, h: 20.0 },
+        text: text.into(),
+        style: TextStyle {
+            size: 15.0,
+            color,
+            mono: true,
+        },
+    }
+}
+
+/// M3b: normal lettering from the bundled font only (ASCII and Latin-1, since fallback fonts
+/// are live-app only), diff-style `+` / `−` lines, and text cut by a clip.
+#[test]
+fn text_sample_golden() {
+    let _gpu = gpu();
+    let p = palette(PaletteKind::Matte);
+    let mut prims = vec![Prim::Rect {
+        r: R {
+            x: 80.0,
+            y: 80.0,
+            w: 900.0,
+            h: 300.0,
+        },
+        color: p.frame_navy,
+        aa: false,
+    }];
+    let lines = [
+        ("REVIEW 1148 pelhaim · text layer", p.label),
+        (
+            "fn main() { println!(\"hello, {}\", 42); } // ASCII",
+            p.label,
+        ),
+        ("+ added line: the quick brown fox", p.work),
+        ("− removed line: jumps over the lazy dog", p.fail),
+        (
+            "  context: Ça va? Müller, Øresund, señor, naïve façade",
+            p.label,
+        ),
+        ("+12 −3 in 4 files", p.label),
+    ];
+    for (i, (t, c)) in lines.iter().enumerate() {
+        prims.push(text_prim(100.0, 100.0 + i as f32 * 24.0, 860.0, t, *c));
+    }
+    prims.push(Prim::Clip(R {
+        x: 100.0,
+        y: 260.0,
+        w: 200.0,
+        h: 100.0,
+    }));
+    prims.push(text_prim(
+        100.0,
+        260.0,
+        860.0,
+        "this line is cut by its clip at 200 units",
+        p.label,
+    ));
+    prims.push(Prim::Unclip);
+    let dl = DisplayList { prims };
+    let px = render_offscreen(&dl, W, H, 1.0, p.bg).expect("offscreen render");
+    check_golden("text_sample", &px);
+}
+
+fn region_is(px: &[u8], w: u32, r: [u32; 4], want: [u8; 4]) -> Result<(), String> {
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            let i = ((y * w + x) * 4) as usize;
+            let got = &px[i..i + 4];
+            if got.iter().zip(want).any(|(g, w)| g.abs_diff(w) > 1) {
+                return Err(format!("({x},{y}) is {got:02X?}, want {want:02X?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draw order (review focus 5): text drawn before an opaque popup never shows through it,
+/// and text is cut at its clip by glyphon's per-area bounds.
+#[test]
+fn text_under_popup_is_hidden() {
+    let _gpu = gpu();
+    let p = palette(PaletteKind::Matte);
+    let [r, g, b, _] = p.frame_white.0;
+    let white = [r, g, b, 255];
+    let [r, g, b, _] = p.bg.0;
+    let bg = [r, g, b, 255];
+    let line = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM";
+    let dl = DisplayList {
+        prims: vec![
+            text_prim(10.0, 10.0, 380.0, line, p.label),
+            Prim::Rect {
+                r: R {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 60.0,
+                },
+                color: p.frame_white,
+                aa: false,
+            },
+            Prim::Clip(R {
+                x: 0.0,
+                y: 100.0,
+                w: 100.0,
+                h: 40.0,
+            }),
+            text_prim(10.0, 110.0, 380.0, line, p.label),
+            Prim::Unclip,
+        ],
+    };
+    let px = render_offscreen(&dl, 400, 200, 1.0, p.bg).expect("offscreen render");
+    region_is(&px, 400, [0, 0, 200, 60], white).expect("popup covers the text");
+    region_is(&px, 400, [10, 10, 390, 30], bg).expect_err("text right of the popup is drawn");
+    region_is(&px, 400, [100, 100, 400, 140], bg).expect("text past its clip is cut");
+    region_is(&px, 400, [10, 110, 100, 130], bg).expect_err("text inside its clip is drawn");
 }

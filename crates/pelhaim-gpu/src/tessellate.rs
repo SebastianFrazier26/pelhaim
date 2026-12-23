@@ -50,19 +50,85 @@ pub fn linear_premul(c: Rgba) -> [f32; 4] {
 /// Inclusive-exclusive `[x0, y0, x1, y1]` device-pixel box.
 type PxBox = [u32; 4];
 
+/// One `Prim::Text`, in device pixels.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TextItem {
+    pub text: String,
+    pub left: f32,
+    pub top: f32,
+    pub scale: f32,
+    /// Display-list units; glyphon scales by `scale`.
+    pub size: f32,
+    /// The text's rect cut by the clip in force: glyphon clips each area to it.
+    pub bounds: PxBox,
+    pub color: Rgba,
+    pub mono: bool,
+}
+
+/// Drawn in order. Text cannot join the quad pipeline, so a text run becomes its own layer,
+/// and a quad drawn over it opens the next quad layer; quads that overlap no pending text
+/// stay in the earlier quad layer, so a board with no text draws exactly as before.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Layer {
+    Quads(Vec<Batch>),
+    Text(Vec<TextItem>),
+}
+
+pub struct Tessellation {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub layers: Vec<Layer>,
+}
+
 struct Builder {
     vs: Vec<Vertex>,
     is: Vec<u32>,
-    batches: Vec<Batch>,
+    layers: Vec<Layer>,
+    quad_layer: usize,
+    text_layer: Option<usize>,
     batch_start: u32,
     clips: Vec<PxBox>,
 }
 
+fn overlaps(a: PxBox, b: [f32; 4]) -> bool {
+    (a[0] as f32) < b[2] && b[0] < a[2] as f32 && (a[1] as f32) < b[3] && b[1] < a[3] as f32
+}
+
 impl Builder {
+    /// Called before a quad with device-pixel bounds `bbox` is added.
+    fn before_quad(&mut self, bbox: [f32; 4]) {
+        let Some(t) = self.text_layer else { return };
+        let Layer::Text(items) = &self.layers[t] else {
+            return;
+        };
+        if items.iter().any(|it| overlaps(it.bounds, bbox)) {
+            self.close_batch();
+            self.layers.push(Layer::Quads(Vec::new()));
+            self.quad_layer = self.layers.len() - 1;
+            self.text_layer = None;
+        }
+    }
+
+    fn text(&mut self, item: TextItem) {
+        let t = match self.text_layer {
+            Some(t) => t,
+            None => {
+                self.layers.push(Layer::Text(Vec::new()));
+                self.layers.len() - 1
+            }
+        };
+        self.text_layer = Some(t);
+        if let Layer::Text(items) = &mut self.layers[t] {
+            items.push(item);
+        }
+    }
+
     fn close_batch(&mut self) {
         let end = self.is.len() as u32;
-        if end > self.batch_start {
-            self.batches.push(Batch {
+        if end > self.batch_start
+            && let Layer::Quads(batches) = &mut self.layers[self.quad_layer]
+        {
+            batches.push(Batch {
                 scissor: self
                     .clips
                     .last()
@@ -112,21 +178,96 @@ fn snap_span(a: f32, len: f32, scale: f32) -> (f32, f32) {
     (a0, (a0 + 1.0).max(((a + len) * scale).round()))
 }
 
+/// The quad geometry and its batches only, ignoring text layers.
 pub fn tessellate(
     dl: &DisplayList,
     scale: f32,
     viewport_px: (u32, u32),
 ) -> (Vec<Vertex>, Vec<u32>, Vec<Batch>) {
+    let t = tessellate_layers(dl, scale, viewport_px);
+    let batches = t
+        .layers
+        .into_iter()
+        .filter_map(|l| match l {
+            Layer::Quads(b) => Some(b),
+            Layer::Text(_) => None,
+        })
+        .flatten()
+        .collect();
+    (t.vertices, t.indices, batches)
+}
+
+fn prim_bbox(prim: &Prim, scale: f32) -> Option<[f32; 4]> {
+    let pts: Vec<(f32, f32)> = match prim {
+        Prim::Rect { r, .. } => vec![(r.x, r.y), (r.x + r.w, r.y + r.h)],
+        Prim::Seg { a, b, width, .. } => {
+            let w = *width;
+            vec![
+                (a.x.min(b.x) - w, a.y.min(b.y) - w),
+                (a.x.max(b.x) + w, a.y.max(b.y) + w),
+            ]
+        }
+        Prim::Tri { p, .. } => p.iter().map(|q| (q.x, q.y)).collect(),
+        Prim::Clip(_) | Prim::Unclip | Prim::Text { .. } => return None,
+    };
+    let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for (x, y) in pts {
+        bb = [bb[0].min(x), bb[1].min(y), bb[2].max(x), bb[3].max(y)];
+    }
+    // One device pixel of slack for snapping and SDF fringes.
+    Some([
+        bb[0] * scale - 1.0,
+        bb[1] * scale - 1.0,
+        bb[2] * scale + 1.0,
+        bb[3] * scale + 1.0,
+    ])
+}
+
+pub fn tessellate_layers(dl: &DisplayList, scale: f32, viewport_px: (u32, u32)) -> Tessellation {
     let mut b = Builder {
         vs: Vec::new(),
         is: Vec::new(),
-        batches: Vec::new(),
+        layers: vec![Layer::Quads(Vec::new())],
+        quad_layer: 0,
+        text_layer: None,
         batch_start: 0,
         clips: Vec::new(),
     };
     let (vw, vh) = viewport_px;
     for prim in &dl.prims {
+        if let Some(bbox) = prim_bbox(prim, scale) {
+            b.before_quad(bbox);
+        }
         match prim {
+            Prim::Text { r, text, style } => {
+                let px = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+                let mut bounds = [
+                    px((r.x * scale).floor(), vw),
+                    px((r.y * scale).floor(), vh),
+                    px(((r.x + r.w) * scale).ceil(), vw),
+                    px(((r.y + r.h) * scale).ceil(), vh),
+                ];
+                if let Some(&[cx0, cy0, cx1, cy1]) = b.clips.last() {
+                    bounds = [
+                        bounds[0].max(cx0),
+                        bounds[1].max(cy0),
+                        bounds[2].min(cx1),
+                        bounds[3].min(cy1),
+                    ];
+                }
+                if bounds[2] > bounds[0] && bounds[3] > bounds[1] && !text.is_empty() {
+                    b.text(TextItem {
+                        text: text.clone(),
+                        left: (r.x * scale).round(),
+                        top: (r.y * scale).round(),
+                        scale,
+                        size: style.size,
+                        bounds,
+                        color: style.color,
+                        mono: style.mono,
+                    });
+                }
+            }
             Prim::Rect {
                 r,
                 color,
@@ -200,7 +341,16 @@ pub fn tessellate(
         }
     }
     b.close_batch();
-    (b.vs, b.is, b.batches)
+    let layers = b
+        .layers
+        .into_iter()
+        .filter(|l| !matches!(l, Layer::Quads(q) if q.is_empty()))
+        .collect();
+    Tessellation {
+        vertices: b.vs,
+        indices: b.is,
+        layers,
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +569,87 @@ mod tests {
         let (_, _, bs) = tessellate(&dl, 1.0, (100, 100));
         let sc: Vec<_> = bs.iter().map(|b| b.scissor).collect();
         assert_eq!(sc, [Some([40, 40, 10, 10]), Some([0, 0, 50, 50])]);
+    }
+
+    fn text(x: f32, y: f32) -> Prim {
+        Prim::Text {
+            r: r(x, y, 40.0, 10.0),
+            text: "hi".into(),
+            style: pelhaim_board::TextStyle {
+                size: 8.0,
+                color: WHITE,
+                mono: true,
+            },
+        }
+    }
+
+    fn kinds(layers: &[Layer]) -> Vec<&'static str> {
+        layers
+            .iter()
+            .map(|l| match l {
+                Layer::Quads(_) => "quads",
+                Layer::Text(_) => "text",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_splits_layers_in_draw_order() {
+        let quad = |x, y| Prim::Rect {
+            r: r(x, y, 10.0, 10.0),
+            color: WHITE,
+            aa: false,
+        };
+        let dl = list(vec![
+            quad(0.0, 0.0),
+            text(0.0, 0.0),
+            quad(5.0, 2.0),
+            text(0.0, 20.0),
+        ]);
+        let t = tessellate_layers(&dl, 1.0, (100, 100));
+        assert_eq!(kinds(&t.layers), ["quads", "text", "quads", "text"]);
+        let Layer::Quads(second) = &t.layers[2] else {
+            panic!()
+        };
+        assert_eq!(second[0].range, 6..12);
+    }
+
+    #[test]
+    fn quads_clear_of_text_stay_in_the_earlier_layer() {
+        let quad = |x| Prim::Rect {
+            r: r(x, 50.0, 10.0, 10.0),
+            color: WHITE,
+            aa: false,
+        };
+        let dl = list(vec![quad(0.0), text(0.0, 0.0), quad(20.0), text(0.0, 12.0)]);
+        let t = tessellate_layers(&dl, 1.0, (100, 100));
+        assert_eq!(kinds(&t.layers), ["quads", "text"]);
+        let Layer::Text(items) = &t.layers[1] else {
+            panic!()
+        };
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn text_bounds_are_cut_by_the_clip_and_scaled() {
+        let dl = list(vec![
+            Prim::Clip(r(0.0, 0.0, 20.0, 100.0)),
+            text(5.0, 5.0),
+            Prim::Unclip,
+            Prim::Clip(r(60.0, 0.0, 10.0, 10.0)),
+            text(5.0, 5.0),
+            Prim::Unclip,
+        ]);
+        let t = tessellate_layers(&dl, 2.0, (200, 200));
+        let Layer::Text(items) = &t.layers[0] else {
+            panic!("{:?}", t.layers)
+        };
+        assert_eq!(items.len(), 1, "a text clipped away entirely is dropped");
+        assert_eq!(items[0].bounds, [10, 10, 40, 30]);
+        assert_eq!(
+            (items[0].left, items[0].top, items[0].scale),
+            (10.0, 10.0, 2.0)
+        );
     }
 
     #[test]

@@ -497,7 +497,7 @@ fn gpu(el: &ActiveEventLoop, window: Arc<Window>) -> anyhow::Result<Gpu> {
     }
     config.present_mode = wgpu::PresentMode::AutoVsync;
     surface.configure(&device, &config);
-    let renderer = Renderer::new(&device, view_format);
+    let renderer = Renderer::new(&device, &queue, view_format, true);
     Ok(Gpu {
         surface,
         device,
