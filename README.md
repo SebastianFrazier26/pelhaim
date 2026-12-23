@@ -176,7 +176,7 @@ branch_prefix = "pelhaim/"
 remove_worktrees = false         # true: remove a Done, signed-off station's worktree once its agent has exited (never forced; the branch is kept)
 ```
 
-`[direct]` and a `direct` mode are rejected until Direct mode lands in M4 (the error message still says "until M3", from before the milestones were renumbered). There is no key for any permission-bypass flag.
+`[direct]` and a `direct` mode are rejected until Direct mode lands in M4. There is no key for any permission-bypass flag.
 
 ## Install and run
 

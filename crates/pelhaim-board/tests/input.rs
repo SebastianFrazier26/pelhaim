@@ -673,7 +673,7 @@ fn console_commands_reply_in_the_radio_log() {
         [
             (Mark::Done, "observe"),
             (Mark::Pending, "launch (M2)"),
-            (Mark::Pending, "direct (M3)"),
+            (Mark::Pending, "direct (M4)"),
         ]
     );
 
@@ -1714,7 +1714,7 @@ fn console_plan_and_train_send() {
         [
             (Mark::Done, "observe"),
             (Mark::Done, "launch"),
-            (Mark::Pending, "direct (M3)"),
+            (Mark::Pending, "direct (M4)"),
         ]
     );
 
