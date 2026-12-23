@@ -467,7 +467,7 @@ fn run_command(
             } else {
                 card(Mark::Pending, "launch (M2)")
             },
-            card(Mark::Pending, "direct (M3)"),
+            card(Mark::Pending, "direct (M4)"),
         ],
         ConsoleCmd::Help => {
             let mut lines = vec!["/goto <line>", "/decisions", "/decisions export", "/mode"];

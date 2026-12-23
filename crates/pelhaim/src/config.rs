@@ -509,14 +509,14 @@ fn parse(text: &str, path: &Path) -> Result<Config, ConfigError> {
         if raw.contains_key(section) {
             return Err(invalid(
                 section,
-                format!("section [{section}] is not supported until M3"),
+                format!("section [{section}] is not supported until M4"),
             ));
         }
     }
     if let Some(modes) = raw.get("mode").and_then(toml::Value::as_array) {
         for m in modes {
             if m.as_str() == Some("direct") {
-                return Err(invalid("mode", format!("{m} is not available until M3")));
+                return Err(invalid("mode", format!("{m} is not available until M4")));
             }
         }
     }
@@ -1072,16 +1072,16 @@ mod tests {
     }
 
     #[test]
-    fn direct_still_rejected_until_m3() {
+    fn direct_still_rejected_until_m4() {
         let msg = err_text("[direct]\nx = 1\n");
         assert!(
-            msg.contains("section [direct] is not supported until M3"),
+            msg.contains("section [direct] is not supported until M4"),
             "{msg}"
         );
         let msg = err_text("mode = [\"observe\", \"direct\"]\n");
         assert!(msg.contains("mode"), "{msg}");
         assert!(
-            msg.contains("\"direct\" is not available until M3"),
+            msg.contains("\"direct\" is not available until M4"),
             "{msg}"
         );
         let msg = err_text("mode = [\"teleport\"]\n");

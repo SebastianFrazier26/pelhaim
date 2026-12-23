@@ -322,12 +322,12 @@ fn direct_mode_in_config_rejected_with_milestone_message() {
         fs::write(&path, body).unwrap();
         let out = rig.run(&["--config", path.to_str().unwrap()]);
         assert!(!out.status.success());
-        assert!(stderr(&out).contains("M3"), "{}", stderr(&out));
+        assert!(stderr(&out).contains("M4"), "{}", stderr(&out));
 
         let out = rig.run(&["--config", path.to_str().unwrap(), "doctor"]);
         assert!(!out.status.success());
         let text = stdout(&out);
-        assert!(text.contains("config: ") && text.contains("M3"), "{text}");
+        assert!(text.contains("config: ") && text.contains("M4"), "{text}");
         assert!(
             text.contains("claude: 2.1.331"),
             "doctor still reports the rest: {text}"

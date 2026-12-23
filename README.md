@@ -12,7 +12,7 @@ pelhaim has three modes. The board looks the same in all of them.
 
 - **Observe** reads the session files Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`) already write, and draws every session on the board. It is strictly read-only: it never writes to those directories and never types into a session. You answer questions in the session's own terminal.
 - **Launch** (M2, this build) starts sessions itself: a planner drafts a plan for your goal, you approve it, and pelhaim runs one Claude Code or Codex agent per step in its own git worktree, answering their questions and asking you to sign off and to approve pushes. See [Launch mode](#launch-mode).
-- **Direct** (planned, M3) makes pelhaim the agent runtime, calling model APIs directly.
+- **Direct** (planned, M4) makes pelhaim the agent runtime, calling model APIs directly. It follows the M3 board work (M3a–M3f, `docs/superpowers/specs/2026-12-21-pelhaim-m3.md`), which the owner moved ahead of it on 2026-12-21.
 
 This build ships **Observe and Launch**. Launch is on by default (`mode = ["observe", "launch"]`): a bare `pelhaim` opens the board and starts the orchestrator; `pelhaim observe` never starts it, whatever the config says.
 
@@ -173,10 +173,10 @@ destructive = "allow"            # example: loosening outside_worktree, secrets 
 [git]
 branch_prefix = "pelhaim/"
 # worktree_root = "~/.local/share/pelhaim/worktrees"
-remove_worktrees = false         # parsed, but nothing acts on it yet
+remove_worktrees = false         # true: remove a Done, signed-off station's worktree once its agent has exited (never forced; the branch is kept)
 ```
 
-`[direct]` and a `direct` mode are rejected until M3. There is no key for any permission-bypass flag.
+`[direct]` and a `direct` mode are rejected until Direct mode lands in M4. There is no key for any permission-bypass flag.
 
 ## Install and run
 
