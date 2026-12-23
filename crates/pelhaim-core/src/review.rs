@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::event::Ts;
-use crate::ids::PlanId;
+use crate::ids::{PlanId, StationId};
+use crate::model::{Decision, StationStatus};
 use crate::orch::CheckResult;
+use crate::snapshot::Snapshot;
 
 /// Spec Q8 (answer 8b): the branch checked out in the session's directory, falling back to
 /// every local branch when that directory is unknown.
@@ -100,9 +102,35 @@ pub struct StationReview {
     /// The diff was cut at `[review].max_diff`: some files have fewer hunks than counts.
     pub truncated: bool,
     pub approximate: bool,
-    /// Answer 3a: files changed in the worktree but not committed (a count only).
+    /// Answer 3a: paths changed in the worktree but not committed (a count only).
     #[serde(default)]
     pub uncommitted: u32,
+    /// Per step, raised for every capture job, so a late reply never replaces a newer one;
+    /// 0 for an observed review.
+    #[serde(default)]
+    pub capture_seq: u64,
+}
+
+/// What the backend hands the board: the review and the decisions logged for its step.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct LoadedReview {
+    pub review: StationReview,
+    pub decisions: Vec<Decision>,
+}
+
+/// A train arrived at `station` between two snapshots. `prev` must hold the station, so a
+/// catch-up replay or a restart (stations that appear already closed) never counts.
+pub fn is_arrival(prev: &Snapshot, next: &Snapshot, station: StationId) -> bool {
+    let closed =
+        |s: StationStatus| matches!(s, StationStatus::Done | StationStatus::AwaitingSignoff);
+    let Some(before) = prev.stations.get(&station) else {
+        return false;
+    };
+    !closed(before.status)
+        && next
+            .stations
+            .get(&station)
+            .is_some_and(|s| closed(s.status))
 }
 
 impl StationReview {
@@ -166,6 +194,23 @@ pub fn parse_numstat(raw: &[u8]) -> Vec<ReviewFile> {
         });
     }
     out
+}
+
+/// The number of paths `git status --porcelain -z` lists; a rename's or copy's second
+/// (original) path is not counted again.
+pub fn parse_status_count(raw: &[u8]) -> u32 {
+    let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let mut n = 0u32;
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        n = n.saturating_add(1);
+        if entry[..2].iter().any(|c| matches!(c, b'R' | b'C')) {
+            fields.next();
+        }
+    }
+    n
 }
 
 /// `raw` cut to at most `max_bytes`, on a line boundary; `true` when anything was cut.
@@ -642,6 +687,37 @@ fff\0fff\0B\x002026-12-23T09:00:00Z\0second\n";
         assert!(merge_diff(vec![], vec![]).is_empty());
         assert_eq!(brief_of(&[]), ReviewBrief::default());
         assert_eq!(cap_diff(b"", 0), (&b""[..], false));
+    }
+
+    #[test]
+    fn status_count_handles_renames_and_nul() {
+        assert_eq!(parse_status_count(b""), 0);
+        assert_eq!(
+            parse_status_count(b" M a b.rs\0?? new\nline.txt\0R  to.rs\0from.rs\0D  gone\0"),
+            4
+        );
+        assert_eq!(parse_status_count(b"RM x\0y\0C  c2\0c1\0"), 2);
+    }
+
+    #[test]
+    fn arrival_only_on_a_transition_seen_in_both() {
+        let prev = crate::testkit::sample_board();
+        let (&id, _) = prev
+            .stations
+            .iter()
+            .find(|(_, s)| s.status == StationStatus::Active)
+            .expect("an active station");
+        let mut next = prev.clone();
+        next.stations.get_mut(&id).unwrap().status = StationStatus::Done;
+        assert!(is_arrival(&prev, &next, id));
+        assert!(!is_arrival(&next, &next, id));
+        let mut caught_up = prev.clone();
+        caught_up.stations.remove(&id);
+        assert!(!is_arrival(&caught_up, &next, id));
+        next.stations.get_mut(&id).unwrap().status = StationStatus::AwaitingSignoff;
+        assert!(is_arrival(&prev, &next, id));
+        next.stations.get_mut(&id).unwrap().status = StationStatus::Failed;
+        assert!(!is_arrival(&prev, &next, id));
     }
 
     #[test]
