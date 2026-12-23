@@ -6,6 +6,7 @@ pub mod model;
 pub mod number;
 pub mod orch;
 pub mod plan;
+pub mod review;
 pub mod snapshot;
 pub mod tag;
 #[cfg(any(test, feature = "testkit"))]
