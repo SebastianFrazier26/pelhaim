@@ -633,7 +633,7 @@ pub fn sample_review(
         ],
         truncated: false,
         approximate: false,
-        uncommitted: 0,
+        uncommitted: Some(0),
         capture_seq: seq,
     }
 }

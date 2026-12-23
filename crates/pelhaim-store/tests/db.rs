@@ -1019,7 +1019,7 @@ fn review(plan: u32, step: &str, seq: u64, head: &str) -> StationReview {
         checks: Vec::new(),
         truncated: false,
         approximate: false,
-        uncommitted: 0,
+        uncommitted: Some(0),
         capture_seq: seq,
     }
 }

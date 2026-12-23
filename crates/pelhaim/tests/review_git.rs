@@ -207,7 +207,7 @@ async fn capture_matches_three_dot_range() {
     assert_eq!((c.files[0].added, c.files[0].removed), (2, 0));
     assert_eq!(c.files[0].hunks.len(), 1);
     assert!(!c.truncated);
-    assert_eq!(c.uncommitted, 0);
+    assert_eq!(c.uncommitted, Some(0));
 }
 
 #[tokio::test]
@@ -270,11 +270,78 @@ async fn capture_counts_dirty_files() {
         .capture_review(&root, "main", 2 << 20)
         .await
         .unwrap();
-    assert_eq!(c.uncommitted, 2);
+    assert_eq!(c.uncommitted, Some(2));
     assert_eq!(
         c.files.len(),
         1,
         "uncommitted edits are counted, not diffed"
+    );
+}
+
+/// Review fix (2026-12-23): the count is only a note, so a failing `git status` leaves it
+/// unknown and the capture still succeeds; status skips submodules.
+#[tokio::test]
+async fn capture_survives_failed_status() {
+    let s = Sandbox::new();
+    let root = diverged(&s);
+    let failing = s.path().join("git-no-status");
+    write_script(
+        &failing,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" status \"*) exit 128;; esac\nexec '{}' \"$@\"\n",
+            s.git_bin.display()
+        ),
+    );
+    let mut git = s.git_for(&root);
+    git.git_bin = failing;
+    let c = git.capture_review(&root, "main", 2 << 20).await.unwrap();
+    assert_eq!(c.uncommitted, None);
+    assert_eq!(c.commits.len(), 2);
+    let status = s
+        .pids()
+        .into_iter()
+        .find(|(_, a)| a.contains("status"))
+        .map(|(_, a)| a);
+    assert!(
+        status.is_none(),
+        "the failing wrapper stopped it: {status:?}"
+    );
+    s.git_for(&root)
+        .capture_review(&root, "main", 2 << 20)
+        .await
+        .unwrap();
+    let status = s
+        .pids()
+        .into_iter()
+        .find(|(_, a)| a.contains("status"))
+        .expect("status ran")
+        .1;
+    assert!(status.contains("--ignore-submodules=all"), "{status}");
+}
+
+#[tokio::test]
+async fn capture_lists_at_most_max_commits() {
+    let s = Sandbox::new();
+    let root = s.repo("many");
+    s.git(&root, &["checkout", "-q", "-b", "feat"]);
+    for i in 0..pelhaim::git::MAX_COMMITS + 3 {
+        let out = s.run(
+            &root,
+            &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")],
+            Some(T0 + i as i64),
+        );
+        assert!(out.status.success());
+    }
+    let c = s
+        .git_for(&root)
+        .capture_review(&root, "main", 2 << 20)
+        .await
+        .unwrap();
+    assert_eq!(c.commits.len(), pelhaim::git::MAX_COMMITS);
+    assert_eq!(
+        c.commits[0].subject,
+        format!("c{}", pelhaim::git::MAX_COMMITS + 2),
+        "newest first"
     );
 }
 

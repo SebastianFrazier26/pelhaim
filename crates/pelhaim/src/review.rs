@@ -14,7 +14,7 @@ use crate::git::observed_log;
 use crate::orchestrator::resolve_bin;
 
 /// Commits shown for one observed stop at most (proposal).
-pub const OBSERVED_MAX: usize = 200;
+pub const OBSERVED_MAX: usize = crate::git::MAX_COMMITS;
 
 /// The `git` an observed lookup runs: from the `PATH` of `env` only, never pelhaim's own.
 pub fn git_bin(env: &dyn Env) -> PathBuf {

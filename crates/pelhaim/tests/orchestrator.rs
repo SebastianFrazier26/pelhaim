@@ -1906,7 +1906,7 @@ fn capture_job_reports_review() {
             assert_eq!(files, [("parse.rs", 1)]);
             assert_eq!(captured.commits.len(), 1);
             assert_eq!(captured.commits[0].subject, "add the parser");
-            assert_eq!(captured.uncommitted, 1);
+            assert_eq!(captured.uncommitted, Some(1));
             assert!(!captured.truncated);
         }
         other => panic!("{other:?}"),

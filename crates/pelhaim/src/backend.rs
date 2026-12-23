@@ -221,7 +221,7 @@ async fn observed_review(
             checks: Vec::new(),
             truncated: false,
             approximate: true,
-            uncommitted: 0,
+            uncommitted: None,
             capture_seq: 0,
         },
         decisions: Vec::new(),

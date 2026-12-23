@@ -309,7 +309,7 @@ fn captured(head: &str) -> Captured {
             hunks: Vec::new(),
         }],
         commits: Vec::new(),
-        uncommitted: 1,
+        uncommitted: Some(1),
         truncated: false,
     }
 }
@@ -477,7 +477,7 @@ fn captured_review_sets_brief_and_saves() {
     assert_eq!(review.started, t("09:10:00"));
     assert_eq!(review.closed, Some(t("10:00:00")));
     assert_eq!(review.estimate_secs, Some(3600));
-    assert_eq!(review.uncommitted, 1);
+    assert_eq!(review.uncommitted, Some(1));
     assert!(!review.approximate);
     let brief = ReviewBrief {
         files: 1,

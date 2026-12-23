@@ -791,23 +791,32 @@ impl Git {
         )
         .await?;
         let (kept, cut) = cap_diff(&raw, max_diff);
+        let max_count = format!("--max-count={MAX_COMMITS}");
         let log = checked(
             run(&[
                 "log",
                 "--no-color",
                 "--no-show-signature",
                 LOG_FORMAT,
+                &max_count,
                 &range2,
             ]),
             limit,
         )
         .await?;
-        let status = checked(run(&["status", "--porcelain", "-z"]), limit).await?;
+        // Review fix (2026-12-23): only a count, so a failed or slow status never fails the
+        // capture; `None` says "not known" rather than "clean".
+        let status = checked(
+            run(&["status", "--porcelain", "-z", "--ignore-submodules=all"]),
+            limit,
+        )
+        .await
+        .ok();
         Ok(Capture {
             head,
             files: merge_diff(parse_numstat(&numstat), parse_unified_diff(kept)),
             commits: parse_log(&log),
-            uncommitted: parse_status_count(&status),
+            uncommitted: status.as_deref().map(parse_status_count),
             truncated: over || cut,
         })
     }
@@ -865,9 +874,12 @@ pub struct Capture {
     pub head: String,
     pub files: Vec<ReviewFile>,
     pub commits: Vec<ReviewCommit>,
-    pub uncommitted: u32,
+    pub uncommitted: Option<u32>,
     pub truncated: bool,
 }
+
+/// Commits a review lists at most, newest first (proposal), launched or observed.
+pub const MAX_COMMITS: usize = 200;
 
 /// Read past `max_diff` before the diff child is stopped, so its last line can finish.
 pub const DIFF_MARGIN: usize = 64 * 1024;

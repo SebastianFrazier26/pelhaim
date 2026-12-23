@@ -102,9 +102,10 @@ pub struct StationReview {
     /// The diff was cut at `[review].max_diff`: some files have fewer hunks than counts.
     pub truncated: bool,
     pub approximate: bool,
-    /// Answer 3a: paths changed in the worktree but not committed (a count only).
+    /// Answer 3a: paths changed in the worktree but not committed (a count only); `None`
+    /// when `git status` failed, which never fails the capture.
     #[serde(default)]
-    pub uncommitted: u32,
+    pub uncommitted: Option<u32>,
     /// Per step, raised for every capture job, so a late reply never replaces a newer one;
     /// 0 for an observed review.
     #[serde(default)]
@@ -117,7 +118,7 @@ pub struct Captured {
     pub head: String,
     pub files: Vec<ReviewFile>,
     pub commits: Vec<ReviewCommit>,
-    pub uncommitted: u32,
+    pub uncommitted: Option<u32>,
     pub truncated: bool,
 }
 
