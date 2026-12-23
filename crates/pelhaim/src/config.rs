@@ -1072,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_still_rejected_until_m3() {
+    fn direct_still_rejected_until_m4() {
         let msg = err_text("[direct]\nx = 1\n");
         assert!(
             msg.contains("section [direct] is not supported until M4"),
