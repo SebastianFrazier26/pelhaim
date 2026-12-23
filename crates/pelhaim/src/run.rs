@@ -330,7 +330,11 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
         mode = mode.name(),
         "board started"
     );
-    let backend = Backend::new(handle.clone(), rt.handle().clone());
+    let backend = Backend::new(
+        handle.clone(),
+        rt.handle().clone(),
+        crate::backend::ReviewSource::new(cfg, env),
+    );
     if cfg.notify.enabled {
         rt.spawn(crate::notify::run(
             handle.watch(),
@@ -412,6 +416,7 @@ pub fn scene_dump(snap: &Snapshot, opts: &AppOptions) -> SceneDump {
         now_s: 0.0,
         palette: opts.palette,
         reduced_motion: opts.reduced_motion,
+        review: None,
     });
     let lines = layout
         .lines
@@ -550,6 +555,7 @@ mod tests {
             source_alert: Some(AlertId(format!("a{id}"))),
             written_to_md: false,
             project_name: None,
+            plan_step: None,
         }
     }
 

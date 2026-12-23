@@ -186,6 +186,7 @@ pub fn buttons(snap: &Snapshot, a: &Alert) -> Vec<PopupButton> {
             vec![
                 b('1', "Sign off", AlertButton::Option(0), live),
                 b('R', "Reject with note", AlertButton::Field, live),
+                b('V', "View review", AlertButton::OpenReview, true),
             ]
         }
         AlertKind::GitApproval { .. } => vec![

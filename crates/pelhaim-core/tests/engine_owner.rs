@@ -449,6 +449,7 @@ fn log_decision_title_why_who() {
         source_alert: Some(id.clone()),
         written_to_md: false,
         project_name: None,
+        plan_step: None,
     };
     assert_eq!(
         fx[..2],
@@ -500,6 +501,7 @@ fn log_decision_skips_alert_already_logged_before_restart() {
         source_alert: Some(id.clone()),
         written_to_md: true,
         project_name: None,
+        plan_step: None,
     };
     let mut e = Engine::new(
         cfg(&["safeascent"]),
@@ -542,6 +544,7 @@ fn log_decision_ids_dates_and_empty_header() {
         source_alert: None,
         written_to_md: true,
         project_name: None,
+        plan_step: None,
     };
     let mut e = Engine::new(
         EngineConfig {
@@ -730,6 +733,7 @@ fn export_pending_is_a_no_op_when_writes_are_off() {
         source_alert: None,
         written_to_md: false,
         project_name: None,
+        plan_step: None,
     };
     let mut e = Engine::new(
         EngineConfig {

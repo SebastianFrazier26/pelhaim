@@ -6,6 +6,7 @@ use crate::event::{Question, Ts};
 use crate::ids::{AlertId, DecisionId, ForkId, PlanId, SessionKey, StationId, TrackId, TrainId};
 use crate::orch::{CheckResult, PrSpec};
 use crate::plan::SignoffFlag;
+use crate::review::ReviewBrief;
 
 pub const LEG_BLOCKS: u16 = 10;
 
@@ -124,6 +125,16 @@ pub struct Station {
     /// the orchestrator may remove its worktree.
     #[serde(default)]
     pub releasable: bool,
+    /// When the stop closed (Done or awaiting sign-off): the end of its review window.
+    #[serde(default)]
+    pub closed: Option<Ts>,
+    /// A planned station's captured review, counts only; the body stays in the store.
+    #[serde(default)]
+    pub review: Option<ReviewBrief>,
+    /// The `capture_seq` behind `review`: a recapture with the same counts still changes it,
+    /// so the window's review cache knows its copy is stale.
+    #[serde(default)]
+    pub review_seq: u64,
 }
 
 impl Station {
@@ -378,6 +389,9 @@ pub struct Decision {
     /// so the log writer has a section key without a `[[project]]` entry.
     #[serde(default)]
     pub project_name: Option<String>,
+    /// The plan step whose train the decision was made for (M3b review's Decisions tab).
+    #[serde(default)]
+    pub plan_step: Option<(PlanId, String)>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Default)]

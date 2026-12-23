@@ -8,9 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pelhaim_core::{
-    AlertKind, Snapshot, StationStatus, Train, TrainState, format_train_number, truncate_chars,
-};
+use pelhaim_core::{AlertKind, Snapshot, Train, TrainState, format_train_number, truncate_chars};
 use tokio::sync::watch;
 
 pub const TITLE: &str = "pelhaim";
@@ -75,10 +73,8 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
         }
     }
     for st in next.stations.values() {
-        let Some(before) = prev.stations.get(&st.id) else {
-            continue;
-        };
-        if st.status != StationStatus::Done || before.status == StationStatus::Done {
+        // Shared with the board's arrival card, so both agree on what an arrival is.
+        if !pelhaim_core::review::is_arrival(prev, next, st.id) {
             continue;
         }
         let Some(t) = next.trains.values().find(|t| t.track == st.track) else {
@@ -207,7 +203,7 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 mod tests {
     use super::*;
     use pelhaim_core::testkit::sample_board;
-    use pelhaim_core::{AlertId, TrainId};
+    use pelhaim_core::{AlertId, StationStatus, TrainId};
 
     const T: TrainId = TrainId(7);
 
@@ -248,6 +244,50 @@ mod tests {
         let q = question.expect("the sample board has a question");
         let w = notices(&prev, &waiting(prev.clone()));
         assert!(w.iter().all(|s| !s.contains(&q)), "{w:?}");
+    }
+
+    /// M3b: the notice and the board's arrival card share `review::is_arrival`.
+    #[test]
+    fn notify_uses_shared_predicate() {
+        let prev = sample_board();
+        let t = prev.trains[&T].track;
+        let id = prev
+            .stations
+            .values()
+            .find(|s| s.track == t && s.status == StationStatus::Active)
+            .expect("train 7's open stop")
+            .id;
+        let arrived = |from: StationStatus, to: StationStatus, keep: bool| {
+            let mut p = prev.clone();
+            p.stations.get_mut(&id).unwrap().status = from;
+            let mut n = p.clone();
+            n.stations.get_mut(&id).unwrap().status = to;
+            if !keep {
+                p.stations.remove(&id);
+            }
+            let announced = notices(&p, &n).iter().any(|s| s.contains(" arrived: "));
+            assert_eq!(
+                announced,
+                pelhaim_core::review::is_arrival(&p, &n, id),
+                "{from:?} -> {to:?} (in prev: {keep})"
+            );
+            announced
+        };
+        assert!(arrived(StationStatus::Active, StationStatus::Done, true));
+        assert!(arrived(
+            StationStatus::Checking,
+            StationStatus::AwaitingSignoff,
+            true
+        ));
+        assert!(!arrived(
+            StationStatus::AwaitingSignoff,
+            StationStatus::Done,
+            true
+        ));
+        assert!(
+            !arrived(StationStatus::Active, StationStatus::Done, false),
+            "catch-up"
+        );
     }
 
     #[test]

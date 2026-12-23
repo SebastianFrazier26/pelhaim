@@ -1,13 +1,14 @@
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use pelhaim_core::review::{ReviewBrief, ReviewKey, StationReview};
 use pelhaim_core::{
-    AlertId, AssignTarget, Decision, OwnerEvent, PushedHead, RestoredPlan, RestoredState,
+    AlertId, AssignTarget, Decision, OwnerEvent, PlanId, PushedHead, RestoredPlan, RestoredState,
     RestoredStation, SavedPlan, SessionKey, StationTiming, Ts, Who,
 };
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 // The unique index keeps decision logging idempotent across restarts: the
 // engine forgets which alerts it logged, and may log one again under a new id.
@@ -39,6 +40,14 @@ PRAGMA user_version = 3;
 const SCHEMA_V4: &str = "
 CREATE TABLE pushed_heads(plan_id INTEGER NOT NULL, alert_key TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL, push_url TEXT NOT NULL, pr_url TEXT NOT NULL, PRIMARY KEY(plan_id, alert_key, branch));
 PRAGMA user_version = 4;
+";
+
+// M3b review records. A table, not an `OwnerEvent`, so the `events` history never holds
+// multi-MiB diffs; not a projection, so `rebuild_projections` leaves it alone. A row is
+// replaced only by a capture with a higher `capture_seq` (replies can arrive out of order).
+const SCHEMA_V5: &str = "
+CREATE TABLE station_reviews(plan_id INTEGER NOT NULL, step TEXT NOT NULL, capture_seq INTEGER NOT NULL, head TEXT NOT NULL, brief_json TEXT NOT NULL, body_json TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(plan_id, step));
+PRAGMA user_version = 5;
 ";
 
 #[derive(Debug)]
@@ -240,6 +249,7 @@ impl Store {
             decisions,
             timings,
             plans: self.load_plans()?,
+            review_briefs: self.review_briefs()?,
         })
     }
 
@@ -299,6 +309,78 @@ impl Store {
             "SELECT json, written_to_md FROM decisions ORDER BY id DESC LIMIT ?1",
             limit,
         )
+    }
+
+    /// A planned station's review; an observed one is computed on request and never saved.
+    pub fn save_review(&mut self, r: &StationReview, at: Ts) -> Result<(), StoreError> {
+        let ReviewKey::Planned { plan, step } = &r.key else {
+            return Ok(());
+        };
+        self.conn.execute(
+            "INSERT INTO station_reviews(plan_id, step, capture_seq, head, brief_json, body_json, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(plan_id, step) DO UPDATE SET capture_seq = excluded.capture_seq,
+               head = excluded.head, brief_json = excluded.brief_json,
+               body_json = excluded.body_json, at = excluded.at
+             WHERE excluded.capture_seq > station_reviews.capture_seq",
+            params![
+                plan.0,
+                step,
+                seq_value(r.capture_seq),
+                r.head,
+                serde_json::to_string(&r.brief())?,
+                serde_json::to_string(r)?,
+                ts_text(at)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn review(&self, plan: PlanId, step: &str) -> Result<Option<StationReview>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body_json FROM station_reviews WHERE plan_id = ?1 AND step = ?2")?;
+        let mut rows = stmt.query(params![plan.0, step])?;
+        match rows.next()? {
+            Some(r) => Ok(Some(serde_json::from_str(&r.get::<_, String>(0)?)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Counts and `capture_seq` only: bodies stay on disk until a review is opened.
+    pub fn review_briefs(&self) -> Result<Vec<(PlanId, String, ReviewBrief, u64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT plan_id, step, brief_json, capture_seq FROM station_reviews ORDER BY plan_id, step",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((
+                PlanId(r.get(0)?),
+                r.get(1)?,
+                serde_json::from_str(&r.get::<_, String>(2)?)?,
+                u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Oldest first. `plan_step` serializes as `[plan, step]`.
+    pub fn decisions_for(&self, plan: PlanId, step: &str) -> Result<Vec<Decision>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json, written_to_md FROM decisions
+             WHERE json_extract(json, '$.plan_step[0]') = ?1
+               AND json_extract(json, '$.plan_step[1]') = ?2
+             ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![plan.0, step])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let mut d: Decision = serde_json::from_str(&r.get::<_, String>(0)?)?;
+            d.written_to_md = r.get::<_, i64>(1)? != 0;
+            out.push(d);
+        }
+        Ok(out)
     }
 
     pub fn rebuild_projections(&mut self) -> Result<(), StoreError> {
@@ -398,6 +480,11 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     if version < 4 {
         let tx = conn.transaction()?;
         tx.execute_batch(SCHEMA_V4)?;
+        tx.commit()?;
+    }
+    if version < 5 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V5)?;
         tx.commit()?;
     }
     Ok(())
@@ -536,6 +623,10 @@ fn kind(ev: &OwnerEvent) -> &'static str {
         OwnerEvent::StationChanged { .. } => "StationChanged",
         OwnerEvent::BranchPushed(_) => "BranchPushed",
     }
+}
+
+fn seq_value(seq: u64) -> i64 {
+    i64::try_from(seq).unwrap_or(i64::MAX)
 }
 
 fn ts_text(at: Ts) -> String {

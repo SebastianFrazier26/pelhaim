@@ -2,6 +2,9 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use pelhaim_core::review::{
+    BranchScope, DiffLine, Hunk, LineKind, ReviewBrief, ReviewFile, ReviewKey, StationReview,
+};
 use pelhaim_core::{
     AlertId, AssignTarget, Check, Choice, Decision, DecisionId, Origin, OwnerEvent, Plan, PlanId,
     PlanStatus, PlanStep, PushedHead, RefSnapshot, RestoredPlan, RestoredState, RestoredStation,
@@ -27,6 +30,7 @@ fn decision(id: i64, alert: &str) -> Decision {
         source_alert: Some(AlertId(alert.into())),
         written_to_md: false,
         project_name: None,
+        plan_step: None,
     }
 }
 
@@ -337,7 +341,7 @@ fn reopening_db_keeps_data_and_schema_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let kinds: Vec<String> = conn
         .prepare("SELECT kind FROM events ORDER BY id")
         .unwrap()
@@ -541,7 +545,7 @@ fn changed(plan: u32, s: &RestoredStation) -> OwnerEvent {
 }
 
 #[test]
-fn v1_database_migrates_to_v4() {
+fn v1_database_migrates_to_v5() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
@@ -550,7 +554,7 @@ fn v1_database_migrates_to_v4() {
         seed_v1_rows(&conn);
     }
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 4);
+    assert_eq!(user_version(&path), 5);
     let restored = s.load().unwrap();
     assert_eq!(
         restored.decisions,
@@ -573,7 +577,7 @@ fn v1_database_migrates_to_v4() {
 }
 
 #[test]
-fn v2_database_migrates_to_v4() {
+fn v2_database_migrates_to_v5() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
@@ -593,7 +597,7 @@ fn v2_database_migrates_to_v4() {
         }
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 4);
+    assert_eq!(user_version(&path), 5);
     let restored = s.load().unwrap();
     assert_eq!(
         restored.timings,
@@ -778,7 +782,7 @@ fn every_upgrade_keeps_its_own_backup_of_the_old_schema() {
     let bak = pelhaim_store::backup_path(&path, 2);
     assert_eq!(bak, dir.path().join("pelhaim.db.schema2.bak"));
     Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 4);
+    assert_eq!(user_version(&path), 5);
     assert_eq!(user_version(&bak), 2, "the backup is the old schema");
     let n: i64 = Connection::open(&bak)
         .unwrap()
@@ -901,7 +905,7 @@ fn v3_file(path: &Path) -> SavedPlan {
 /// Owner ruling 2026-12-22: the pushed-heads upgrade keeps a backup of the v3 file under a
 /// name of its own, keeps every v3 row, and adds an empty `pushed_heads`.
 #[test]
-fn v3_database_upgrades_to_v4_with_a_backup() {
+fn v3_database_upgrades_with_a_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     let p = v3_file(&path);
@@ -910,7 +914,7 @@ fn v3_database_upgrades_to_v4_with_a_backup() {
     std::fs::write(&first, b"kept").unwrap();
 
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 4);
+    assert_eq!(user_version(&path), 5);
     assert_eq!(std::fs::read(&first).unwrap(), b"kept");
     let bak = dir.path().join("pelhaim.db.schema3.2.bak");
     assert_eq!(user_version(&bak), 3, "the backup is the old schema");
@@ -962,4 +966,215 @@ fn pushed_heads_load_per_plan_and_survive_rebuild() {
         .unwrap();
     s.rebuild_projections().unwrap();
     assert_eq!(s.load().unwrap(), before);
+}
+
+const V4_SQL: &str = "
+CREATE TABLE pushed_heads(plan_id INTEGER NOT NULL, alert_key TEXT NOT NULL, branch TEXT NOT NULL, head TEXT NOT NULL, push_url TEXT NOT NULL, pr_url TEXT NOT NULL, PRIMARY KEY(plan_id, alert_key, branch));
+PRAGMA user_version = 4;
+";
+
+fn v4_file(path: &Path) -> PushedHead {
+    v3_file(path);
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(V4_SQL).unwrap();
+    let h = pushed_head(4, "git:req:4:a:1", "pelhaim/ethica/a-1005", "1111");
+    conn.execute(
+        "INSERT INTO pushed_heads(plan_id, alert_key, branch, head, push_url, pr_url) VALUES (4, ?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![h.alert_key, h.branch, h.head, h.push_url, h.pr_url],
+    )
+    .unwrap();
+    h
+}
+
+fn review(plan: u32, step: &str, seq: u64, head: &str) -> StationReview {
+    StationReview {
+        key: ReviewKey::Planned {
+            plan: PlanId(plan),
+            step: step.into(),
+        },
+        head: head.into(),
+        base: "main".into(),
+        summary: "Parser done".into(),
+        notes: Some("check the error path".into()),
+        started: t(0),
+        closed: Some(t(60)),
+        estimate_secs: Some(3600),
+        files: vec![ReviewFile {
+            path: "src/parse.rs".into(),
+            old_path: None,
+            added: 12,
+            removed: 3,
+            binary: false,
+            hunks: vec![Hunk {
+                header: "@@ -1 +1 @@".into(),
+                old_start: 1,
+                new_start: 1,
+                lines: vec![DiffLine {
+                    kind: LineKind::Add,
+                    text: "fn parse() {}".into(),
+                }],
+            }],
+        }],
+        commits: Vec::new(),
+        checks: Vec::new(),
+        truncated: false,
+        approximate: false,
+        uncommitted: Some(0),
+        capture_seq: seq,
+        max_diff: Some(2 << 20),
+    }
+}
+
+/// M3b: the upgrade keeps a backup of the v4 file and every v4 row, pushed heads included.
+#[test]
+fn v4_database_migrates_to_v5_with_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let h = v4_file(&path);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 5);
+    let bak = dir.path().join("pelhaim.db.schema4.bak");
+    assert_eq!(user_version(&bak), 4, "the backup is the old schema");
+    let restored = s.load().unwrap();
+    assert_eq!(restored.plans[0].pushed, vec![h]);
+    assert!(restored.review_briefs.is_empty());
+}
+
+#[test]
+fn read_only_open_of_v4_needs_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v4_file(&path);
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_read_only(&path).err().expect("refused");
+    assert!(
+        matches!(err, pelhaim_store::StoreError::NeedsUpgrade(4)),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    Store::open(&path).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 6;")
+        .unwrap();
+    assert!(matches!(
+        Store::open(&path).err(),
+        Some(pelhaim_store::StoreError::NewerSchema(6))
+    ));
+}
+
+#[test]
+fn review_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let r = review(3, "a", 1, "abc");
+    s.save_review(&r, t(70)).unwrap();
+    assert_eq!(s.review(PlanId(3), "a").unwrap(), Some(r.clone()));
+    assert_eq!(s.review(PlanId(3), "b").unwrap(), None);
+    let observed = StationReview {
+        key: ReviewKey::Observed {
+            repo_dir: "/r".into(),
+            from: t(0),
+            to: t(1),
+            branch_scope: BranchScope::Head,
+        },
+        ..r
+    };
+    s.save_review(&observed, t(80)).unwrap();
+    assert_eq!(
+        s.review_briefs().unwrap().len(),
+        1,
+        "observed reviews are not saved"
+    );
+}
+
+/// Plan review fix 2: a lower `capture_seq` loses even when it is written later.
+#[test]
+fn older_review_does_not_overwrite_newer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.save_review(&review(3, "a", 2, "two"), t(10)).unwrap();
+    s.save_review(&review(3, "a", 1, "one"), t(20)).unwrap();
+    assert_eq!(s.review(PlanId(3), "a").unwrap().unwrap().head, "two");
+    s.save_review(&review(3, "a", 3, "three"), t(5)).unwrap();
+    assert_eq!(s.review(PlanId(3), "a").unwrap().unwrap().head, "three");
+}
+
+#[test]
+fn briefs_load_without_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.save_review(&review(3, "b", 4, "x"), t(1)).unwrap();
+    s.save_review(&review(3, "a", 2, "y"), t(1)).unwrap();
+    let brief = ReviewBrief {
+        files: 1,
+        added: 12,
+        removed: 3,
+    };
+    let want = vec![
+        (PlanId(3), "a".to_string(), brief, 2),
+        (PlanId(3), "b".to_string(), brief, 4),
+    ];
+    assert_eq!(s.review_briefs().unwrap(), want);
+    assert_eq!(s.load().unwrap().review_briefs, want);
+}
+
+#[test]
+fn review_not_in_events_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nested/data/pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.save_review(&review(3, "a", 1, "abc"), t(1)).unwrap();
+    let n: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM events WHERE payload_json LIKE '%fn parse()%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+    let events: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events, 0);
+}
+
+/// Plan review fix 11: reviews are not derived from `events`, so a rebuild keeps them.
+#[test]
+fn rebuild_keeps_reviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.save_review(&review(3, "a", 1, "abc"), t(1)).unwrap();
+    s.rebuild_projections().unwrap();
+    assert_eq!(s.review_briefs().unwrap().len(), 1);
+    assert!(s.review(PlanId(3), "a").unwrap().is_some());
+}
+
+#[test]
+fn decisions_for_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let with = |id: i64, alert: &str, plan_step: Option<(u32, &str)>| Decision {
+        plan_step: plan_step.map(|(p, st)| (PlanId(p), st.to_string())),
+        ..decision(id, alert)
+    };
+    for d in [
+        with(1, "signoff:1:1", Some((3, "a"))),
+        with(2, "signoff:2:1", Some((3, "b"))),
+        with(3, "signoff:3:1", Some((4, "a"))),
+        with(4, "q:old", None),
+        with(5, "park:1", Some((3, "a"))),
+    ] {
+        s.append(&OwnerEvent::DecisionLogged(d), t(1)).unwrap();
+    }
+    let ids: Vec<i64> = s
+        .decisions_for(PlanId(3), "a")
+        .unwrap()
+        .iter()
+        .map(|d| d.id.0)
+        .collect();
+    assert_eq!(ids, [1, 5]);
+    assert!(s.decisions_for(PlanId(9), "a").unwrap().is_empty());
 }

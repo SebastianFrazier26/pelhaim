@@ -1845,3 +1845,94 @@ fn a_stop_without_a_process_reports_nothing_to_stop() {
     );
     drop(o);
 }
+
+fn capture_job(path: &Path, base: &str, attempt: u32, capture_seq: u64) -> Job {
+    Job::CaptureReview {
+        station: StationId(5),
+        plan: PlanId(2),
+        step: "a".into(),
+        project: "proj".into(),
+        worktree: path.to_path_buf(),
+        base: base.into(),
+        attempt,
+        capture_seq,
+    }
+}
+
+fn prepared(
+    rig: &Rig,
+    o: &mut Orchestrator,
+    rt: &tokio::runtime::Runtime,
+    rx: &mut mpsc::Receiver<Input>,
+) -> PathBuf {
+    o.run(Job::PrepareWorktree(pelhaim_core::WorktreeReq {
+        station: StationId(5),
+        project: "proj".into(),
+        branch: "pelhaim/proj/a-51".into(),
+        path_leaf: "a-51".into(),
+        base: "main".into(),
+        merge: Vec::new(),
+    }));
+    let path = match next(rt, rx) {
+        OrchEvent::WorktreeReady { path, .. } => path,
+        other => panic!("{other:?}"),
+    };
+    std::fs::write(path.join("parse.rs"), "fn parse() {}\n").unwrap();
+    rig.git(&path, &["add", "parse.rs"]);
+    rig.git(&path, &["commit", "-q", "-m", "add the parser"]);
+    std::fs::write(path.join("scratch.txt"), "not committed\n").unwrap();
+    path
+}
+
+/// M3b Task 6: `CaptureReview` reads the step's branch since its base in the worktree.
+#[test]
+fn capture_job_reports_review() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let path = prepared(&rig, &mut o, &rt, &mut rx);
+    o.run(capture_job(&path, "main", 1, 1));
+    match next(&rt, &mut rx) {
+        OrchEvent::ReviewCaptured {
+            station, captured, ..
+        } => {
+            assert_eq!(station, StationId(5));
+            assert_eq!(captured.head, rig.git(&path, &["rev-parse", "HEAD"]));
+            let files: Vec<(&str, u32)> = captured
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), f.added))
+                .collect();
+            assert_eq!(files, [("parse.rs", 1)]);
+            assert_eq!(captured.commits.len(), 1);
+            assert_eq!(captured.commits[0].subject, "add the parser");
+            assert_eq!(captured.uncommitted, Some(1));
+            assert!(!captured.truncated);
+            assert_eq!(captured.max_diff, 2 << 20, "[review].max_diff's default");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    o.run(capture_job(&path, "main --upload-pack=x", 1, 2));
+    match next(&rt, &mut rx) {
+        OrchEvent::ReviewCaptureFailed { capture_seq, .. } => assert_eq!(capture_seq, 2),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn capture_reply_echoes_seq() {
+    let rig = Rig::new();
+    let rt = runtime();
+    let (mut o, mut rx) = rig.orchestrator(&rt);
+    let path = prepared(&rig, &mut o, &rt, &mut rx);
+    o.run(capture_job(&path, "main", 3, 7));
+    match next(&rt, &mut rx) {
+        OrchEvent::ReviewCaptured {
+            attempt,
+            capture_seq,
+            ..
+        } => assert_eq!((attempt, capture_seq), (3, 7)),
+        other => panic!("{other:?}"),
+    }
+}
