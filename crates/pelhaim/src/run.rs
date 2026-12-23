@@ -416,6 +416,7 @@ pub fn scene_dump(snap: &Snapshot, opts: &AppOptions) -> SceneDump {
         now_s: 0.0,
         palette: opts.palette,
         reduced_motion: opts.reduced_motion,
+        review: None,
     });
     let lines = layout
         .lines

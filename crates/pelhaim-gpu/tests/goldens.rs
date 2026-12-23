@@ -5,10 +5,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pelhaim_board::cmdpal::{PaletteState, Stage, TrainAct};
 use pelhaim_board::{
-    CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
-    TextStyle, ViewState, build_scene, palette,
+    CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, ReviewTab,
+    ReviewView, SceneInput, TextStyle, ViewState, build_scene, palette,
 };
-use pelhaim_core::testkit::sample_board;
+use pelhaim_core::review::{BranchScope, LoadedReview, ReviewKey};
+use pelhaim_core::testkit::{review_board, sample_board, sample_review};
 use pelhaim_core::{AlertId, Planning, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
 use pelhaim_gpu::{adapter_info, render_offscreen};
 
@@ -28,6 +29,15 @@ fn gpu() -> MutexGuard<'static, ()> {
 }
 
 fn render_scene(snap: &Snapshot, view: &ViewState, now_s: f64) -> Vec<u8> {
+    render_review(snap, view, now_s, None)
+}
+
+fn render_review(
+    snap: &Snapshot,
+    view: &ViewState,
+    now_s: f64,
+    review: Option<&LoadedReview>,
+) -> Vec<u8> {
     let scene = build_scene(&SceneInput {
         snap,
         view,
@@ -35,6 +45,7 @@ fn render_scene(snap: &Snapshot, view: &ViewState, now_s: f64) -> Vec<u8> {
         now_s,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review,
     });
     let bg = palette(PaletteKind::Matte).bg;
     render_offscreen(&scene.list, W, H, 1.0, bg).expect("offscreen render")
@@ -467,4 +478,82 @@ fn text_under_popup_is_hidden() {
     region_is(&px, 400, [10, 10, 390, 30], bg).expect_err("text right of the popup is drawn");
     region_is(&px, 400, [100, 100, 400, 140], bg).expect("text past its clip is cut");
     region_is(&px, 400, [10, 110, 100, 130], bg).expect_err("text inside its clip is drawn");
+}
+
+fn review_view(station: pelhaim_core::StationId, tab: ReviewTab) -> ViewState {
+    ViewState {
+        review: Some(ReviewView {
+            station,
+            tab,
+            file: 0,
+            scroll: 0,
+            restore: None,
+        }),
+        ..ViewState::default()
+    }
+}
+
+fn planned_review(snap: &Snapshot, station: pelhaim_core::StationId) -> LoadedReview {
+    let (plan, step) = snap.stations[&station].plan.clone().expect("planned");
+    let mut decision = snap.decisions_recent.first().cloned();
+    if let Some(d) = decision.as_mut() {
+        d.plan_step = Some((plan, step.clone()));
+    }
+    LoadedReview {
+        review: sample_review(plan, &step, 1),
+        decisions: decision.into_iter().collect(),
+    }
+}
+
+/// M3b: the review modal on a stop awaiting sign-off, Summary tab, with its sign-off buttons.
+#[test]
+fn review_summary_golden() {
+    let _gpu = gpu();
+    let (e, _, c, _) = review_board();
+    let snap = e.snapshot();
+    let l = planned_review(&snap, c);
+    let px = render_review(&snap, &review_view(c, ReviewTab::Summary), 0.0, Some(&l));
+    check_golden("review_summary", &px);
+}
+
+#[test]
+fn review_changes_golden() {
+    let _gpu = gpu();
+    let (e, _, c, _) = review_board();
+    let snap = e.snapshot();
+    let mut l = planned_review(&snap, c);
+    l.review.uncommitted = Some(2);
+    let px = render_review(&snap, &review_view(c, ReviewTab::Changes), 0.0, Some(&l));
+    check_golden("review_changes", &px);
+}
+
+/// An observed stop's History: its commits under the spec's approximate label, no diff.
+#[test]
+fn review_history_observed_golden() {
+    let _gpu = gpu();
+    let snap = sample_board();
+    let st = snap
+        .stations
+        .values()
+        .find(|s| s.plan.is_none() && pelhaim_board::reviewable(&snap, s.id))
+        .expect("a closed observed stop")
+        .id;
+    let mut review = sample_review(pelhaim_core::PlanId(0), "", 0);
+    review.key = ReviewKey::Observed {
+        repo_dir: "/work/ethica".into(),
+        from: review.started,
+        to: review.closed.expect("closed"),
+        branch_scope: BranchScope::Head,
+    };
+    review.approximate = true;
+    review.files.clear();
+    review.checks.clear();
+    review.summary.clear();
+    review.notes = None;
+    let l = LoadedReview {
+        review,
+        decisions: Vec::new(),
+    };
+    let px = render_review(&snap, &review_view(st, ReviewTab::History), 0.0, Some(&l));
+    check_golden("review_history_observed", &px);
 }

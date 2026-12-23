@@ -33,6 +33,7 @@ fn scene(snap: &Snapshot, view: &ViewState) -> Scene {
         now_s: 0.0,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review: None,
     })
 }
 
@@ -393,6 +394,7 @@ fn popup_background_click_is_swallowed() {
             now_s: 0.0,
             palette: PaletteKind::Matte,
             reduced_motion: false,
+            review: None,
         },
         &layout(&snap, &view),
     )
@@ -1014,6 +1016,7 @@ fn row_rect(view: &ViewState, snap: &Snapshot, prefix: &str) -> R {
         now_s: 0.0,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review: None,
     };
     let p = popup::plan(&inp, &layout(snap, view)).unwrap();
     let i = p
@@ -1271,6 +1274,7 @@ fn reject_with_note_sends_text() {
         now_s: 0.0,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review: None,
     };
     let p = popup::plan(&inp, &layout(&snap, &view)).unwrap();
     assert!(

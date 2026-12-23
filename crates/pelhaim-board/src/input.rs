@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pelhaim_core::review::LoadedReview;
 use pelhaim_core::{
     Alert, AlertId, AlertKind, AlertState, Answer, Choice, Command, LineKey, Origin, Snapshot,
-    TrainId, TrainState, format_train_number,
+    StationId, StationStatus, TrainId, TrainState, format_train_number,
 };
 
 use crate::cards::{CardRow, Mark};
@@ -49,6 +50,56 @@ pub struct ViewState {
     /// The console takes a goal for this project, picked in the palette.
     pub plan_for: Option<String>,
     pub cmd_palette: Option<crate::cmdpal::PaletteState>,
+    /// M3b: the open review modal.
+    pub review: Option<ReviewView>,
+}
+
+/// Spec §8.1's tabs, in its order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReviewTab {
+    Summary,
+    Changes,
+    History,
+    Checks,
+    Decisions,
+}
+
+impl ReviewTab {
+    pub const ALL: [ReviewTab; 5] = [
+        ReviewTab::Summary,
+        ReviewTab::Changes,
+        ReviewTab::History,
+        ReviewTab::Checks,
+        ReviewTab::Decisions,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReviewTab::Summary => "Summary",
+            ReviewTab::Changes => "Changes",
+            ReviewTab::History => "History",
+            ReviewTab::Checks => "Checks",
+            ReviewTab::Decisions => "Decisions",
+        }
+    }
+
+    fn step(self, back: bool) -> ReviewTab {
+        let n = Self::ALL.len();
+        let i = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReviewView {
+    pub station: StationId,
+    pub tab: ReviewTab,
+    /// The selected file in Changes.
+    pub file: usize,
+    /// First content row shown.
+    pub scroll: usize,
+    /// The selection when the modal opened, restored when it closes.
+    pub restore: Option<TrainId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,6 +159,7 @@ impl Default for ViewState {
             compose: None,
             plan_for: None,
             cmd_palette: None,
+            review: None,
         }
     }
 }
@@ -308,6 +360,7 @@ pub fn on_input(
             vec![]
         }
         UiInput::Key(k, m) if view.console_focused => console_key(view, snap, layout, k, m),
+        UiInput::Key(k, m) if view.review.is_some() => review_key(view, snap, k, m),
         UiInput::Key(k, m) => board_key(view, snap, layout, viewport, now_s, k, m),
         UiInput::Text(s) => {
             if view.console_focused {
@@ -335,6 +388,14 @@ pub fn on_input(
                 vec![UiAction::Redraw]
             }
         }
+        UiInput::Scroll { dy, .. } if view.review.is_some() => {
+            let rows = (-dy / REVIEW_SCROLL_PX).round() as isize;
+            if let Some(rv) = view.review.as_mut() {
+                rv.scroll = (rv.scroll as isize + rows).max(0) as usize;
+            }
+            vec![]
+        }
+        UiInput::Drag { .. } | UiInput::Zoom { .. } if view.review.is_some() => vec![],
         UiInput::Scroll { dy, .. } if view.radio_log_open && view.hover == Some(Hit::RadioLog) => {
             log_scroll(view, (dy / 11.0).round() as isize);
             vec![]
@@ -822,6 +883,16 @@ fn board_key(
             _ => {}
         }
     }
+    if !m.cmd
+        && view.inset.is_none()
+        && matches!(k, UiKey::Char('r' | 'R'))
+        && let Some(sel) = view.selected
+    {
+        if let Some(st) = newest_reviewable(snap, sel) {
+            open_stop_review(view, snap, st);
+        }
+        return vec![];
+    }
     match k {
         UiKey::Char('=' | '+') if m.cmd => view.zoom_at(KEY_ZOOM, centre),
         UiKey::Char('-') if m.cmd => view.zoom_at(1.0 / KEY_ZOOM, centre),
@@ -1191,8 +1262,30 @@ fn click(
                 | InsetAction::OpenWorktree => inset_act(view, snap, a, false),
             }
         }
-        // A planned station is hit-testable and named, but has no action of its own yet.
-        Hit::Blocker | Hit::Station(_) => vec![],
+        // M3b: a stop with something to review opens it; the others have no action yet.
+        Hit::Station(st) => {
+            open_stop_review(view, snap, st);
+            vec![]
+        }
+        Hit::ReviewTab(tab) => {
+            if let Some(rv) = view.review.as_mut() {
+                rv.tab = tab;
+                rv.scroll = 0;
+            }
+            vec![]
+        }
+        Hit::ReviewRow(i) => {
+            if let Some(rv) = view.review.as_mut() {
+                rv.file = i;
+                rv.scroll = 0;
+            }
+            vec![]
+        }
+        Hit::ReviewClose => {
+            close_review(view);
+            vec![]
+        }
+        Hit::Blocker => vec![],
     }
 }
 
@@ -1202,6 +1295,12 @@ fn alert_click(
     id: AlertId,
     button: AlertButton,
 ) -> Vec<UiAction> {
+    // The review modal shows its station's sign-off buttons without the popup open; they
+    // act exactly as the popup's, so the popup becomes that alert's first.
+    if view.review.is_some() && view.popup.as_ref().is_none_or(|p| p.alert != id) {
+        view.popup = Some(PopupState::new(id.clone()));
+        view.shown.insert(id.clone());
+    }
     let Some(ps) = view.popup.as_mut().filter(|p| p.alert == id) else {
         return vec![];
     };
@@ -1231,6 +1330,12 @@ fn alert_click(
             }
         }
         AlertButton::Close | AlertButton::NotNow => close_popup(view, snap),
+        AlertButton::OpenReview => {
+            if let Some(AlertKind::Signoff { station, .. }) = find(snap, &id).map(|a| &a.kind) {
+                open_stop_review(view, snap, *station);
+            }
+            vec![]
+        }
         AlertButton::Edit
         | AlertButton::Field
         | AlertButton::RetryStation
@@ -1335,4 +1440,171 @@ fn inset_act(view: &ViewState, snap: &Snapshot, act: InsetAction, force: bool) -
         _ => return vec![],
     };
     vec![UiAction::Command(c)]
+}
+
+/// Wheel pixels per review row.
+const REVIEW_SCROLL_PX: f32 = 18.0;
+pub const REVIEW_PAGE: usize = 20;
+
+/// A stop with something to review (spec §8.1): a planned one once it is checking, awaiting
+/// sign-off or done; an observed one once it has a window (it closed, or a later stop began).
+pub fn reviewable(snap: &Snapshot, station: StationId) -> bool {
+    let Some(st) = snap.stations.get(&station) else {
+        return false;
+    };
+    match st.plan {
+        Some(_) => matches!(
+            st.status,
+            StationStatus::Checking | StationStatus::AwaitingSignoff | StationStatus::Done
+        ),
+        None => pelhaim_core::review::observed_window(snap, station).is_some(),
+    }
+}
+
+/// The reviewable stops of `station`'s line (every track on it), oldest first.
+pub fn line_reviewables(snap: &Snapshot, line: &LineKey) -> Vec<StationId> {
+    let mut out: Vec<(pelhaim_core::Ts, StationId)> = snap
+        .tracks
+        .values()
+        .filter(|t| &t.line == line)
+        .flat_map(|t| t.stations.iter().copied())
+        .filter(|id| reviewable(snap, *id))
+        .filter_map(|id| snap.stations.get(&id).map(|s| (s.started, id)))
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, id)| id).collect()
+}
+
+fn station_line(snap: &Snapshot, station: StationId) -> Option<&LineKey> {
+    let st = snap.stations.get(&station)?;
+    snap.tracks.get(&st.track).map(|t| &t.line)
+}
+
+/// Answer 1(a): `R` opens the selected train's line's newest reviewable stop.
+fn newest_reviewable(snap: &Snapshot, train: TrainId) -> Option<StationId> {
+    let t = snap.trains.get(&train)?;
+    let line = &snap.tracks.get(&t.track)?.line;
+    line_reviewables(snap, line).last().copied()
+}
+
+pub fn open_stop_review(view: &mut ViewState, snap: &Snapshot, station: StationId) {
+    if !reviewable(snap, station) {
+        return;
+    }
+    let restore = match &view.review {
+        Some(rv) => rv.restore,
+        None => view.selected,
+    };
+    view.review = Some(ReviewView {
+        station,
+        tab: ReviewTab::Summary,
+        file: 0,
+        scroll: 0,
+        restore,
+    });
+    view.cmd_palette = None;
+    view.console_focused = false;
+}
+
+fn close_review(view: &mut ViewState) {
+    if let Some(rv) = view.review.take() {
+        view.selected = rv.restore;
+    }
+}
+
+/// The sign-off alert for the modal's station, while its buttons would act.
+pub fn review_signoff(snap: &Snapshot, station: StationId) -> Option<&Alert> {
+    snap.alerts.iter().find(|a| {
+        a.is_open()
+            && matches!(a.kind, AlertKind::Signoff { station: s, .. } if s == station)
+            && popup::buttons(snap, a)
+                .iter()
+                .any(|b| b.enabled && b.button == AlertButton::Option(0))
+    })
+}
+
+fn review_key(view: &mut ViewState, snap: &Snapshot, k: UiKey, m: Mods) -> Vec<UiAction> {
+    let Some(rv) = view.review.as_mut() else {
+        return vec![];
+    };
+    match k {
+        _ if m.cmd => {}
+        UiKey::Esc => close_review(view),
+        UiKey::Left => {
+            rv.tab = rv.tab.step(true);
+            rv.scroll = 0;
+        }
+        UiKey::Right => {
+            rv.tab = rv.tab.step(false);
+            rv.scroll = 0;
+        }
+        UiKey::Tab => {
+            rv.tab = rv.tab.step(m.shift);
+            rv.scroll = 0;
+        }
+        UiKey::Up if rv.tab == ReviewTab::Changes => {
+            rv.file = rv.file.saturating_sub(1);
+            rv.scroll = 0;
+        }
+        UiKey::Down if rv.tab == ReviewTab::Changes => {
+            rv.file += 1;
+            rv.scroll = 0;
+        }
+        UiKey::PageUp => rv.scroll = rv.scroll.saturating_sub(REVIEW_PAGE),
+        UiKey::PageDown => rv.scroll += REVIEW_PAGE,
+        UiKey::Char(c @ ('[' | ']')) => {
+            let station = rv.station;
+            if let Some(line) = station_line(snap, station) {
+                let list = line_reviewables(snap, line);
+                if let Some(i) = list.iter().position(|s| *s == station) {
+                    let j = if c == '[' {
+                        i.checked_sub(1)
+                    } else {
+                        Some(i + 1)
+                    };
+                    if let Some(&next) = j.and_then(|j| list.get(j)) {
+                        open_stop_review(view, snap, next);
+                    }
+                }
+            }
+        }
+        // Answer 2(a): the sign-off popup's own buttons; `R` here is Reject, never Retry.
+        UiKey::Char(c @ ('1' | 'r' | 'R')) => {
+            if let Some(a) = review_signoff(snap, rv.station) {
+                let button = if c == '1' {
+                    AlertButton::Option(0)
+                } else {
+                    AlertButton::Field
+                };
+                let id = a.id.clone();
+                return alert_click(view, snap, id, button);
+            }
+        }
+        _ => {}
+    }
+    vec![]
+}
+
+/// Keeps the modal's file and scroll inside the loaded review; called each frame before the
+/// scene is built, since input has no review to measure against.
+pub fn clamp_review(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    loaded: Option<&LoadedReview>,
+    viewport_w: f32,
+) {
+    let Some(rv) = view.review.as_mut() else {
+        return;
+    };
+    if !reviewable(snap, rv.station) {
+        close_review(view);
+        return;
+    }
+    let Some(l) = loaded else {
+        return;
+    };
+    rv.file = rv.file.min(l.review.files.len().saturating_sub(1));
+    let width = crate::scene::review::scroll_chars(viewport_w, rv.tab);
+    let rows = crate::scene::review::content_rows(snap, rv, l, width).len();
+    rv.scroll = rv.scroll.min(rows.saturating_sub(1));
 }

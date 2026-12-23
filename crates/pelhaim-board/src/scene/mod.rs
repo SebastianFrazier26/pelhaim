@@ -5,6 +5,7 @@ pub mod inset;
 pub mod lamp;
 pub mod lines;
 pub mod popup;
+pub mod review;
 mod tags;
 pub mod tray;
 
@@ -42,6 +43,8 @@ pub struct SceneInput<'a> {
     pub now_s: f64,
     pub palette: PaletteKind,
     pub reduced_motion: bool,
+    /// The backend's cached review for `view.review`'s station; `None` while it loads.
+    pub review: Option<&'a pelhaim_core::review::LoadedReview>,
 }
 
 #[derive(Default, Clone, PartialEq, Debug)]
@@ -66,7 +69,7 @@ impl Scene {
 pub enum Hit {
     /// A line train's tag, by its lead session's train.
     Train(TrainId),
-    /// A planned station's mark.
+    /// A station's mark: every planned one, and an observed one (M3b, its review).
     Station(StationId),
     Alert {
         id: AlertId,
@@ -82,6 +85,10 @@ pub enum Hit {
     PaletteRow(usize),
     /// A popup's or the inset's background: swallows the click so it cannot reach the board.
     Blocker,
+    ReviewTab(crate::input::ReviewTab),
+    /// A file in the review's Changes list, by index.
+    ReviewRow(usize),
+    ReviewClose,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -100,6 +107,8 @@ pub enum AlertButton {
     RetryStation,
     /// A failed fill of pull requests or refs check: `Command::RetryJob`.
     RetryJob,
+    /// Sign-off `[V] View review` (proposal): the review modal on the alert's station.
+    OpenReview,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,6 +154,9 @@ pub fn build_overlays(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     console::draw(out, inp);
     inset::draw(out, inp, layout);
     popup::draw(out, inp, layout);
+    if let Some(rv) = &inp.view.review {
+        review::build_review(out, inp, rv, inp.review);
+    }
     cmdpal::draw(out, inp);
     lamp::draw_tooltip(out, inp);
 }

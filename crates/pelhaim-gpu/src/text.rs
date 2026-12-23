@@ -1,3 +1,4 @@
+use glyphon::cosmic_text::{FeatureTag, FontFeatures};
 use glyphon::{
     Attrs, Buffer, Cache, Color, Family, FontSystem, Metrics, PrepareError, RenderError,
     Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Wrap,
@@ -36,9 +37,20 @@ pub fn shape(fs: &mut FontSystem, item: &TextItem) -> Buffer {
     } else {
         Family::SansSerif
     };
+    // A review must show the characters written: JetBrains Mono's ligatures would draw `->`
+    // as an arrow and `!=` as `≠`.
+    let mut plain = FontFeatures::new();
+    for tag in [
+        FeatureTag::STANDARD_LIGATURES,
+        FeatureTag::CONTEXTUAL_LIGATURES,
+        FeatureTag::CONTEXTUAL_ALTERNATES,
+        FeatureTag::DISCRETIONARY_LIGATURES,
+    ] {
+        plain.disable(tag);
+    }
     buf.set_text(
         &item.text,
-        &Attrs::new().family(family),
+        &Attrs::new().family(family).font_features(plain),
         Shaping::Advanced,
         None,
     );

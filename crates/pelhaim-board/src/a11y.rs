@@ -3,7 +3,7 @@ use pelhaim_core::{
     TrainState, format_train_number, sanitize_line, title_from_prompt, truncate_chars,
 };
 
-use crate::input::ViewState;
+use crate::input::{ReviewTab, ReviewView, ViewState, review_signoff};
 use crate::scene::inset;
 use crate::scene::lines::{StationKind, station_clock, station_kind};
 use crate::scene::popup::{self, pick_projects};
@@ -11,6 +11,7 @@ use crate::scene::{AlertButton, InsetAction};
 use crate::scene::{
     LineTrain, agents_words, line_stops, line_trains, state_text, state_words, train_line,
 };
+use pelhaim_core::review::LoadedReview;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct A11yNode {
@@ -31,6 +32,8 @@ pub enum A11yRole {
     Checkbox,
     Button,
     TextInput,
+    /// Read-only text: a review's rows.
+    Text,
 }
 
 pub const WINDOW_ID: &str = "window";
@@ -125,6 +128,15 @@ pub fn station_name(snap: &Snapshot, st: &Station, is_next: bool) -> String {
 
 /// The window node first; every other node is reachable from it through `children`.
 pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
+    a11y_tree_with(snap, view, None)
+}
+
+/// As `a11y_tree`, with the open review modal's loaded review (its files and rows).
+pub fn a11y_tree_with(
+    snap: &Snapshot,
+    view: &ViewState,
+    review: Option<&LoadedReview>,
+) -> Vec<A11yNode> {
     let node = |id: String, role, name: String, children| A11yNode {
         id,
         role,
@@ -322,6 +334,10 @@ pub fn a11y_tree(snap: &Snapshot, view: &ViewState) -> Vec<A11yNode> {
         inset_nodes(snap, st.train, view, &mut top, &mut out);
     }
 
+    if let Some(rv) = &view.review {
+        review_nodes(snap, rv, review, &mut top, &mut out);
+    }
+
     top.push(CONSOLE_ID.into());
     out.push(node(
         CONSOLE_ID.into(),
@@ -465,6 +481,99 @@ fn inset_nodes(
             format_train_number(train.number),
             train_line(snap, train)
         ),
+        children: kids,
+    });
+}
+
+/// The review modal as a dialog: its tabs, its sign-off buttons, then the shown tab's
+/// content (the Changes files, or the tab's rows).
+fn review_nodes(
+    snap: &Snapshot,
+    rv: &ReviewView,
+    review: Option<&LoadedReview>,
+    top: &mut Vec<String>,
+    out: &mut Vec<A11yNode>,
+) {
+    use crate::scene::review::{LOADING, brief_text, content_rows, title};
+    let id = format!("review:{}", rv.station.0);
+    let mut kids = Vec::new();
+    let mut push = |kids: &mut Vec<String>, cid: String, role, name: String| {
+        kids.push(cid.clone());
+        out.push(A11yNode {
+            id: cid,
+            role,
+            name,
+            children: vec![],
+        });
+    };
+    for tab in ReviewTab::ALL {
+        let mark = if tab == rv.tab { ", selected" } else { "" };
+        push(
+            &mut kids,
+            format!("{id}:tab:{}", tab.name().to_ascii_lowercase()),
+            A11yRole::Button,
+            format!("{} tab{mark}", tab.name()),
+        );
+    }
+    if let Some(a) = review_signoff(snap, rv.station) {
+        for b in popup::buttons(snap, a).into_iter().filter(|b| {
+            b.enabled && matches!(b.button, AlertButton::Option(0) | AlertButton::Field)
+        }) {
+            push(
+                &mut kids,
+                format!("{id}:{}", b.key.to_ascii_lowercase()),
+                A11yRole::Button,
+                b.label.to_string(),
+            );
+        }
+    }
+    match review {
+        None => push(
+            &mut kids,
+            format!("{id}:loading"),
+            A11yRole::Text,
+            LOADING.into(),
+        ),
+        Some(l) => {
+            if rv.tab == ReviewTab::Changes {
+                if !l.review.files.is_empty() {
+                    push(
+                        &mut kids,
+                        format!("{id}:brief"),
+                        A11yRole::Text,
+                        brief_text(&l.review.brief()),
+                    );
+                }
+                for (i, f) in l.review.files.iter().enumerate() {
+                    let counts = if f.binary {
+                        "binary".to_string()
+                    } else {
+                        format!("{} added, {} removed", f.added, f.removed)
+                    };
+                    let mark = if i == rv.file { ", selected" } else { "" };
+                    push(
+                        &mut kids,
+                        format!("{id}:file:{i}"),
+                        A11yRole::Checkbox,
+                        format!("{}, {counts}{mark}", sanitize_line(&f.path)),
+                    );
+                }
+            } else {
+                for (i, r) in content_rows(snap, rv, l, 120)
+                    .into_iter()
+                    .filter(|r| !r.text.is_empty())
+                    .enumerate()
+                {
+                    push(&mut kids, format!("{id}:row:{i}"), A11yRole::Text, r.text);
+                }
+            }
+        }
+    }
+    top.push(id.clone());
+    out.push(A11yNode {
+        id,
+        role: A11yRole::Dialog,
+        name: title(snap, rv.station),
         children: kids,
     });
 }

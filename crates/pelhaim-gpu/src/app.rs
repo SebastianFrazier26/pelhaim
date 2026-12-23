@@ -5,7 +5,8 @@ use anyhow::Context;
 use pelhaim_board::scene::{TRACK_PITCH, block_state, inset};
 use pelhaim_board::{
     A11yNode, BlockState, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction, UiInput,
-    ViewState, a11y_tree, board_layout, build_board, build_overlays, on_input, palette, sync,
+    ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review, on_input,
+    palette, sync,
 };
 use pelhaim_core::review::LoadedReview;
 use pelhaim_core::{Snapshot, StationId};
@@ -92,6 +93,7 @@ pub fn frame_scene(
     viewport: (f32, f32),
     now_s: f64,
     opts: &AppOptions,
+    review: Option<&LoadedReview>,
 ) -> (Scene, Layout) {
     let input = |snap| SceneInput {
         snap,
@@ -100,6 +102,7 @@ pub fn frame_scene(
         now_s,
         palette: opts.palette,
         reduced_motion: opts.reduced_motion,
+        review,
     };
     let board_snap = view.frozen.as_deref().unwrap_or(live);
     let mut out = Scene::default();
@@ -209,6 +212,7 @@ struct Frame {
     layout: Layout,
     live: Arc<Snapshot>,
     viewport: (f32, f32),
+    review: Option<Arc<LoadedReview>>,
 }
 
 struct App {
@@ -254,12 +258,25 @@ impl App {
         let (_, viewport) = self.viewport()?;
         let live = self.backend.snapshot();
         sync(&mut self.view, &live);
-        let (scene, layout) = frame_scene(&live, &self.view, viewport, self.now_s(), &self.opts);
+        let review = self.view.review.as_ref().and_then(|rv| {
+            self.backend.request_review(rv.station);
+            self.backend.review(rv.station)
+        });
+        clamp_review(&mut self.view, &live, review.as_deref(), viewport.0);
+        let (scene, layout) = frame_scene(
+            &live,
+            &self.view,
+            viewport,
+            self.now_s(),
+            &self.opts,
+            review.as_deref(),
+        );
         self.frame = Some(Frame {
             scene,
             layout,
             live,
             viewport,
+            review,
         });
         self.frame.as_ref()
     }
@@ -364,7 +381,7 @@ impl App {
             g.surface.configure(&g.device, &g.config);
         }
 
-        let nodes = a11y_tree(&f.live, &self.view);
+        let nodes = a11y_tree_with(&f.live, &self.view, f.review.as_deref());
         let focus = focus_id(&self.view, &nodes);
         if self
             .a11y_last
@@ -625,7 +642,7 @@ mod tests {
         let snap = sample_board();
         let view = ViewState::default();
         let opts = AppOptions::default();
-        let (scene, _) = frame_scene(&snap, &view, VP, 0.0, &opts);
+        let (scene, _) = frame_scene(&snap, &view, VP, 0.0, &opts, None);
         let want = build_scene(&SceneInput {
             snap: &snap,
             view: &view,
@@ -633,6 +650,7 @@ mod tests {
             now_s: 0.0,
             palette: opts.palette,
             reduced_motion: opts.reduced_motion,
+            review: None,
         });
         assert_eq!(scene, want);
     }
@@ -654,8 +672,8 @@ mod tests {
             ..ViewState::default()
         };
         let opts = AppOptions::default();
-        let (paused, _) = frame_scene(&live, &view, VP, 0.0, &opts);
-        let (unpaused, _) = frame_scene(&live, &ViewState::default(), VP, 0.0, &opts);
+        let (paused, _) = frame_scene(&live, &view, VP, 0.0, &opts, None);
+        let (unpaused, _) = frame_scene(&live, &ViewState::default(), VP, 0.0, &opts, None);
         assert!(paused.hits.iter().any(|(_, h)| *h == Hit::Train(gone)));
         assert!(train_hits(&paused) > train_hits(&unpaused));
     }

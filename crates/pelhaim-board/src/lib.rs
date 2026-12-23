@@ -11,13 +11,14 @@ pub mod scene;
 pub mod textinput;
 pub mod view;
 
-pub use a11y::{A11yNode, A11yRole, a11y_tree};
+pub use a11y::{A11yNode, A11yRole, a11y_tree, a11y_tree_with};
 pub use cards::{CardRow, Mark, parse_cards};
 pub use color::{Rgba, oklab_l, oklab_mute};
 pub use console_cmd::{ConsoleCmd, parse_console};
 pub use display::{DisplayList, MONO_ADVANCE, P, Prim, R, TEXT_LINE, TextStyle};
 pub use input::{
-    Compose, InsetState, Mods, PopupState, UiAction, UiInput, UiKey, ViewState, on_input, sync,
+    Compose, InsetState, Mods, PopupState, ReviewTab, ReviewView, UiAction, UiInput, UiKey,
+    ViewState, clamp_review, on_input, open_stop_review, reviewable, sync,
 };
 pub use palette::{
     BlockState, LineColor, Palette, PaletteKind, assign_line_colors, block_color, line_color,

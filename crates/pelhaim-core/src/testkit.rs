@@ -637,3 +637,76 @@ pub fn sample_review(
         capture_seq: seq,
     }
 }
+
+/// M3b: `proj` with plan4 approved, `a` Done at 10:00 and `c` (security) awaiting sign-off
+/// since 10:30; `b` is Active. Returns the engine and the ids of `a`, `c` and the sign-off.
+pub fn review_board() -> (Engine, StationId, StationId, crate::ids::AlertId) {
+    use crate::engine::Answer;
+    use crate::model::{AlertKind, Origin};
+    let at = |hms: &str| ts(&format!("2026-11-23T{hms}Z"));
+    let mut e = Engine::new(launch_cfg(&["proj"]), RestoredState::default());
+    tick(&mut e, at("09:00:00"));
+    let fx = e.apply(Input::Command(crate::engine::Command::PlanGoal {
+        project: "proj".into(),
+        goal: "Ship the parser".into(),
+        at: at("09:00:00"),
+    }));
+    let req = fx
+        .iter()
+        .find_map(|f| match f {
+            Effect::Job(Job::Plan(r)) => Some(r.id),
+            _ => None,
+        })
+        .expect("a planner job");
+    e.apply(Input::Orch(OrchEvent::PlanDrafted {
+        req,
+        steps: plan4(),
+    }));
+    let alert = |e: &Engine, plan_review: bool| {
+        e.snapshot()
+            .alerts
+            .iter()
+            .find(|a| {
+                a.is_open()
+                    && (plan_review == matches!(a.kind, AlertKind::PlanReview { .. }))
+                    && (plan_review || matches!(a.kind, AlertKind::Signoff { .. }))
+            })
+            .expect("the alert")
+            .id
+            .clone()
+    };
+    let review = alert(&e, true);
+    e.answer(
+        Answer {
+            alert_id: review,
+            choice: crate::Choice::Options(vec![0]),
+            origin: Origin::Local,
+        },
+        at("09:05:00"),
+    );
+    let station = |e: &Engine, step: &str| {
+        e.snapshot()
+            .stations
+            .values()
+            .find(|s| s.plan.as_ref().is_some_and(|(_, id)| id == step))
+            .expect("the step's station")
+            .id
+    };
+    let ready = |e: &mut Engine, step: &str| {
+        let station = station(e, step);
+        e.apply(Input::Orch(OrchEvent::WorktreeReady {
+            station,
+            path: PathBuf::from(format!("/wt/proj/{step}")),
+            refs: crate::orch::RefSnapshot::default(),
+        }));
+    };
+    ready(&mut e, "a");
+    let a = station(&e, "a");
+    finish_station_with(&mut e, a, at("10:00:00"), "Laid the groundwork.");
+    ready(&mut e, "b");
+    ready(&mut e, "c");
+    let c = station(&e, "c");
+    finish_station_with(&mut e, c, at("10:30:00"), "Hardened the input checks.");
+    let signoff = alert(&e, false);
+    (e, a, c, signoff)
+}
