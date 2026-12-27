@@ -1,6 +1,7 @@
 //! M3a: macOS notifications when a train waits on the owner or arrives while pelhaim's
-//! window is not focused or is hidden from view. Text carries train, line and kind only: notifications show on the
-//! lock screen, so question and transcript text stay out (spec 2026-12-21-pelhaim-m3 §7.6).
+//! window is not focused or is hidden from view. Text carries train, line and kind only:
+//! notifications show on the lock screen, so question and transcript text stay out (spec
+//! 2026-12-21-pelhaim-m3 §7.6).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -191,8 +192,8 @@ impl Poster {
     }
 }
 
-/// Logs the first failed post only, so a helper that always fails (notifications blocked,
-/// `osascript` missing) does not fill the log every 5 seconds.
+/// Logs the first failed post only, so a helper that always fails (`osascript` missing)
+/// does not fill the log every 5 seconds.
 #[derive(Default, Debug)]
 pub struct FailureLog {
     logged: bool,
@@ -509,7 +510,7 @@ mod tests {
         let (tx, rx) = watch::channel(Arc::new(base.clone()));
         let attention = Attention::new();
         attention.set_focused(true);
-        let gap = Duration::from_millis(600);
+        let gap = Duration::from_secs(2);
         let task = tokio::spawn(run(
             rx,
             attention.clone(),
@@ -578,7 +579,7 @@ mod tests {
         let (tx, rx) = watch::channel(Arc::new(base.clone()));
         let focused = Attention::new();
         focused.set_focused(true);
-        let gap = Duration::from_millis(600);
+        let gap = Duration::from_secs(2);
         let task = tokio::spawn(run(rx, focused.clone(), Poster { program: Some(bin) }, gap));
         let settle = || tokio::time::sleep(Duration::from_millis(100));
         settle().await;

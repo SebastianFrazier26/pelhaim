@@ -25,7 +25,8 @@ pub trait UiBackend: Send + 'static {
     fn snapshot(&self) -> Arc<Snapshot>;
     fn perform(&self, a: UiAction);
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>);
-    /// Whether the board window has keyboard focus; notifications post only without it.
+    /// Whether the board window has keyboard focus; notifications post unless it is focused
+    /// and visible.
     fn set_focused(&self, _focused: bool) {}
     /// Whether the window is hidden from view (screen locked, display asleep, covered);
     /// notifications post while it is, even with focus.

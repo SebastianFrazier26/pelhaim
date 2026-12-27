@@ -218,7 +218,7 @@ impl Backend {
         }
     }
 
-    /// Shared with the notifier, which posts only while this is false.
+    /// Shared with the notifier, which posts unless the window is focused and visible.
     pub fn attention(&self) -> Arc<crate::notify::Attention> {
         self.attention.clone()
     }
