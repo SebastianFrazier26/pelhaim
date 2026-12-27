@@ -210,7 +210,7 @@ impl Backend {
         Backend {
             handle,
             rt,
-            focused: Arc::new(AtomicBool::new(true)),
+            focused: crate::notify::focus_flag(),
             reviews: Arc::new(Reviews {
                 src,
                 cache: Mutex::new(Cache::default()),

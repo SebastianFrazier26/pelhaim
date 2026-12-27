@@ -74,7 +74,9 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
     }
     for st in next.stations.values() {
         // Shared with the board's arrival card, so both agree on what an arrival is.
-        if !pelhaim_core::review::is_arrival(prev, next, st.id) {
+        if !pelhaim_core::review::is_arrival(prev, next, st.id)
+            || !pelhaim_core::review::closed_recently(next, st.id)
+        {
             continue;
         }
         let Some(t) = next.trains.values().find(|t| t.track == st.track) else {
@@ -111,6 +113,22 @@ pub fn argv(title: &str, body: &str) -> Vec<String> {
     v
 }
 
+/// The notifier's focus flag before the window reports any focus: unfocused, so a board
+/// with no window yet (or one that never becomes key) still notifies.
+pub fn focus_flag() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+/// Why a notification was not posted. Kinds only: the helper's output and the body (about
+/// the owner's trains) are never logged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PostError {
+    Spawn(std::io::ErrorKind),
+    Wait(std::io::ErrorKind),
+    Exit(Option<i32>),
+    TimedOut,
+}
+
 /// Where notifications go: `osascript` on macOS, nowhere elsewhere; tests point it at a
 /// recorder.
 #[derive(Clone, Debug)]
@@ -125,26 +143,43 @@ impl Poster {
         }
     }
 
-    pub async fn post(&self, body: &str) {
+    pub async fn post(&self, body: &str) -> Result<(), PostError> {
         let Some(program) = &self.program else {
-            return;
+            return Ok(());
         };
-        let child = tokio::process::Command::new(program)
+        let mut child = tokio::process::Command::new(program)
             .args(argv(TITLE, body))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
-            .spawn();
-        match child {
-            Ok(mut c) => {
-                if tokio::time::timeout(SPAWN_LIMIT, c.wait()).await.is_err() {
-                    tracing::warn!("notification helper ran over its time limit; killed");
-                }
-            }
-            // The error only: the body is about the owner's trains.
-            Err(e) => tracing::warn!(error = %e, "posting a notification failed"),
+            .spawn()
+            .map_err(|e| PostError::Spawn(e.kind()))?;
+        match tokio::time::timeout(SPAWN_LIMIT, child.wait()).await {
+            Err(_) => Err(PostError::TimedOut),
+            Ok(Err(e)) => Err(PostError::Wait(e.kind())),
+            Ok(Ok(st)) if !st.success() => Err(PostError::Exit(st.code())),
+            Ok(Ok(_)) => Ok(()),
         }
+    }
+}
+
+/// Logs the first failed post only, so a helper that always fails (notifications blocked,
+/// `osascript` missing) does not fill the log every 5 seconds.
+#[derive(Default, Debug)]
+pub struct FailureLog {
+    logged: bool,
+}
+
+impl FailureLog {
+    /// Whether this failure was logged.
+    pub fn note(&mut self, e: PostError) -> bool {
+        if self.logged {
+            return false;
+        }
+        self.logged = true;
+        tracing::warn!(kind = ?e, "posting a notification failed; later failures are not logged");
+        true
     }
 }
 
@@ -158,6 +193,7 @@ pub async fn run(
     let mut prev = rx.borrow_and_update().clone();
     let mut pending: Vec<String> = Vec::new();
     let mut last: Option<tokio::time::Instant> = None;
+    let mut failures = FailureLog::default();
     loop {
         let wait = match (pending.is_empty(), last) {
             (false, Some(l)) => Some(l + gap),
@@ -185,7 +221,9 @@ pub async fn run(
             continue;
         }
         if let Some(b) = body(&pending) {
-            poster.post(&b).await;
+            if let Err(e) = poster.post(&b).await {
+                failures.note(e);
+            }
             pending.clear();
             last = Some(tokio::time::Instant::now());
         }
@@ -290,6 +328,38 @@ mod tests {
         );
     }
 
+    /// Owner ruling B (2026-12-27): a stop that closed over `CATCHUP_GRACE` before the
+    /// snapshot clock is a catch-up replay, as for the arrival card.
+    #[test]
+    fn replayed_arrivals_are_not_announced_and_fresh_ones_are() {
+        use pelhaim_core::review::CATCHUP_GRACE;
+        let prev = sample_board();
+        let t = prev.trains[&T].track;
+        let id = prev
+            .stations
+            .values()
+            .find(|s| s.track == t && s.status == StationStatus::Active)
+            .expect("train 7's open stop")
+            .id;
+        let announced = |age: chrono::TimeDelta| {
+            let mut next = prev.clone();
+            let now = next.now;
+            let st = next.stations.get_mut(&id).unwrap();
+            st.status = StationStatus::AwaitingSignoff;
+            st.closed = Some(now - age);
+            notices(&prev, &next)
+                .iter()
+                .any(|s| s.contains(" arrived: "))
+        };
+        assert!(announced(chrono::TimeDelta::zero()), "fresh");
+        assert!(announced(CATCHUP_GRACE), "at the boundary");
+        assert!(
+            !announced(CATCHUP_GRACE + chrono::TimeDelta::seconds(1)),
+            "just past it"
+        );
+        assert!(!announced(chrono::TimeDelta::hours(3)), "replayed");
+    }
+
     #[test]
     fn trains_new_in_this_snapshot_are_not_announced() {
         let mut prev = sample_board();
@@ -351,6 +421,97 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         calls(log)
+    }
+
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_helper_is_an_error_kind_and_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Poster {
+            program: Some(script(dir.path(), "osascript", "exit 3")),
+        };
+        assert_eq!(fail.post("x").await, Err(PostError::Exit(Some(3))));
+        let missing = Poster {
+            program: Some(dir.path().join("absent")),
+        };
+        assert_eq!(
+            missing.post("x").await,
+            Err(PostError::Spawn(std::io::ErrorKind::NotFound))
+        );
+        let ok = Poster {
+            program: Some(script(dir.path(), "ok", "exit 0")),
+        };
+        assert_eq!(ok.post("x").await, Ok(()));
+        assert_eq!(Poster { program: None }.post("x").await, Ok(()));
+        let mut log = FailureLog::default();
+        assert!(log.note(PostError::Exit(Some(3))));
+        assert!(!log.note(PostError::Exit(Some(3))));
+        assert!(!log.note(PostError::TimedOut));
+    }
+
+    /// The flag the backend hands the notifier starts unfocused: before the window exists,
+    /// or if it never becomes key, the board still notifies.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_board_whose_window_never_reported_focus_notifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let focused = focus_flag();
+        assert!(!focused.load(Ordering::Relaxed));
+        let task = tokio::spawn(run(rx, focused, Poster { program: Some(bin) }, MIN_GAP));
+        // Let `run` take its first snapshot before the change it should see.
+        tokio::task::yield_now().await;
+        tx.send(Arc::new(waiting(base))).unwrap();
+        assert_eq!(
+            calls_reach(&log, 1).await,
+            ["1423 SAFEASCENT: waiting on you (Question)"]
+        );
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    /// Losing focus (another app frontmost, minimised, hidden, another Space: winit sends
+    /// `Focused(false)` for each) turns posting on; regaining it drops what was held back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn focus_lost_posts_and_focus_regained_drops_the_held_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        let _ = std::process::Command::new(&bin).status();
+        std::fs::remove_file(&log).unwrap();
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let focused = Arc::new(AtomicBool::new(true));
+        let gap = Duration::from_millis(600);
+        let task = tokio::spawn(run(rx, focused.clone(), Poster { program: Some(bin) }, gap));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+
+        focused.store(false, Ordering::Relaxed);
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        assert_eq!(calls_reach(&log, 1).await.len(), 1, "unfocused: posted");
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        focused.store(true, Ordering::Relaxed);
+        tokio::time::sleep(gap * 2).await;
+        assert_eq!(
+            calls(&log).len(),
+            1,
+            "the owner looked before the gap passed"
+        );
+        drop(tx);
+        task.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

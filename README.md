@@ -131,7 +131,12 @@ palette = "matte"          # matte | film | high_contrast
 motion = "full"            # full | reduced
 max_stations = 5           # stations shown per line (1–20)
 auto_projects = true       # place untagged sessions by their repo; draw lines for unknown repos and tags
+
+[notify]
+enabled = true             # macOS notifications whenever pelhaim's window is not the focused window
 ```
+
+Notifications are posted by running `/usr/bin/osascript` (`display notification`), which macOS is expected to attribute to Script Editor (not yet checked on a real Mac): allow notifications for Script Editor (or whichever app the first prompt names) in System Settings → Notifications, or none show (a failed post is logged once, without its text). A stop that closed over 60 s before pelhaim saw it (a startup catch-up replay) is not announced.
 
 Launch keys (all optional; the values shown are the defaults unless marked):
 
