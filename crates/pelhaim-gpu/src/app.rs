@@ -1,17 +1,19 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use pelhaim_board::scene::{TRACK_PITCH, block_state, inset};
 use pelhaim_board::{
     A11yNode, BlockState, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction, UiInput,
-    ViewState, a11y_tree, board_layout, build_board, build_overlays, on_input, palette, sync,
+    ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
+    next_arrival_expiry, on_input, palette, sync, sync_arrivals,
 };
-use pelhaim_core::Snapshot;
+use pelhaim_core::review::{LoadedReview, ReviewStatus};
+use pelhaim_core::{Snapshot, StationId};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
@@ -25,6 +27,13 @@ pub trait UiBackend: Send + 'static {
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>);
     /// Whether the board window has keyboard focus; notifications post only without it.
     fn set_focused(&self, _focused: bool) {}
+    /// M3b: starts loading a stop's review, if it is not cached or loading. Never blocks;
+    /// the waker fires when it arrives.
+    fn request_review(&self, _station: StationId) {}
+    /// The cached review, or why there is none.
+    fn review(&self, _station: StationId) -> ReviewStatus {
+        ReviewStatus::Loading
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +93,7 @@ pub fn frame_scene(
     viewport: (f32, f32),
     now_s: f64,
     opts: &AppOptions,
+    review: Option<&LoadedReview>,
 ) -> (Scene, Layout) {
     let input = |snap| SceneInput {
         snap,
@@ -92,6 +102,7 @@ pub fn frame_scene(
         now_s,
         palette: opts.palette,
         reduced_motion: opts.reduced_motion,
+        review,
     };
     let board_snap = view.frozen.as_deref().unwrap_or(live);
     let mut out = Scene::default();
@@ -201,6 +212,7 @@ struct Frame {
     layout: Layout,
     live: Arc<Snapshot>,
     viewport: (f32, f32),
+    review: Option<Arc<LoadedReview>>,
 }
 
 struct App {
@@ -246,12 +258,42 @@ impl App {
         let (_, viewport) = self.viewport()?;
         let live = self.backend.snapshot();
         sync(&mut self.view, &live);
-        let (scene, layout) = frame_scene(&live, &self.view, viewport, self.now_s(), &self.opts);
+        let now_s = self.now_s();
+        let prev = self.frame.as_ref().map(|f| f.live.clone());
+        match &prev {
+            Some(prev) => sync_arrivals(&mut self.view, prev, &live, now_s),
+            None => sync_arrivals(&mut self.view, &live, &live, now_s),
+        }
+        let status = self.view.review.as_ref().map(|rv| {
+            self.backend.request_review(rv.station);
+            self.backend.review(rv.station)
+        });
+        let (review, missing) = match status {
+            Some(ReviewStatus::Ready(r)) => (Some(r), None),
+            Some(ReviewStatus::Missing(m)) => (None, Some(m)),
+            Some(ReviewStatus::Loading) | None => (None, None),
+        };
+        clamp_review(
+            &mut self.view,
+            &live,
+            review.as_deref(),
+            missing,
+            viewport.0,
+        );
+        let (scene, layout) = frame_scene(
+            &live,
+            &self.view,
+            viewport,
+            now_s,
+            &self.opts,
+            review.as_deref(),
+        );
         self.frame = Some(Frame {
             scene,
             layout,
             live,
             viewport,
+            review,
         });
         self.frame.as_ref()
     }
@@ -356,7 +398,7 @@ impl App {
             g.surface.configure(&g.device, &g.config);
         }
 
-        let nodes = a11y_tree(&f.live, &self.view);
+        let nodes = a11y_tree_with(&f.live, &self.view, f.review.as_deref());
         let focus = focus_id(&self.view, &nodes);
         if self
             .a11y_last
@@ -497,7 +539,7 @@ fn gpu(el: &ActiveEventLoop, window: Arc<Window>) -> anyhow::Result<Gpu> {
     }
     config.present_mode = wgpu::PresentMode::AutoVsync;
     surface.configure(&device, &config);
-    let renderer = Renderer::new(&device, view_format);
+    let renderer = Renderer::new(&device, &queue, view_format, true);
     Ok(Gpu {
         surface,
         device,
@@ -516,6 +558,20 @@ impl ApplicationHandler<AppEvent> for App {
         if let Err(e) = self.open(el) {
             self.error = Some(e);
             el.exit();
+        }
+    }
+
+    /// An arrival card must go after 5 s even when nothing animates (`motion = "reduced"`).
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        el.set_control_flow(match next_arrival_expiry(&self.view) {
+            Some(t) => ControlFlow::WaitUntil(self.start + Duration::from_secs_f64(t.max(0.0))),
+            None => ControlFlow::Wait,
+        });
+    }
+
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.request_redraw();
         }
     }
 
@@ -617,7 +673,7 @@ mod tests {
         let snap = sample_board();
         let view = ViewState::default();
         let opts = AppOptions::default();
-        let (scene, _) = frame_scene(&snap, &view, VP, 0.0, &opts);
+        let (scene, _) = frame_scene(&snap, &view, VP, 0.0, &opts, None);
         let want = build_scene(&SceneInput {
             snap: &snap,
             view: &view,
@@ -625,6 +681,7 @@ mod tests {
             now_s: 0.0,
             palette: opts.palette,
             reduced_motion: opts.reduced_motion,
+            review: None,
         });
         assert_eq!(scene, want);
     }
@@ -646,8 +703,8 @@ mod tests {
             ..ViewState::default()
         };
         let opts = AppOptions::default();
-        let (paused, _) = frame_scene(&live, &view, VP, 0.0, &opts);
-        let (unpaused, _) = frame_scene(&live, &ViewState::default(), VP, 0.0, &opts);
+        let (paused, _) = frame_scene(&live, &view, VP, 0.0, &opts, None);
+        let (unpaused, _) = frame_scene(&live, &ViewState::default(), VP, 0.0, &opts, None);
         assert!(paused.hits.iter().any(|(_, h)| *h == Hit::Train(gone)));
         assert!(train_hits(&paused) > train_hits(&unpaused));
     }

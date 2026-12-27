@@ -34,6 +34,18 @@ expression: "(cr, lines, hits)"
     h: 463.5,
   ), "Blocker"),
   (R(
+    x: 409.03,
+    y: 434.4,
+    w: 31.2,
+    h: 31.2,
+  ), "Station(StationId(10))"),
+  (R(
+    x: 412.34,
+    y: 616.8,
+    w: 31.2,
+    h: 31.2,
+  ), "Station(StationId(1))"),
+  (R(
     x: 1205.5,
     y: 238.5,
     w: 18.0,

@@ -194,6 +194,18 @@ mod tests {
         }
     }
 
+    /// M3b: the arrival card's `+12 −3` uses a real minus, as wide as the plus's bar.
+    #[test]
+    fn glyph_minus_present_both_cuts() {
+        for cut in [Cut::C5x7, Cut::C7x9] {
+            let minus = glyph(cut, '\u{2212}').expect("U+2212");
+            assert_ne!(Some(minus), glyph(cut, '-'), "{cut:?}: not the hyphen");
+            let bar = glyph(cut, '+').unwrap().iter().copied().max().unwrap();
+            assert!(minus.contains(&bar), "{cut:?}: the plus's bar");
+            assert_eq!(minus.iter().filter(|r| **r != 0).count(), 1);
+        }
+    }
+
     #[test]
     fn metrics_follow_cell_size() {
         assert_eq!(advance(Cut::C5x7, 1.0), 6.0);

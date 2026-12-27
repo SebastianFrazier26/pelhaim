@@ -92,7 +92,7 @@ Both open the board. `--estimate` uses the marker syntax (`45m`, `2h30m`); witho
 
 Every answered question, sign-off, plan approval and pull-request approval is logged as a decision. From the inset you can take an agent over in a terminal (`T`: the terminal resumes the same session and pelhaim stops driving it), stop it (`S`), retry a failed station (`R`) or open its worktree (`O`).
 
-**Git.** pelhaim never merges, never commits to or merges into the project's `base_branch`, never pushes it, and never runs `gh pr merge`. When every step of a chain is done, pelhaim fills in the pull requests (commits, diffstat) and raises one approval for the stack. Only after you approve does it run `git push` for those branches and `gh pr create`, each pull request based on its predecessor's branch; a stack whose base branch has no pull request yet waits for it. Nothing retries on its own: a failed push puts the approval back in the tray. Worktrees and branches are never removed.
+**Git.** pelhaim never merges, never commits to or merges into the project's `base_branch`, never pushes it, and never runs `gh pr merge`. When every step of a chain is done, pelhaim fills in the pull requests (commits, diffstat) and raises one approval for the stack. Only after you approve does it run `git push` for those branches and `gh pr create`, each pull request based on its predecessor's branch; a stack whose base branch has no pull request yet waits for it. Nothing retries on its own: a failed push puts the approval back in the tray. Branches are never removed. Worktrees are kept unless `[git] remove_worktrees = true`: then a Done station's worktree is removed once pelhaim runs no process in it, it was never taken over in a terminal, no step that depends on it still waits for its own worktree, and its review is captured (or the capture failed). Removal is never forced, so a worktree with uncommitted changes stays.
 
 ## Config
 
@@ -173,10 +173,31 @@ destructive = "allow"            # example: loosening outside_worktree, secrets 
 [git]
 branch_prefix = "pelhaim/"
 # worktree_root = "~/.local/share/pelhaim/worktrees"
-remove_worktrees = false         # true: remove a Done, signed-off station's worktree once its agent has exited (never forced; the branch is kept)
+remove_worktrees = false         # true: remove a Done, signed-off station's worktree once its agent has exited and its review is captured (never forced; the branch is kept)
+
+[review]
+max_diff = "2MiB"                # a review keeps this much of a stop's diff (B, KiB, MiB, GiB); the rest is cut with a note
 ```
 
 `[direct]` and a `direct` mode are rejected until Direct mode lands in M4. There is no key for any permission-bypass flag.
+
+## Reviewing a stop
+
+When a train reaches a stop, a card shows beside it for 5 s: the stop's title, `+12 −3 in 4 files` for a stop pelhaim launched, and "click to review". Clicking the card or the stop (or `R` with the train selected) opens the review, in normal lettering, above the console. It has five tabs:
+
+- **Summary**: the agent's completion summary and notes, when the stop started and closed, and its estimate.
+- **Changes**: the files the step's branch changed since its base (`base...HEAD`, what a push would send), with `+N −M` each; pick one to see its diff, added lines green and removed lines red, with no syntax colouring. A diff over `[review] max_diff` is cut, with a note; a worktree with uncommitted edits shows `N files changed but not committed` (counted, not diffed).
+- **History**: the branch's commits since the base, newest first (at most 200, proposal).
+- **Checks**: each check's command, result and output tail.
+- **Decisions**: the decisions logged for that step (decisions logged before this version are not linked).
+
+While the stop awaits your sign-off, the review shows the popup's `[1] Sign off` and `[R] Reject with note`, and the sign-off popup has `[V] View review`. The review never edits, pushes, merges or opens a pull request.
+
+pelhaim captures a launched stop's review read-only from its worktree each time the stop starts checking, awaits sign-off and is done, and saves it in `pelhaim.db`, so it survives a restart and `[git] remove_worktrees` (a worktree is removed only after its review is captured, or the capture failed). For a session pelhaim did not start, the review lists the commits made during that stop, from one read-only `git log` in the line's project directory (the session's own checkout when it is inside that repository), labelled "approximate: commits made during this stop, not proven to be this agent's", with no diff, summary or checks. It runs only when you open the review, also in `pelhaim observe`.
+
+If there is nothing to show, the review says why instead of loading forever: "No review saved for this stop." for a stop pelhaim launched whose capture failed or has not replied yet, and "Couldn't read this stop's commits." for another stop whose commits could not be read (its line has no `[[project]]` path, or git failed). A failure that may pass (git failed or timed out, or pelhaim was too busy to load the review) is tried again every 5 seconds while the review is open, up to 3 times.
+
+The tab keys, `[V] View review`, the modal's title and its notes and empty-state texts (including the two above) are proposals for the owner to confirm.
 
 ## Install and run
 
@@ -194,7 +215,7 @@ cargo run --release -p pelhaim -- --headless --dump-scene out.json   # catch up 
 
 Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`, and for launch `worktrees/`, `plans/` (plan files for editing), `launch/` (each train's MCP config and schema file) and `terminal/` (take-over and editor scripts).
 
-This build stores plans, stations and pushed branch heads at database schema 4. Its first run backs up and migrates the database; an older pelhaim (schema 3 or earlier), such as a previously installed app, then refuses to open it.
+This build stores plans, stations, pushed branch heads and station reviews at database schema 5. Its first run backs up the database (`pelhaim.db.schema4.bak`, or the next free name) and migrates it; an older pelhaim (schema 4 or earlier), such as a previously installed app, then refuses to open it.
 
 Run the tests with `cargo test --workspace`.
 
@@ -228,11 +249,18 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | `⌘↑` | Toggle the radio log. |
 | `/` | Focus the console: `/goto <train>`, `/decisions`, `/decisions export`, `/mode`, `/plan <project> <goal>`, `@<train> <text>` (send to a launched agent), `/help`. |
 | `T` / `S` / `R` / `O` in the inset | For a launched agent: take over in a terminal (`Shift-T` forces it mid-turn), stop, retry the station, open the worktree in a terminal. |
+| Click a stop, or its arrival card | Review it (a stop pelhaim launched once it is checking, awaits sign-off or is done; any other stop once it has closed). |
+| `R` (train selected, no inset) | Review the newest reviewable stop on that train's line. |
+| `←` / `→`, `Tab` in a review | Switch tabs (proposal). |
+| `↑` / `↓`, `PgUp` / `PgDn` in a review | Pick a file in Changes; scroll. |
+| `[` / `]` in a review | Previous / next reviewable stop on the line. |
+| `1` / `R` in a review | While the stop awaits sign-off: sign off, or reject with a note typed in the console. |
+| `V` in a sign-off popup | Open the stop's review (`[V] View review`, proposal). |
 
 ## Guarantees
 
 - **Read-only observe.** pelhaim only opens session files under `~/.claude` and `~/.codex` for reading. It never writes, renames, creates or deletes anything there, and never types into or signals a session it did not start. You answer observed sessions' questions in their own terminal.
-- **Privacy.** No transcript text is copied to disk or logged: the database holds your assignments, dismissals, decisions, and approved plans with their stations, and the log holds ids, counts and states. There is no telemetry. pelhaim itself reaches the network only through `git push` and `gh pr create` after you approve a pull request, and through doctor's `gh auth status` and `codex doctor`; the agents it launches reach their own services, as they do when you run them.
+- **Privacy.** No transcript text is logged, and none is copied to disk except review records: the database holds your assignments, dismissals, decisions, approved plans with their stations, and, for each stop pelhaim launched, its review (the agent's completion summary and notes, the diff, commit subjects and commit author names of its branch, and its check output tails). Those copy code and agent text into `pelhaim.db` (0600, in a 0700 folder), which a backup such as Time Machine includes. The log holds ids, counts and states. There is no telemetry. pelhaim itself reaches the network only through `git push` and `gh pr create` after you approve a pull request, and through doctor's `gh auth status` and `codex doctor`; the agents it launches reach their own services, as they do when you run them.
 - **No permission bypass.** pelhaim never passes `--dangerously-skip-permissions`, `bypassPermissions` or `--dangerously-bypass-approvals-and-sandbox`, and has no config key for them.
 - **Claude auto mode is an accepted risk** (owner decision 2026-11-24, spec §10.1 R17). Launched Claude agents run with `--permission-mode auto` by default. Auto mode does **not** ask before network reads (for example `curl` of a web page), writes outside the agent's worktree, or `git remote add`. So for Claude, `network = "ask"` and `outside_worktree = "ask"` are **not enforced**: those actions happen without an alert. `git push`, `git merge`, `gh pr …` (which includes `gh pr merge`) and `gh api` stay hard-denied to the agent, and pelhaim pushes and opens pull requests only after you approve the alert. Codex agents run in Codex's workspace-write sandbox, which keeps network off unless `network = "allow"`. `pelhaim doctor` prints this note on every run.
 - **Decision log.** In observe mode `DECISION-LOG.md` is written only when you click `[Log decision]`, by inserting one entry (atomic rename, previous version kept as `DECISION-LOG.md.pelhaim-bak`). In launch mode the decisions pelhaim records itself (plan approvals, answered questions, sign-offs, pull-request approvals, parked defaults, and your confirmation or override of a parked default, as a new dated entry that leaves the parked one as it was) are also inserted as soon as they are recorded, the same way, with no click (owner decision 2026-12-20), unless `[decision_log].write = "off"`.
@@ -243,4 +271,4 @@ While any observed train is working, pelhaim holds the Mac awake with `/usr/bin/
 
 ## License
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. The bundled JetBrains Mono font (`assets/font/jetbrains-mono/`) is under the SIL Open Font License 1.1 (`assets/font/jetbrains-mono/OFL.txt`); the macOS app bundle carries a copy in `Contents/Resources/`.

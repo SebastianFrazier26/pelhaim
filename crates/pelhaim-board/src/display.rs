@@ -25,11 +25,62 @@ impl R {
 
 #[derive(Clone, PartialEq, Debug, Serialize)]
 pub enum Prim {
-    Rect { r: R, color: Rgba, aa: bool },
-    Seg { a: P, b: P, width: f32, color: Rgba },
-    Tri { p: [P; 3], color: Rgba },
+    Rect {
+        r: R,
+        color: Rgba,
+        aa: bool,
+    },
+    Seg {
+        a: P,
+        b: P,
+        width: f32,
+        color: Rgba,
+    },
+    Tri {
+        p: [P; 3],
+        color: Rgba,
+    },
     Clip(R),
     Unclip,
+    /// Normal lettering (spec §4): one line from the top-left of `r`, clipped to `r`.
+    Text {
+        r: R,
+        text: String,
+        style: TextStyle,
+    },
+}
+
+/// The board lays text out with a fixed advance (`MONO_ADVANCE` × size), so scrolling and
+/// clipping need no shaping here; the GPU crate checks it against the bundled font.
+pub const MONO_ADVANCE: f32 = 0.6;
+/// Line height as a multiple of the size.
+pub const TEXT_LINE: f32 = 1.3;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextStyle {
+    pub size: f32,
+    pub color: Rgba,
+    pub mono: bool,
+}
+
+impl TextStyle {
+    pub fn advance(&self) -> f32 {
+        self.size * MONO_ADVANCE
+    }
+
+    pub fn line_height(&self) -> f32 {
+        self.size * TEXT_LINE
+    }
+}
+
+impl Serialize for TextStyle {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut st = s.serialize_struct("TextStyle", 3)?;
+        st.serialize_field("size", &r2(self.size))?;
+        st.serialize_field("color", &self.color)?;
+        st.serialize_field("mono", &self.mono)?;
+        st.end()
+    }
 }
 
 #[derive(Default, Serialize, Clone, PartialEq, Debug)]
@@ -82,6 +133,32 @@ mod tests {
         })
         .unwrap();
         assert_eq!(j, "{\"x\":0.01,\"y\":-3.15,\"w\":10.0,\"h\":8.0}");
+    }
+
+    #[test]
+    fn text_prim_serializes_rounded() {
+        let p = Prim::Text {
+            r: R {
+                x: 1.004,
+                y: 2.0,
+                w: 30.0,
+                h: 13.0,
+            },
+            text: "+ a".into(),
+            style: TextStyle {
+                size: 10.001,
+                color: Rgba([1, 2, 3, 255]),
+                mono: true,
+            },
+        };
+        let j = serde_json::to_string(&p).unwrap();
+        let c = serde_json::to_string(&Rgba([1, 2, 3, 255])).unwrap();
+        assert_eq!(
+            j,
+            format!(
+                "{{\"Text\":{{\"r\":{{\"x\":1.0,\"y\":2.0,\"w\":30.0,\"h\":13.0}},\"text\":\"+ a\",\"style\":{{\"size\":10.0,\"color\":{c},\"mono\":true}}}}}}"
+            )
+        );
     }
 
     #[test]

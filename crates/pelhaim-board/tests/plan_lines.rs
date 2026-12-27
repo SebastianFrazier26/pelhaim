@@ -76,6 +76,7 @@ fn frame(snap: &Snapshot) {
         now_s: 0.0,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review: None,
     };
     let scene = build_scene(&inp);
     let layout = board_layout(snap, 1600.0);

@@ -28,6 +28,7 @@ fn input<'a>(snap: &'a Snapshot, view: &'a ViewState) -> SceneInput<'a> {
         now_s: 0.0,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review: None,
     }
 }
 
@@ -583,6 +584,7 @@ fn waiting_pulses_unless_reduced_motion() {
         let list = build_scene(&SceneInput {
             now_s,
             reduced_motion,
+            review: None,
             ..input(&snap, &view)
         })
         .list;

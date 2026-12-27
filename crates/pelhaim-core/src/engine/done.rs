@@ -210,6 +210,8 @@ impl Engine {
         st.asked = checks.clone();
         let attempt = st.attempts;
         let station = st.station.expect("a checked station is on its track");
+        self.request_capture(plan, step);
+        let st = self.step_mut(plan, step);
         let (refs, worktree) = (st.refs.clone(), st.worktree.clone());
         let base = st.req.as_ref().map(|r| r.base.clone()).unwrap_or_default();
         // Without the snapshot taken at WorktreeReady every ref would read as moved.
@@ -361,6 +363,8 @@ impl Engine {
             None => String::new(),
         };
         self.set_status(plan, step, StationStatus::AwaitingSignoff);
+        self.stamp_closed(plan, step, self.now);
+        self.request_capture(plan, step);
         let id = AlertId(format!("signoff:{}:{attempt}", station.0));
         let kind = AlertKind::Signoff {
             station,
@@ -392,6 +396,8 @@ impl Engine {
             .sum();
         let train = st.train;
         self.set_status(plan, step, StationStatus::Done);
+        self.stamp_closed(plan, step, at);
+        self.request_capture(plan, step);
         self.set_agent_state(train, TrainState::Done);
         self.end_process(train);
         if let (Some(h), false) = (estimate, by_owner) {
@@ -402,6 +408,17 @@ impl Engine {
                 actual_secs: actual.clamp(0, i64::from(u32::MAX)) as u32,
             };
             self.record_timing(timing, at);
+        }
+    }
+
+    /// Not while restoring: the close time is not stored, so it stays unknown.
+    fn stamp_closed(&mut self, plan: PlanId, step: &str, at: Ts) {
+        if self.restoring {
+            return;
+        }
+        let sid = self.plans[&plan].steps[step].station;
+        if let Some(s) = sid.and_then(|id| self.stations.get_mut(&id)) {
+            s.closed = Some(at);
         }
     }
 
@@ -464,6 +481,7 @@ impl Engine {
             origin,
             source_alert: Some(alert.clone()),
             at,
+            plan_step: Some((plan, step)),
         };
         self.decide(row, alert);
     }
@@ -888,6 +906,7 @@ impl Engine {
             origin,
             source_alert: Some(alert.clone()),
             at,
+            plan_step: None,
         };
         self.decide(row, alert);
     }
@@ -917,6 +936,7 @@ impl Engine {
             origin,
             source_alert: Some(alert.clone()),
             at,
+            plan_step: None,
         };
         self.effects.push(Effect::Job(Job::PushAndOpenPrs {
             alert: alert.clone(),

@@ -20,6 +20,7 @@ fn scene(snap: &Snapshot, view: &ViewState) -> Scene {
         now_s: 0.0,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review: None,
     })
 }
 

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::{Event, Question, Tool};
 use crate::ids::{AlertId, PlanId, SessionKey, StationId, TrainId};
 use crate::plan::{Plan, PlanStep};
+use crate::review::Captured;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct PlanRequest {
@@ -107,6 +108,18 @@ pub enum Job {
     },
     OpenTerminal {
         cwd: PathBuf,
+    },
+    /// M3b: read the step's branch since `base` in its worktree, read-only. Every job of a
+    /// step carries a higher `capture_seq`, so a late reply never replaces a newer one.
+    CaptureReview {
+        station: StationId,
+        plan: PlanId,
+        step: String,
+        project: String,
+        worktree: PathBuf,
+        base: String,
+        attempt: u32,
+        capture_seq: u64,
     },
 }
 
@@ -235,6 +248,19 @@ pub enum OrchEvent {
         plan: PlanId,
         step: String,
         reason: String,
+    },
+    ReviewCaptured {
+        station: StationId,
+        attempt: u32,
+        capture_seq: u64,
+        captured: Box<Captured>,
+    },
+    /// No alert (as for F39's diffstat): the station simply has no review.
+    ReviewCaptureFailed {
+        station: StationId,
+        attempt: u32,
+        capture_seq: u64,
+        error: String,
     },
     /// After `EndProcess`: pelhaim runs no process for the train any more.
     ProcessEnded {

@@ -49,7 +49,7 @@ pub fn render_offscreen(
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let mut renderer = Renderer::new(&device, FORMAT);
+    let mut renderer = Renderer::new(&device, &queue, FORMAT, false);
     renderer.render(&device, &queue, &view, dl, (w, h), scale, clear);
 
     let row = w * 4;

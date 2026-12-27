@@ -24,13 +24,40 @@ fn eng() -> Engine {
     eng_with(|_| {})
 }
 
+/// Review captures are left out: `engine_review.rs` covers them.
 fn jobs(fx: &[Effect]) -> Vec<Job> {
     fx.iter()
         .filter_map(|f| match f {
+            Effect::Job(Job::CaptureReview { .. }) => None,
             Effect::Job(j) => Some(j.clone()),
             _ => None,
         })
         .collect()
+}
+
+/// Replies to every capture job in `fx`, so the worktree-removal gate opens.
+fn reply_captures(e: &mut Engine, fx: &[Effect]) -> Vec<Effect> {
+    let mut out = Vec::new();
+    for f in fx {
+        if let Effect::Job(Job::CaptureReview {
+            station,
+            attempt,
+            capture_seq,
+            ..
+        }) = f
+        {
+            out.extend(orch(
+                e,
+                OrchEvent::ReviewCaptureFailed {
+                    station: *station,
+                    attempt: *attempt,
+                    capture_seq: *capture_seq,
+                    error: "test".into(),
+                },
+            ));
+        }
+    }
+    out
 }
 
 fn orch(e: &mut Engine, o: OrchEvent) -> Vec<Effect> {
@@ -1476,6 +1503,7 @@ fn done_worktree_removed_after_process_and_dependants() {
     let a_train = agent(&e, "a");
     let fx = finish(&mut e, "a", t("10:00:00"));
     assert!(removals(&fx).is_empty(), "the process still runs");
+    assert!(removals(&reply_captures(&mut e, &fx)).is_empty());
     let fx = orch(&mut e, OrchEvent::ProcessEnded { train: a_train });
     assert!(removals(&fx).is_empty(), "b's worktree is not made yet");
     assert_eq!(status(&e, "b"), StationStatus::Ready);
@@ -1515,7 +1543,8 @@ fn done_worktree_removed_after_process_and_dependants() {
 
     // b: a removal that fails is a Failure, and nothing retries it.
     let b_train = agent(&e, "b");
-    finish(&mut e, "b", t("11:00:00"));
+    let fx = finish(&mut e, "b", t("11:00:00"));
+    reply_captures(&mut e, &fx);
     let fx = orch(&mut e, OrchEvent::ProcessEnded { train: b_train });
     assert_eq!(removals(&fx).len(), 1);
     orch(

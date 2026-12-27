@@ -79,6 +79,7 @@ pub(super) struct StepState {
     pub(super) taken_over: bool,
     /// `[git].remove_worktrees` asked for this worktree's removal; never asked twice a run.
     removal: bool,
+    pub(super) capture: super::review::CaptureState,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -111,6 +112,7 @@ impl StepState {
             untimed: false,
             taken_over: false,
             removal: false,
+            capture: Default::default(),
         }
     }
 
@@ -460,6 +462,17 @@ impl Engine {
             OrchEvent::NothingToStop { train } => self.nothing_to_stop(train),
             OrchEvent::ProcessEnded { train } => self.process_ended(train),
             OrchEvent::WorktreeRemoved { plan, step } => self.worktree_removed(plan, &step),
+            OrchEvent::ReviewCaptured {
+                station,
+                attempt,
+                capture_seq,
+                captured,
+            } => self.review_captured(station, attempt, capture_seq, *captured),
+            OrchEvent::ReviewCaptureFailed {
+                station,
+                capture_seq,
+                ..
+            } => self.review_capture_failed(station, capture_seq),
             OrchEvent::WorktreeRemoveFailed { plan, step, reason } => {
                 self.worktree_remove_failed(plan, &step, &reason)
             }
@@ -606,6 +619,9 @@ impl Engine {
                 eta: None,
                 plan: Some((id, s.id.clone())),
                 releasable: false,
+                closed: None,
+                review: None,
+                review_seq: 0,
             });
             steps.insert(
                 s.id.clone(),
@@ -701,6 +717,7 @@ impl Engine {
                     origin,
                     source_alert: Some(alert.clone()),
                     at,
+                    plan_step: None,
                 };
                 let decision = self.record_decision(row);
                 if let Some(a) = self.alerts.iter_mut().find(|a| &a.id == alert) {
@@ -788,6 +805,7 @@ impl Engine {
             origin: Origin::Local,
             source_alert: None,
             at,
+            plan_step: None,
         });
     }
 
@@ -1278,6 +1296,7 @@ impl Engine {
                 let Some(path) = &st.worktree else { continue };
                 let eligible = st.status == StationStatus::Done
                     && !st.removal
+                    && st.capture.gate_open()
                     && !st.taken_over
                     && st.train.is_none_or(|t| self.process_gone(t));
                 if !eligible {

@@ -7,6 +7,7 @@ use std::time::Duration;
 use pelhaim_adapters::launch::{
     ClaudeLaunch, CodexLaunch, Grace, TrainHandle, spawn_claude, spawn_codex,
 };
+use pelhaim_core::review::Captured;
 use pelhaim_core::{
     AlertId, Input, Job, LaunchSpec, OrchEvent, Plan, PlanId, PlanRequest, PrSpec, SessionKey,
     Signal, Tool, TrainId, WorktreeReq, format_train_number,
@@ -88,7 +89,7 @@ const NOT_ON_PATH: &str = "/pelhaim-not-on-PATH";
 /// A bare name is looked up on the `PATH` of `env` only. Leaving a miss bare would let the
 /// OS find it on the process's real `PATH`: a test rig without a fake `gh` ran the real one
 /// that way (2026-12-17).
-fn resolve_bin(name: &str, env: &dyn Env) -> PathBuf {
+pub(crate) fn resolve_bin(name: &str, env: &dyn Env) -> PathBuf {
     if name.contains('/') {
         return expand_tilde(name, env);
     }
@@ -267,6 +268,7 @@ fn train_of(job: &Job) -> Option<TrainId> {
         | Job::FillPrs { .. }
         | Job::PushAndOpenPrs { .. }
         | Job::RemoveWorktree { .. }
+        | Job::CaptureReview { .. }
         | Job::OpenTerminal { .. } => None,
     }
 }
@@ -298,6 +300,9 @@ fn log_event(e: &OrchEvent) {
         }
         OrchEvent::RefsCheckFailed { station, .. } => {
             tracing::warn!(what = "verify refs", station = station.0, "job failed");
+        }
+        OrchEvent::ReviewCaptureFailed { station, .. } => {
+            tracing::warn!(what = "capture review", station = station.0, "job failed");
         }
         _ => {}
     }
@@ -584,6 +589,45 @@ fn opener(argv: &[String]) -> Result<tokio::process::Child, String> {
 
 async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
     match job {
+        Job::CaptureReview {
+            station,
+            project,
+            worktree,
+            base,
+            attempt,
+            capture_seq,
+            ..
+        } => {
+            let captured = match sh.git(&project) {
+                Ok(git) => git
+                    .capture_review(&worktree, &base, sh.cfg.review.max_diff.0)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Err(why) => Err(why),
+            };
+            let e = match captured {
+                Ok(c) => OrchEvent::ReviewCaptured {
+                    station,
+                    attempt,
+                    capture_seq,
+                    captured: Box::new(Captured {
+                        head: c.head,
+                        files: c.files,
+                        commits: c.commits,
+                        uncommitted: c.uncommitted,
+                        truncated: c.truncated,
+                        max_diff: sh.cfg.review.max_diff.0 as u64,
+                    }),
+                },
+                Err(error) => OrchEvent::ReviewCaptureFailed {
+                    station,
+                    attempt,
+                    capture_seq,
+                    error,
+                },
+            };
+            send(&ev, e).await;
+        }
         Job::Plan(req) => plan(&sh, &ev, req).await,
         Job::PrepareWorktree(req) => {
             let outcome = match sh.git(&req.project) {

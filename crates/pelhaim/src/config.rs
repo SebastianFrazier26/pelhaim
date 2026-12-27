@@ -58,6 +58,7 @@ pub struct Config {
     pub project_overrides: BTreeMap<String, ProjectOverride>,
     pub git: GitCfg,
     pub notify: NotifyCfg,
+    pub review: ReviewCfg,
 }
 
 impl Default for Config {
@@ -76,6 +77,7 @@ impl Default for Config {
             project_overrides: BTreeMap::new(),
             git: GitCfg::default(),
             notify: NotifyCfg::default(),
+            review: ReviewCfg::default(),
         }
     }
 }
@@ -324,6 +326,54 @@ impl Default for NotifyCfg {
     fn default() -> Self {
         Self { enabled: true }
     }
+}
+
+/// M3b: how much of a station's diff a review keeps (`[review] max_diff = "2MiB"`).
+#[derive(Clone, PartialEq, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ReviewCfg {
+    pub max_diff: ByteSize,
+}
+
+impl Default for ReviewCfg {
+    fn default() -> Self {
+        Self {
+            max_diff: ByteSize(2 * 1024 * 1024),
+        }
+    }
+}
+
+/// `<int>B`, `<int>KiB`, `<int>MiB` or `<int>GiB`, above zero.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ByteSize(pub usize);
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_size(&s).map(Self).map_err(serde::de::Error::custom)
+    }
+}
+
+pub fn parse_size(s: &str) -> Result<usize, String> {
+    let bad = || format!("invalid size {s:?}: expected <int>B, <int>KiB, <int>MiB or <int>GiB");
+    let split = s.find(|c: char| !c.is_ascii_digit()).ok_or_else(bad)?;
+    let (num, unit) = s.split_at(split);
+    if num.is_empty() {
+        return Err(bad());
+    }
+    let n: usize = num.parse().map_err(|_| bad())?;
+    let scale: usize = match unit {
+        "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => return Err(bad()),
+    };
+    let bytes = n.checked_mul(scale).ok_or_else(bad)?;
+    if bytes == 0 {
+        return Err(format!("size {s:?} must be above zero"));
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone, PartialEq, Default, Deserialize, Debug)]
@@ -908,6 +958,30 @@ mod tests {
         load_str(toml, MapEnv::new("/tmp/h"))
             .unwrap_err()
             .to_string()
+    }
+
+    #[test]
+    fn review_max_diff_is_a_size_string() {
+        assert_eq!(Config::default().review.max_diff, ByteSize(2 << 20));
+        let l = load_str("[review]\nmax_diff = \"512KiB\"\n", MapEnv::new("/tmp/h")).unwrap();
+        assert_eq!(l.config.review.max_diff, ByteSize(512 << 10));
+        assert_eq!(parse_size("3B"), Ok(3));
+        assert_eq!(parse_size("1GiB"), Ok(1 << 30));
+        for bad in [
+            "",
+            "2",
+            "MiB",
+            "2MB",
+            "2 MiB",
+            "-1MiB",
+            "0B",
+            "1.5MiB",
+            "99999999999999999999GiB",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad:?}");
+        }
+        assert!(load_str("[review]\nmax_diff = 2048\n", MapEnv::new("/tmp/h")).is_err());
+        assert!(load_str("[review]\nmax_lines = \"1KiB\"\n", MapEnv::new("/tmp/h")).is_err());
     }
 
     #[test]

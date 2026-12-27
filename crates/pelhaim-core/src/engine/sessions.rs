@@ -539,6 +539,9 @@ impl Engine {
                 eta,
                 plan: None,
                 releasable: false,
+                closed: None,
+                review: None,
+                review_seq: 0,
             },
         );
         self.tracks
@@ -573,6 +576,7 @@ impl Engine {
         let st = self.stations.get_mut(&sid).expect("station");
         let was_active = st.status == StationStatus::Active;
         st.status = StationStatus::Done;
+        st.closed.get_or_insert(at);
         let (Some(estimate_secs), true) = (st.estimate_secs, was_active) else {
             return;
         };

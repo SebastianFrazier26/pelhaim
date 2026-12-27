@@ -58,6 +58,7 @@ fn role(r: A11yRole) -> Role {
         A11yRole::Checkbox => Role::CheckBox,
         A11yRole::Button => Role::Button,
         A11yRole::TextInput => Role::TextInput,
+        A11yRole::Text => Role::Label,
     }
 }
 

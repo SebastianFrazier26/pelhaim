@@ -648,10 +648,8 @@ fn draw_line(out: &mut Scene, cx: &Ctx, g: &LineGeom, base: Rgba) {
         if kind != StationKind::Observed && conflicted(cx.snap, st.id) {
             cross(out, cx, (sx, sy), p.fail);
         }
-        if kind != StationKind::Observed {
-            out.hits
-                .push((cx.v.rect(pad(m, STATION_HIT_PAD)), Hit::Station(st.id)));
-        }
+        out.hits
+            .push((cx.v.rect(pad(m, STATION_HIT_PAD)), Hit::Station(st.id)));
 
         let (Some((title, arr)), Some((lx, ly, _))) = (
             station_label(cx.snap, g, i),

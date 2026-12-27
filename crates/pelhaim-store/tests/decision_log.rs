@@ -23,6 +23,7 @@ fn decision(id: i64, title: &str, why: &str) -> Decision {
         source_alert: None,
         written_to_md: false,
         project_name: None,
+        plan_step: None,
     }
 }
 

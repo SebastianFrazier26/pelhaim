@@ -5,10 +5,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pelhaim_board::cmdpal::{PaletteState, Stage, TrainAct};
 use pelhaim_board::{
-    CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, SceneInput,
-    ViewState, build_scene, palette,
+    CardRow, Compose, DisplayList, InsetState, Mark, PaletteKind, PopupState, Prim, R, ReviewTab,
+    ReviewView, SceneInput, TextStyle, ViewState, build_scene, palette,
 };
-use pelhaim_core::testkit::sample_board;
+use pelhaim_core::review::{BranchScope, LoadedReview, ReviewKey};
+use pelhaim_core::testkit::{review_board, sample_board, sample_review};
 use pelhaim_core::{AlertId, Planning, QueuedMessage, RuntimeRef, Snapshot, TrainId, TrainState};
 use pelhaim_gpu::{adapter_info, render_offscreen};
 
@@ -28,6 +29,15 @@ fn gpu() -> MutexGuard<'static, ()> {
 }
 
 fn render_scene(snap: &Snapshot, view: &ViewState, now_s: f64) -> Vec<u8> {
+    render_review(snap, view, now_s, None)
+}
+
+fn render_review(
+    snap: &Snapshot,
+    view: &ViewState,
+    now_s: f64,
+    review: Option<&LoadedReview>,
+) -> Vec<u8> {
     let scene = build_scene(&SceneInput {
         snap,
         view,
@@ -35,6 +45,7 @@ fn render_scene(snap: &Snapshot, view: &ViewState, now_s: f64) -> Vec<u8> {
         now_s,
         palette: PaletteKind::Matte,
         reduced_motion: false,
+        review,
     });
     let bg = palette(PaletteKind::Matte).bg;
     render_offscreen(&scene.list, W, H, 1.0, bg).expect("offscreen render")
@@ -349,4 +360,236 @@ fn pr_approval_golden() {
     };
     let px = render_scene(&snap, &view, 0.0);
     check_golden("pr_approval", &px);
+}
+
+fn text_prim(x: f32, y: f32, w: f32, text: &str, color: pelhaim_board::Rgba) -> Prim {
+    Prim::Text {
+        r: R { x, y, w, h: 20.0 },
+        text: text.into(),
+        style: TextStyle {
+            size: 15.0,
+            color,
+            mono: true,
+        },
+    }
+}
+
+/// M3b: normal lettering from the bundled font only (ASCII and Latin-1, since fallback fonts
+/// are live-app only), diff-style `+` / `−` lines, and text cut by a clip.
+#[test]
+fn text_sample_golden() {
+    let _gpu = gpu();
+    let p = palette(PaletteKind::Matte);
+    let mut prims = vec![Prim::Rect {
+        r: R {
+            x: 80.0,
+            y: 80.0,
+            w: 900.0,
+            h: 300.0,
+        },
+        color: p.frame_navy,
+        aa: false,
+    }];
+    let lines = [
+        ("REVIEW 1148 pelhaim · text layer", p.label),
+        (
+            "fn main() { println!(\"hello, {}\", 42); } // ASCII",
+            p.label,
+        ),
+        ("+ added line: the quick brown fox", p.work),
+        ("− removed line: jumps over the lazy dog", p.fail),
+        (
+            "  context: Ça va? Müller, Øresund, señor, naïve façade",
+            p.label,
+        ),
+        ("+12 −3 in 4 files", p.label),
+    ];
+    for (i, (t, c)) in lines.iter().enumerate() {
+        prims.push(text_prim(100.0, 100.0 + i as f32 * 24.0, 860.0, t, *c));
+    }
+    prims.push(Prim::Clip(R {
+        x: 100.0,
+        y: 260.0,
+        w: 200.0,
+        h: 100.0,
+    }));
+    prims.push(text_prim(
+        100.0,
+        260.0,
+        860.0,
+        "this line is cut by its clip at 200 units",
+        p.label,
+    ));
+    prims.push(Prim::Unclip);
+    let dl = DisplayList { prims };
+    let px = render_offscreen(&dl, W, H, 1.0, p.bg).expect("offscreen render");
+    check_golden("text_sample", &px);
+}
+
+fn region_is(px: &[u8], w: u32, r: [u32; 4], want: [u8; 4]) -> Result<(), String> {
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            let i = ((y * w + x) * 4) as usize;
+            let got = &px[i..i + 4];
+            if got.iter().zip(want).any(|(g, w)| g.abs_diff(w) > 1) {
+                return Err(format!("({x},{y}) is {got:02X?}, want {want:02X?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draw order (review focus 5): text drawn before an opaque popup never shows through it,
+/// and text is cut at its clip by glyphon's per-area bounds.
+#[test]
+fn text_under_popup_is_hidden() {
+    let _gpu = gpu();
+    let p = palette(PaletteKind::Matte);
+    let [r, g, b, _] = p.frame_white.0;
+    let white = [r, g, b, 255];
+    let [r, g, b, _] = p.bg.0;
+    let bg = [r, g, b, 255];
+    let line = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM";
+    let dl = DisplayList {
+        prims: vec![
+            text_prim(10.0, 10.0, 380.0, line, p.label),
+            Prim::Rect {
+                r: R {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 60.0,
+                },
+                color: p.frame_white,
+                aa: false,
+            },
+            Prim::Clip(R {
+                x: 0.0,
+                y: 100.0,
+                w: 100.0,
+                h: 40.0,
+            }),
+            text_prim(10.0, 110.0, 380.0, line, p.label),
+            Prim::Unclip,
+        ],
+    };
+    let px = render_offscreen(&dl, 400, 200, 1.0, p.bg).expect("offscreen render");
+    region_is(&px, 400, [0, 0, 200, 60], white).expect("popup covers the text");
+    region_is(&px, 400, [10, 10, 390, 30], bg).expect_err("text right of the popup is drawn");
+    region_is(&px, 400, [100, 100, 400, 140], bg).expect("text past its clip is cut");
+    region_is(&px, 400, [10, 110, 100, 130], bg).expect_err("text inside its clip is drawn");
+}
+
+fn review_view(station: pelhaim_core::StationId, tab: ReviewTab) -> ViewState {
+    ViewState {
+        review: Some(ReviewView {
+            station,
+            tab,
+            file: 0,
+            scroll: 0,
+            restore: None,
+            missing: None,
+        }),
+        ..ViewState::default()
+    }
+}
+
+fn planned_review(snap: &Snapshot, station: pelhaim_core::StationId) -> LoadedReview {
+    let (plan, step) = snap.stations[&station].plan.clone().expect("planned");
+    let mut decision = snap.decisions_recent.first().cloned();
+    if let Some(d) = decision.as_mut() {
+        d.plan_step = Some((plan, step.clone()));
+    }
+    LoadedReview {
+        review: sample_review(plan, &step, 1),
+        decisions: decision.into_iter().collect(),
+    }
+}
+
+/// M3b: the review modal on a stop awaiting sign-off, Summary tab, with its sign-off buttons.
+#[test]
+fn review_summary_golden() {
+    let _gpu = gpu();
+    let (e, _, c, _) = review_board();
+    let snap = e.snapshot();
+    let l = planned_review(&snap, c);
+    let px = render_review(&snap, &review_view(c, ReviewTab::Summary), 0.0, Some(&l));
+    check_golden("review_summary", &px);
+}
+
+#[test]
+fn review_changes_golden() {
+    let _gpu = gpu();
+    let (e, _, c, _) = review_board();
+    let snap = e.snapshot();
+    let mut l = planned_review(&snap, c);
+    l.review.uncommitted = Some(2);
+    let px = render_review(&snap, &review_view(c, ReviewTab::Changes), 0.0, Some(&l));
+    check_golden("review_changes", &px);
+}
+
+/// An observed stop's History: its commits under the spec's approximate label, no diff.
+#[test]
+fn review_history_observed_golden() {
+    let _gpu = gpu();
+    let snap = sample_board();
+    let st = snap
+        .stations
+        .values()
+        .find(|s| s.plan.is_none() && pelhaim_board::reviewable(&snap, s.id))
+        .expect("a closed observed stop")
+        .id;
+    let mut review = sample_review(pelhaim_core::PlanId(0), "", 0);
+    review.key = ReviewKey::Observed {
+        repo_dir: "/work/ethica".into(),
+        from: review.started,
+        to: review.closed.expect("closed"),
+        branch_scope: BranchScope::Head,
+    };
+    review.approximate = true;
+    review.files.clear();
+    review.checks.clear();
+    review.summary.clear();
+    review.notes = None;
+    let l = LoadedReview {
+        review,
+        decisions: Vec::new(),
+    };
+    let px = render_review(&snap, &review_view(st, ReviewTab::History), 0.0, Some(&l));
+    check_golden("review_history_observed", &px);
+}
+
+/// M3b: a planned stop's arrival card, in the pixel font beside the stop.
+#[test]
+fn arrival_card_golden() {
+    let _gpu = gpu();
+    let (mut e, ..) = review_board();
+    let b = e
+        .snapshot()
+        .stations
+        .values()
+        .find(|s| s.plan.as_ref().is_some_and(|(_, id)| id == "b"))
+        .expect("step b")
+        .id;
+    pelhaim_core::testkit::finish_station_with(
+        &mut e,
+        b,
+        pelhaim_core::testkit::ts("2026-11-23T10:45:00Z"),
+        "Parser built.",
+    );
+    let mut snap = e.snapshot();
+    snap.stations.get_mut(&b).expect("b").review = Some(pelhaim_core::review::ReviewBrief {
+        files: 4,
+        added: 12,
+        removed: 3,
+    });
+    let view = ViewState {
+        arrivals: vec![pelhaim_board::ArrivalCard {
+            station: b,
+            at_s: 0.0,
+        }],
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 1.0);
+    check_golden("arrival_card", &px);
 }

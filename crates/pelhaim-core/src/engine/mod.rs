@@ -6,6 +6,7 @@ mod keep_awake;
 mod launched;
 mod owner;
 mod plans;
+mod review;
 mod sessions;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -21,6 +22,7 @@ use crate::model::{
 };
 use crate::orch::{Job, OrchEvent, RefSnapshot};
 use crate::plan::Plan;
+use crate::review::{ReviewBrief, StationReview};
 use crate::snapshot::{LineView, Snapshot};
 
 use alerts::child_active;
@@ -238,6 +240,8 @@ pub enum Effect {
     Alert(AlertEvent),
     KeepAwake(KeepAwakeAction),
     Job(Job),
+    /// M3b: upserted into `station_reviews` when its `capture_seq` is newer.
+    SaveReview(Box<StationReview>),
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -341,6 +345,9 @@ pub struct RestoredState {
     pub timings: Vec<StationTiming>,
     #[serde(default)]
     pub plans: Vec<RestoredPlan>,
+    /// Saved review rows, counts and `capture_seq` only.
+    #[serde(default)]
+    pub review_briefs: Vec<(PlanId, String, ReviewBrief, u64)>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -458,6 +465,8 @@ pub struct Engine {
     /// The last persisted save of each plan and step row; only differences are written (F5).
     saved_plans: BTreeMap<PlanId, SavedPlan>,
     saved_steps: BTreeMap<(PlanId, String), RestoredStation>,
+    /// Set while `new` restores plans: re-entered transitions ask for no review capture.
+    restoring: bool,
 }
 
 const TIMINGS_KEPT: usize = 1000;
@@ -509,8 +518,11 @@ impl Engine {
             last_plan: last_plan.unwrap_or(0),
             saved_plans: BTreeMap::new(),
             saved_steps: BTreeMap::new(),
+            restoring: true,
         };
         e.restore_plans(restored.plans);
+        e.restoring = false;
+        e.restore_reviews(restored.review_briefs);
         e
     }
 
