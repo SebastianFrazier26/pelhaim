@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -30,7 +29,7 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 pub struct Backend {
     handle: EngineHandle,
     rt: tokio::runtime::Handle,
-    focused: Arc<AtomicBool>,
+    attention: Arc<crate::notify::Attention>,
     reviews: Arc<Reviews>,
 }
 
@@ -210,7 +209,7 @@ impl Backend {
         Backend {
             handle,
             rt,
-            focused: crate::notify::focus_flag(),
+            attention: crate::notify::Attention::new(),
             reviews: Arc::new(Reviews {
                 src,
                 cache: Mutex::new(Cache::default()),
@@ -220,8 +219,8 @@ impl Backend {
     }
 
     /// Shared with the notifier, which posts only while this is false.
-    pub fn focus_flag(&self) -> Arc<AtomicBool> {
-        self.focused.clone()
+    pub fn attention(&self) -> Arc<crate::notify::Attention> {
+        self.attention.clone()
     }
 
     fn command(&self, c: Command) {
@@ -341,7 +340,11 @@ impl UiBackend for Backend {
     }
 
     fn set_focused(&self, focused: bool) {
-        self.focused.store(focused, Ordering::Relaxed);
+        self.attention.set_focused(focused);
+    }
+
+    fn set_occluded(&self, occluded: bool) {
+        self.attention.set_occluded(occluded);
     }
 
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>) {

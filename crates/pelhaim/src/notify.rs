@@ -1,5 +1,5 @@
 //! M3a: macOS notifications when a train waits on the owner or arrives while pelhaim's
-//! window is not focused. Text carries train, line and kind only: notifications show on the
+//! window is not focused or is hidden from view. Text carries train, line and kind only: notifications show on the
 //! lock screen, so question and transcript text stay out (spec 2026-12-21-pelhaim-m3 §7.6).
 
 use std::collections::BTreeSet;
@@ -113,10 +113,37 @@ pub fn argv(title: &str, body: &str) -> Vec<String> {
     v
 }
 
-/// The notifier's focus flag before the window reports any focus: unfocused, so a board
-/// with no window yet (or one that never becomes key) still notifies.
-pub fn focus_flag() -> Arc<AtomicBool> {
-    Arc::new(AtomicBool::new(false))
+/// Whether the owner can be looking at the board: its window is the key window and not
+/// occluded (screen locked, display asleep, fully covered). Owner 2026-12-27: notify
+/// whenever they are not.
+#[derive(Debug)]
+pub struct Attention {
+    focused: AtomicBool,
+    occluded: AtomicBool,
+}
+
+impl Attention {
+    /// Starts unfocused, so a board with no window yet (or one that never becomes key)
+    /// notifies. It starts not occluded: winit sends `Occluded` only on a change, so a
+    /// window that opens visible may never report it, and focus alone carries the start.
+    pub fn new() -> Arc<Attention> {
+        Arc::new(Attention {
+            focused: AtomicBool::new(false),
+            occluded: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_focused(&self, f: bool) {
+        self.focused.store(f, Ordering::Relaxed);
+    }
+
+    pub fn set_occluded(&self, o: bool) {
+        self.occluded.store(o, Ordering::Relaxed);
+    }
+
+    pub fn looking(&self) -> bool {
+        self.focused.load(Ordering::Relaxed) && !self.occluded.load(Ordering::Relaxed)
+    }
 }
 
 /// Why a notification was not posted. Kinds only: the helper's output and the body (about
@@ -183,10 +210,10 @@ impl FailureLog {
     }
 }
 
-/// Watches snapshots and posts while `focused` is false, batching to one per `gap`.
+/// Watches snapshots and posts while the owner is not `looking`, batching to one per `gap`.
 pub async fn run(
     mut rx: watch::Receiver<Arc<Snapshot>>,
-    focused: Arc<AtomicBool>,
+    attention: Arc<Attention>,
     poster: Poster,
     gap: Duration,
 ) {
@@ -205,14 +232,14 @@ pub async fn run(
                     return;
                 }
                 let next = rx.borrow_and_update().clone();
-                if !focused.load(Ordering::Relaxed) {
+                if !attention.looking() {
                     pending.extend(notices(&prev, &next));
                 }
                 prev = next;
             }
             () = sleep_until(wait) => {}
         }
-        if focused.load(Ordering::Relaxed) {
+        if attention.looking() {
             pending.clear();
             continue;
         }
@@ -456,7 +483,66 @@ mod tests {
         assert!(!log.note(PostError::TimedOut));
     }
 
-    /// The flag the backend hands the notifier starts unfocused: before the window exists,
+    #[test]
+    fn looking_needs_focus_and_an_unoccluded_window() {
+        let a = Attention::new();
+        assert!(!a.looking(), "starts not looking");
+        a.set_focused(true);
+        assert!(a.looking());
+        a.set_occluded(true);
+        assert!(!a.looking(), "focused but locked, asleep or covered");
+        a.set_focused(false);
+        a.set_occluded(false);
+        assert!(!a.looking());
+    }
+
+    /// A focused window that turns occluded (screen locked, display asleep) posts; turning
+    /// visible again with focus drops what was held back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_focused_but_occluded_window_posts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        let _ = std::process::Command::new(&bin).status();
+        std::fs::remove_file(&log).unwrap();
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let attention = Attention::new();
+        attention.set_focused(true);
+        let gap = Duration::from_millis(600);
+        let task = tokio::spawn(run(
+            rx,
+            attention.clone(),
+            Poster { program: Some(bin) },
+            gap,
+        ));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        assert!(
+            calls(&log).is_empty(),
+            "focused and visible: nothing posted"
+        );
+
+        attention.set_occluded(true);
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        assert_eq!(calls_reach(&log, 1).await.len(), 1, "occluded: posted");
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        attention.set_occluded(false);
+        tokio::time::sleep(gap * 2).await;
+        assert_eq!(calls(&log).len(), 1, "visible again before the gap passed");
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    /// The attention the backend hands the notifier starts unfocused: before the window exists,
     /// or if it never becomes key, the board still notifies.
     #[tokio::test(flavor = "current_thread")]
     async fn a_board_whose_window_never_reported_focus_notifies() {
@@ -465,9 +551,9 @@ mod tests {
         let mut base = sample_board();
         base.trains.get_mut(&T).unwrap().state = TrainState::Working;
         let (tx, rx) = watch::channel(Arc::new(base.clone()));
-        let focused = focus_flag();
-        assert!(!focused.load(Ordering::Relaxed));
-        let task = tokio::spawn(run(rx, focused, Poster { program: Some(bin) }, MIN_GAP));
+        let attention = Attention::new();
+        assert!(!attention.looking());
+        let task = tokio::spawn(run(rx, attention, Poster { program: Some(bin) }, MIN_GAP));
         // Let `run` take its first snapshot before the change it should see.
         tokio::task::yield_now().await;
         tx.send(Arc::new(waiting(base))).unwrap();
@@ -490,20 +576,21 @@ mod tests {
         let mut base = sample_board();
         base.trains.get_mut(&T).unwrap().state = TrainState::Working;
         let (tx, rx) = watch::channel(Arc::new(base.clone()));
-        let focused = Arc::new(AtomicBool::new(true));
+        let focused = Attention::new();
+        focused.set_focused(true);
         let gap = Duration::from_millis(600);
         let task = tokio::spawn(run(rx, focused.clone(), Poster { program: Some(bin) }, gap));
         let settle = || tokio::time::sleep(Duration::from_millis(100));
         settle().await;
 
-        focused.store(false, Ordering::Relaxed);
+        focused.set_focused(false);
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         assert_eq!(calls_reach(&log, 1).await.len(), 1, "unfocused: posted");
         tx.send(Arc::new(base.clone())).unwrap();
         settle().await;
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         settle().await;
-        focused.store(true, Ordering::Relaxed);
+        focused.set_focused(true);
         tokio::time::sleep(gap * 2).await;
         assert_eq!(
             calls(&log).len(),
@@ -524,7 +611,8 @@ mod tests {
         let mut base = sample_board();
         base.trains.get_mut(&T).unwrap().state = TrainState::Working;
         let (tx, rx) = watch::channel(Arc::new(base.clone()));
-        let focused = Arc::new(AtomicBool::new(true));
+        let focused = Attention::new();
+        focused.set_focused(true);
         let poster = Poster { program: Some(bin) };
         let gap = Duration::from_secs(2);
         let task = tokio::spawn(run(rx, focused.clone(), poster, gap));
@@ -537,7 +625,7 @@ mod tests {
         settle().await;
         assert!(calls(&log).is_empty(), "focused: nothing posted");
 
-        focused.store(false, Ordering::Relaxed);
+        focused.set_focused(false);
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         assert_eq!(calls_reach(&log, 1).await, std::slice::from_ref(&want));
 

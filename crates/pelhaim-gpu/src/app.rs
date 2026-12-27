@@ -27,6 +27,9 @@ pub trait UiBackend: Send + 'static {
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>);
     /// Whether the board window has keyboard focus; notifications post only without it.
     fn set_focused(&self, _focused: bool) {}
+    /// Whether the window is hidden from view (screen locked, display asleep, covered);
+    /// notifications post while it is, even with focus.
+    fn set_occluded(&self, _occluded: bool) {}
     /// M3b: starts loading a stop's review, if it is not cached or loading. Never blocks;
     /// the waker fires when it arrives.
     fn request_review(&self, _station: StationId) {}
@@ -589,6 +592,7 @@ impl ApplicationHandler<AppEvent> for App {
         match ev {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Focused(f) => self.backend.set_focused(f),
+            WindowEvent::Occluded(o) => self.backend.set_occluded(o),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.request_redraw()
