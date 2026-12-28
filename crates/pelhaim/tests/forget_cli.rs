@@ -335,3 +335,45 @@ fn forget_keeps_reviews_and_decisions() {
     assert!(s.review(PlanId(4), "a").unwrap().is_some());
     assert_eq!(s.decisions(10).unwrap().len(), 1);
 }
+
+/// Review fix (Open question 2 (a)): an explicit session is tombstoned even when nothing
+/// of it is saved yet.
+#[test]
+fn forget_unsaved_session_still_tombstones() {
+    let rig = Rig::new();
+    rig.saved(&[("claude:A", "ethica", days_ago(10))]);
+    let dry = out(&rig.run(&["--session", "claude:Z", "--dry-run"]));
+    assert!(dry.contains("dry run: nothing was deleted"), "{dry}");
+    assert!(
+        Store::open(&rig.db())
+            .unwrap()
+            .forgotten()
+            .unwrap()
+            .is_empty()
+    );
+    let text = out(&rig.run(&["--session", "claude:Z"]));
+    assert_eq!(
+        text,
+        "claude:Z: nothing saved; it will not be saved from now on\n"
+    );
+    let forgotten = Store::open(&rig.db()).unwrap().forgotten().unwrap();
+    assert!(forgotten.contains(&SessionKey("claude:Z".into())));
+    assert_eq!(rig.keys(), ["claude:A"]);
+}
+
+/// Review fix: the tombstone is written before the file is deleted, so a delete that fails
+/// still leaves the session never saved again.
+#[test]
+fn forget_tombstones_before_deleting() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    rig.saved(&[("claude:A", "ethica", days_ago(10))]);
+    let dir = rig.root().join("ethica");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let o = rig.run(&["--session", "claude:A"]);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!o.status.success(), "the delete failed");
+    assert!(rig.file("ethica", "claude:A").exists());
+    let forgotten = Store::open(&rig.db()).unwrap().forgotten().unwrap();
+    assert!(forgotten.contains(&SessionKey("claude:A".into())));
+}

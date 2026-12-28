@@ -909,10 +909,18 @@ impl Writer {
         {
             keys.push(k.clone());
         }
+        // Tombstones go to the store before any file is deleted: a crash in between must
+        // leave a session unsaved, never deleted but saved again.
+        for key in keys.iter().filter(|k| tombstones(k)) {
+            self.forgotten.insert(key.clone());
+            self.queue_op(ConvIndexOp::Forget(key.clone(), now));
+        }
+        self.flush();
         let mut removed = 0u64;
         for key in keys {
             self.close(&key);
             self.live.clear(&key);
+            self.lost.remove(&key);
             if let Some(row) = self.index.get(&key) {
                 if let Err(e) = remove_file(&self.cfg.root.join(&row.file)) {
                     tracing::warn!(session = key.0.as_str(), kind = %e.kind(), "forget could not delete a file");
@@ -934,11 +942,6 @@ impl Writer {
                 }
                 self.dirty_sources.remove(&s);
                 self.queue_op(ConvIndexOp::SourceExpire(s));
-            }
-            self.lost.remove(&key);
-            if tombstones(&key) {
-                self.forgotten.insert(key.clone());
-                self.queue_op(ConvIndexOp::Forget(key, now));
             }
         }
         tracing::info!(files = removed, "conversations forgotten");

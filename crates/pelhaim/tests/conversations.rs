@@ -1224,3 +1224,27 @@ fn restart_does_not_resave_planner_transcript() {
     assert_eq!(fs::read(&planner_file).unwrap(), before);
     assert!(!rig.file("claude:P1").exists());
 }
+
+/// Review fix: in a running board too, a failed delete leaves the session tombstoned.
+#[test]
+fn writer_forget_tombstones_before_deleting() {
+    let rig = Rig::new();
+    let w = rig.start();
+    w.send(owner("claude:S1", "one"));
+    w.flush();
+    let dir = rig.file("claude:S1").parent().unwrap().to_path_buf();
+    chmod(&dir, 0o500);
+    w.cmd(ConvCmd::Forget(Selector::Session(SessionKey::claude("S1"))));
+    w.flush();
+    chmod(&dir, 0o700);
+    assert!(rig.file("claude:S1").exists(), "the delete failed");
+    assert!(
+        rig.store()
+            .forgotten()
+            .unwrap()
+            .contains(&SessionKey::claude("S1"))
+    );
+    w.send(owner("claude:S1", "two"));
+    w.flush();
+    assert_eq!(line_texts(&rig.file("claude:S1")), ["one"]);
+}

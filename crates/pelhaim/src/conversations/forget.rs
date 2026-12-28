@@ -70,6 +70,7 @@ pub const RUNNING: &str =
     "pelhaim is running: use [Forget] in the train view, or quit pelhaim first";
 pub const NOTHING_SAVED: &str = "nothing saved yet";
 pub const NOTHING_MATCHED: &str = "nothing matched";
+pub const NOTHING_SAVED_NOT_FROM_NOW: &str = "nothing saved; it will not be saved from now on";
 pub const KEPT: &str = "saved reviews and decisions are kept";
 pub const DRY_RUN: &str = "dry run: nothing was deleted";
 
@@ -108,6 +109,21 @@ pub fn run(
         .into_iter()
         .filter(|r| sel.matches(&r.conv, offset))
         .collect();
+    // Open question 2 (a): an explicit session is never saved again, saved or not yet.
+    let unsaved = match sel {
+        Selector::Session(k) if rows.is_empty() && tombstones(k) => Some(k),
+        _ => None,
+    };
+    if let Some(k) = unsaved {
+        if !dry_run {
+            store.forget_key(k, now).map_err(CliError::Store)?;
+        }
+        let mut out = format!("{}: {NOTHING_SAVED_NOT_FROM_NOW}\n", k.0);
+        if dry_run {
+            let _ = writeln!(out, "{DRY_RUN}");
+        }
+        return Ok(out);
+    }
     if rows.is_empty() {
         return Ok(format!("{NOTHING_MATCHED}\n"));
     }
@@ -117,8 +133,7 @@ pub fn run(
     let (mut bytes, mut live) = (0u64, 0usize);
     for r in &rows {
         if !dry_run {
-            remove_file(&root.join(&r.file)).map_err(CliError::Io)?;
-            forget_rows(&mut store, &r.conv.key, now).map_err(CliError::Store)?;
+            forget_rows(&mut store, &root.join(&r.file), &r.conv.key, now)?;
         }
         let _ = writeln!(out, "{}", removed_line(r, offset));
         bytes += r.conv.bytes;
@@ -141,17 +156,24 @@ pub fn run(
     Ok(out)
 }
 
-/// The index row, the session's sources and (except for the console) the tombstone, in
-/// that order after the file is gone.
-pub fn forget_rows(store: &mut Store, key: &SessionKey, at: Ts) -> Result<(), StoreError> {
-    store.conversation_remove(key)?;
-    for s in store.sources()? {
-        if &s.session_key == key {
-            store.source_expire(&s.source)?;
-        }
-    }
+/// The tombstone first (except for the console), then the file, then its index row and
+/// sources: a crash or a failed delete leaves the session unsaved, never deleted and saved
+/// again.
+pub fn forget_rows(
+    store: &mut Store,
+    file: &Path,
+    key: &SessionKey,
+    at: Ts,
+) -> Result<(), CliError> {
     if tombstones(key) {
-        store.forget_key(key, at)?;
+        store.forget_key(key, at).map_err(CliError::Store)?;
+    }
+    remove_file(file).map_err(CliError::Io)?;
+    store.conversation_remove(key).map_err(CliError::Store)?;
+    for s in store.sources().map_err(CliError::Store)? {
+        if &s.session_key == key {
+            store.source_expire(&s.source).map_err(CliError::Store)?;
+        }
     }
     Ok(())
 }
