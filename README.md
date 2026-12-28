@@ -210,6 +210,21 @@ If there is nothing to show, the review says why instead of loading forever: "No
 
 The tab keys, `[V] View review`, the modal's title and its notes and empty-state texts (including the two above) are proposals for the owner to confirm.
 
+## Saved conversations and the train view
+
+pelhaim saves, on this Mac only, every conversation it sees or runs: the trains it launches (their CLI stream as received and the messages you send them), the planner, the Claude Code and Codex sessions it observes (what observe reads from now on, not older transcripts), and the console chat, whose last 500 rows come back in the reply log after a restart under `— earlier session —`. Files live in `<data_dir>/conversations/<project>/<session>.jsonl` (sessions with no line yet in `_unsorted`, the console in `_pelhaim`, one file per month), the folder `0700` and each file `0600`; saving stops with a Failure if either is opened up to others or a symlink appears, until `[R] Retry`. `[conversations]` sets it: `save` (on), `keep_days = 90` and `max_total = "2GiB"` (oldest whole files deleted first, at start-up and hourly), and `redact` (on).
+
+Redaction masks common secret shapes as `[redacted:<kind>]` before anything is written: Anthropic, OpenAI, GitHub, AWS and Slack keys, private key blocks, and `KEY=value` lines whose key ends in `_KEY`, `_TOKEN`, `_SECRET` or contains `PASSWORD`. It cannot catch a password typed as prose, a JWT, a database URL with a password, or a key split across messages. The same masking runs over stop reviews (the ones saved before this version too, once), the schema 5 upgrade backup, and new decision, answer and alert text before it is saved or written to `DECISION-LOG.md`; decisions and log entries written before this version are not rewritten. Masking is one-way. Backups such as Time Machine copy the folder.
+
+Double-click a train (or `Enter` with its inset open, or `[V] Train view` in the inset) to open its train view, full screen:
+
+- **progress**: the line's stops with their start and close times and `ARR`, the agent's checklist (`□` to do, `▸` doing, `✓` done) and its current tool call; click a stop to review it.
+- **conversation**: newest at the bottom; your messages and the agent's text in full, each tool call on one line, tool output folded until you open it (`Enter` or a click on the selected row; `F` opens or folds all). At most the last 4 MiB of a file is read; older rows show as `+N earlier (not loaded)`.
+- **decisions**: this train's decisions, newest first, and its open alerts (click one to answer it).
+- **talk**: message (`M`), redirect (`D`) or stop (`S`) the train, as from the board, with its queued messages and `[x]` to cancel one. A session pelhaim did not start says "answer in its own terminal".
+
+`[Forget]` deletes the train's saved conversation and never saves that session again (as `pelhaim forget --session`). While the view is open, another train waiting on you shows in a strip under the title (`Tab` goes to it) instead of a popup; Mac notifications are unchanged. The palette's **Saved conversations…** opens a past session's conversation, read-only. The view's layout, labels and keys are proposals for the owner to confirm.
+
 ## Install and run
 
 You need Rust; the exact toolchain is pinned in `rust-toolchain.toml` and `rustup` installs it on first build.
@@ -227,7 +242,7 @@ cargo run --release -p pelhaim -- --headless --dump-scene out.json   # catch up 
 
 Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`, and for launch `worktrees/`, `plans/` (plan files for editing), `launch/` (each train's MCP config and schema file) and `terminal/` (take-over and editor scripts).
 
-This build stores plans, stations, pushed branch heads and station reviews at database schema 5. Its first run backs up the database (`pelhaim.db.schema4.bak`, or the next free name) and migrates it; an older pelhaim (schema 4 or earlier), such as a previously installed app, then refuses to open it.
+This build stores plans, stations, pushed branch heads, station reviews and the index of saved conversations at database schema 6. Its first run backs up the database (`pelhaim.db.schema5.bak`, or the next free name) and migrates it; an older pelhaim (schema 5 or earlier), such as a previously installed app, then refuses to open it. With `[conversations] redact` on (the default), the stop reviews in that backup are masked right after the upgrade, as the ones in `pelhaim.db` are, so it stays a usable backup without the keys it held.
 
 ### Forgetting saved conversations
 
@@ -255,7 +270,8 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | Input | Action |
 |---|---|
 | Click a tag | Select the train; its status shows in the console strip. |
-| Double-click a tag, or `Enter` | Open the zoom inset on that train. |
+| Double-click a tag | Open the train view on that train. |
+| `Enter` | Open the zoom inset on the selected train; `Enter` again, or `V` in the inset, opens the train view. |
 | Click a yellow tag | Open its alert. |
 | `Tab` / `Shift-Tab` | Cycle trains with open alerts, oldest first. |
 | `J` / `K` | Next / previous train. |
@@ -274,6 +290,13 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | `[` / `]` in a review | Previous / next reviewable stop on the line. |
 | `1` / `R` in a review | While the stop awaits sign-off: sign off, or reject with a note typed in the console. |
 | `V` in a sign-off popup | Open the stop's review (`[V] View review`, proposal). |
+| `←` / `→` in the train view | Move between progress, conversation and decisions (proposal, as all train view keys). |
+| `↑` / `↓`, `Enter` in the train view | Select a row (a stop, a conversation row, a decision or alert); open it. |
+| `PgUp` / `PgDn`, `End` in the train view | Scroll the conversation; back to the newest. |
+| `M` or `T` / `D` / `S` in the train view | Talk to the train: message, redirect, stop. While talking every key types; `Esc` leaves the field with its text kept. |
+| `F` in the train view | Open or fold every row. |
+| `Tab` in the train view | Go to the other train that waits on you. |
+| `Esc` in the train view | Close the topmost thing (palette, popup, review, the forget question, an opened row, the talk field), then the view, back to the board as it was. |
 
 ## Guarantees
 

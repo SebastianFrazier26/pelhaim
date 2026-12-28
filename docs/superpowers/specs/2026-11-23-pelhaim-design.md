@@ -381,8 +381,8 @@ pub trait Tool: Send + Sync {                              // direct mode tools
 
   On restart pelhaim re-reads the files from disk. It doesn't keep a second copy of private transcripts.
 - *(Superseded by M3c for Launch mode.)* **Launch and Direct transcripts:**
-  - Launch mode: the CLIs persist their own sessions, so pelhaim stores only ids.
-  - Direct mode: pelhaim owns the conversation, so it stores messages in `direct_messages`. They stay local and are never logged to stdout.
+  - Launch mode: the CLIs persist their own sessions, so pelhaim stores only ids. *As built in M3c (2026-12-28), see `2026-12-21-pelhaim-m3.md` §5: pelhaim also saves each launched train's CLI stream as received, the owner's messages to it and the planner's conversation, under `<data_dir>/conversations/<project>/`, masked unless `[conversations] redact = false`; the train view (§8.2 there) reads them back, at most the last 4 MiB of a file.*
+  - Direct mode: pelhaim owns the conversation, so it stores messages in `direct_messages`. They stay local and are never logged to stdout. *(M4; spec §5's store and rules will apply to them as to launched trains.)*
 - **Data dir:** `~/.local/share/pelhaim/`, overridable with `PELHAIM_DATA_DIR`.
   - I prefer this over `~/Library/Application Support` because it is easier for an agent or the owner to find from a shell. **[Agent's call]**, easily reversed.
 
