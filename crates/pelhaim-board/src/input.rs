@@ -868,6 +868,11 @@ fn palette_pick(view: &mut ViewState, snap: &Snapshot, layout: &Layout, i: usize
         _ => None,
     };
     view.cmd_palette = None;
+    // Everything but a saved conversation or a queued message acts on the board (the
+    // camera, the console, the reply log), so the train view closes first.
+    if !matches!(e.pick, Pick::Saved(_) | Pick::Queued(..)) {
+        crate::train_view::close_train_view(view);
+    }
     if let Some(c) = cmd {
         return run_command(view, snap, layout, c);
     }

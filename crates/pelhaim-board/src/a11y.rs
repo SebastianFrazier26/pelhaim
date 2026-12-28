@@ -598,6 +598,14 @@ pub fn row_name(r: &pelhaim_core::conversation::ConvRow) -> String {
     format!("{kind}: {}", bounded(r.text.lines().next().unwrap_or("")))
 }
 
+/// Conversation rows named before the view has been laid out once.
+const VISIBLE_FALLBACK: usize = 40;
+
+/// The a11y id of the train view's selected conversation row.
+pub fn train_view_row_id(row: usize) -> String {
+    format!("train-view:row:{row}")
+}
+
 /// M3c: the train view as a dialog with its three regions and the talk field.
 fn train_view_nodes(
     snap: &Snapshot,
@@ -669,10 +677,36 @@ fn train_view_nodes(
     }
     let mut conversation = Vec::new();
     match &tv.status {
+        ConvStatus::Ready(l) if l.rows.is_empty() => {
+            let nid = format!("{id}:missing");
+            leaf(
+                out,
+                nid.clone(),
+                A11yRole::Text,
+                crate::scene::train_view::NOTHING_SAVED.into(),
+            );
+            conversation.push(nid);
+        }
         ConvStatus::Ready(l) => {
-            for (i, r) in l.rows.iter().enumerate() {
+            // The rows on screen only: a long conversation would be thousands of nodes.
+            let (start, end) = match tv.visible {
+                (a, b) if b > a => (a, b.min(l.rows.len())),
+                _ => (l.rows.len().saturating_sub(VISIBLE_FALLBACK), l.rows.len()),
+            };
+            for (i, r) in l.rows.iter().enumerate().take(end).skip(start) {
                 let nid = format!("{id}:row:{i}");
-                leaf(out, nid.clone(), A11yRole::Text, row_name(r));
+                let mut name = row_name(r);
+                if r.fold.is_some() {
+                    name.push_str(if tv.is_open(i) {
+                        ", expanded"
+                    } else {
+                        ", collapsed"
+                    });
+                }
+                if tv.row == Some(i) {
+                    name.push_str(", selected");
+                }
+                leaf(out, nid.clone(), A11yRole::Text, name);
                 conversation.push(nid);
             }
         }

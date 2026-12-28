@@ -14,7 +14,7 @@ use pelhaim_store::ConvIndexRow;
 use tokio::sync::{mpsc, oneshot};
 
 use super::forget::Selector;
-use super::live::Live;
+use super::live::{LIVE_RECORDS, Live};
 use super::read::{TAIL_BYTES, first_text, read_tail_to};
 use super::writer::ConvCmd;
 use crate::engine_task::EngineHandle;
@@ -61,6 +61,8 @@ struct Entry {
     data: Data,
     /// Ring records at or past this offset are not in `data` yet.
     next_off: u64,
+    /// Rows kept: those read from the file plus `LIVE_RECORDS` live ones; older go first.
+    cap: usize,
 }
 
 enum Data {
@@ -189,6 +191,7 @@ impl Conversations {
                         load: Some(id),
                         data: Data::None,
                         next_off: 0,
+                        cap: 0,
                     });
                     Some(id)
                 }
@@ -242,7 +245,12 @@ impl Conversations {
             Ok(Ok(tail)) => Loaded {
                 data: Data::Ready(Arc::new(LoadedConversation {
                     file: row.conv,
-                    rows: tail.records.iter().flat_map(rows_from_record).collect(),
+                    rows: tail
+                        .records
+                        .iter()
+                        .flat_map(rows_from_record)
+                        .map(Arc::new)
+                        .collect(),
                     earlier: tail.earlier,
                     earlier_records: if tail.earlier {
                         row.records.saturating_sub(tail.records.len() as u64)
@@ -278,6 +286,10 @@ impl Conversations {
                 return;
             };
             e.load = None;
+            e.cap = match &loaded.data {
+                Data::Ready(l) => l.rows.len() + LIVE_RECORDS,
+                _ => 0,
+            };
             e.data = loaded.data;
             e.next_off = loaded.next_off;
         }
@@ -305,9 +317,20 @@ impl Conversations {
             .and_then(|lv| lv.since(&key, e.next_off))
             .filter(|s| s.epoch == e.epoch && !s.records.is_empty());
         if let Some(s) = fresh {
+            // Rows are `Arc`s: this copies pointers, not the text, once per batch of appends.
             let mut next = (**l).clone();
-            next.rows
-                .extend(s.records.iter().flat_map(|(_, r)| rows_from_record(r)));
+            next.rows.extend(
+                s.records
+                    .iter()
+                    .flat_map(|(_, r)| rows_from_record(r))
+                    .map(Arc::new),
+            );
+            let over = next.rows.len().saturating_sub(e.cap);
+            if over > 0 {
+                next.rows.drain(..over);
+                next.earlier = true;
+                next.earlier_records += over as u64;
+            }
             if let Some(row) = s.row {
                 next.file = row.conv;
             }

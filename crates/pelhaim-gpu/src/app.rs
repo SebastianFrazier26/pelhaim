@@ -8,7 +8,7 @@ use pelhaim_board::{
     A11yNode, BlockState, CardRow, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction,
     UiInput, ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
     clamp_train_view, log_push, log_since, next_arrival_expiry, on_input, palette, sync,
-    sync_arrivals,
+    sync_arrivals, train_view_target,
 };
 use pelhaim_core::conversation::{ConvStatus, ConvTarget, SavedConversation};
 use pelhaim_core::review::{LoadedReview, ReviewStatus};
@@ -313,7 +313,7 @@ impl App {
             missing,
             viewport.0,
         );
-        if let Some(target) = self.view.train_view.as_ref().map(|tv| tv.target.clone()) {
+        if let Some(target) = train_view_target(&mut self.view, &live) {
             self.backend.request_conversation(target.clone());
             let status = self.backend.conversation(target);
             clamp_train_view(&mut self.view, &live, status, viewport);

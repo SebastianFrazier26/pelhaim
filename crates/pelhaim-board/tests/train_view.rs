@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use pelhaim_board::scene::train_view::{
-    FORGET_ASK, NO_DECISIONS, OBSERVED, PANELS, SAVED_READ_ONLY, waiting_strip,
+    FORGET_ASK, NO_DECISIONS, NOTHING_SAVED, OBSERVED, PANELS, SAVED_READ_ONLY, waiting_strip,
 };
 use pelhaim_board::{
     A11yRole, Compose, Hit, InsetAction, InsetState, Layout, Mods, PaletteKind, Panel, Prim, Scene,
@@ -27,13 +27,13 @@ const T: TrainId = TrainId(2);
 const S1: TrainId = TrainId(7);
 const QUESTION: &str = "q:claude:S1:toolu_q";
 
-fn row(kind: RowKind, text: &str, fold: Option<&str>) -> ConvRow {
-    ConvRow {
+fn row(kind: RowKind, text: &str, fold: Option<&str>) -> Arc<ConvRow> {
+    Arc::new(ConvRow {
         at: ts("2026-11-23T14:00:00Z"),
         kind,
         text: text.into(),
         fold: fold.map(str::to_owned),
-    }
+    })
 }
 
 fn file(key: &SessionKey) -> ConvFile {
@@ -316,19 +316,20 @@ fn esc_closes_topmost_first() {
     r.key(UiKey::Esc);
     assert!(r.view.review.is_none() && r.view.train_view.is_some());
 
-    // Then the forget confirm, an opened row and focus in talk, in that order.
+    // Then the forget question, an opened row and focus in talk, in that order. Asking to
+    // forget takes focus from talk, so the question and talk are never open together.
     let mut r = Rig::opened();
     r.key(UiKey::Up);
     r.key(UiKey::Up);
     r.key(UiKey::Enter);
     assert_eq!(r.tv().opened, [3]);
-    r.key(UiKey::Char('m'));
-    r.send(UiInput::Text("half a thought".into()));
-    assert!(r.view.console_focused);
     r.click(Hit::TrainViewAct(TvAct::Forget), false);
     assert!(r.tv().confirm_forget);
     r.key(UiKey::Esc);
     assert!(!r.tv().confirm_forget && r.tv().opened == [3]);
+    r.key(UiKey::Char('m'));
+    r.send(UiInput::Text("half a thought".into()));
+    assert!(r.view.console_focused);
     r.key(UiKey::Esc);
     assert!(r.tv().opened.is_empty() && r.view.console_focused);
     r.key(UiKey::Esc);
@@ -702,7 +703,7 @@ fn other_train_waiting_strip_and_tab() {
     let mut r = Rig::new(snap.clone());
     r.view.shown.insert(AlertId(QUESTION.into()));
     r.click(Hit::Train(T), true);
-    let strip = waiting_strip(&r.snap, S1).unwrap();
+    let strip = waiting_strip(&r.snap, Some(S1), &AlertId(QUESTION.into())).unwrap();
     assert!(
         strip.ends_with("SAFEASCENT waiting on you · Tab"),
         "{strip}"
@@ -778,7 +779,7 @@ fn a11y_dialog_regions() {
             "you: fix the parser",
             "agent: Looking at it.",
             "tool call: Read src/main.rs",
-            "tool output: 42 lines",
+            "tool output: 42 lines, collapsed",
             "agent: Done."
         ]
     );
@@ -800,4 +801,172 @@ fn train_view_snapshot() {
         .rposition(|p| matches!(p, Prim::Rect { r, .. } if r.x == 0.0 && r.y == 0.0 && r.w == VP.0))
         .unwrap();
     insta::assert_ron_snapshot!(&s.list.prims[from..]);
+}
+
+// Review fixes, 2026-12-28.
+
+#[test]
+fn forget_question_takes_keys_from_talk() {
+    let mut r = Rig::opened();
+    r.key(UiKey::Char('m'));
+    r.send(UiInput::Text("draft".into()));
+    assert!(r.view.console_focused);
+    r.click(Hit::TrainViewAct(TvAct::Forget), false);
+    assert!(r.tv().confirm_forget);
+    assert!(!r.view.console_focused, "asking takes focus from talk");
+    // Even with talk focused again under the question, `1` answers it.
+    r.click(Hit::TrainViewAct(TvAct::Talk), false);
+    assert!(r.view.console_focused);
+    let out = r.key(UiKey::Char('1'));
+    assert_eq!(out, [UiAction::Forget(ConvTarget::Train(T))]);
+    assert_eq!(
+        r.view.console.text(),
+        "draft",
+        "nothing typed into the field"
+    );
+}
+
+#[test]
+fn train_leaving_the_board_keeps_the_view_in_place() {
+    let mut r = Rig::opened();
+    let key = r.snap.trains[&T].session.clone();
+    r.status = many(&r.snap, 200);
+    r.scene();
+    r.key(UiKey::PageUp);
+    let back = r.tv().back;
+    assert!(back > 0);
+    r.snap.trains.remove(&T);
+    // The window switches the target before asking the backend, which keys by session.
+    let target = pelhaim_board::train_view_target(&mut r.view, &r.snap);
+    assert_eq!(target, Some(ConvTarget::Saved(key)));
+    r.clamp();
+    assert_eq!(r.tv().back, back, "the scroll survives the switch");
+    assert!(r.texts().iter().any(|s| s == SAVED_READ_ONLY));
+}
+
+#[test]
+fn held_popups_show_after_close() {
+    let mut snap = board();
+    let mut failure = snap
+        .alerts
+        .iter()
+        .find(|a| a.id.0 == QUESTION)
+        .unwrap()
+        .clone();
+    failure.id = AlertId("failure:saving".into());
+    failure.train = None;
+    snap.alerts = vec![failure];
+    let mut r = Rig::new(snap);
+    r.click(Hit::Train(T), true);
+    pelhaim_board::sync(&mut r.view, &r.snap);
+    assert!(r.view.popup.is_none(), "held while the view is open");
+    let strip = r
+        .texts()
+        .into_iter()
+        .find(|s| s.ends_with("waiting on you · Tab"))
+        .expect("a train-less alert is in the strip");
+    assert!(strip.contains("Question"), "{strip}");
+    r.key(UiKey::Esc);
+    pelhaim_board::sync(&mut r.view, &r.snap);
+    assert_eq!(
+        r.view.popup.as_ref().map(|p| p.alert.0.as_str()),
+        Some("failure:saving")
+    );
+
+    // A saved session has no train of its own: every alert waits in the strip.
+    let mut r = Rig::new(board());
+    pelhaim_board::open_train_view(
+        &mut r.view,
+        &r.snap,
+        ConvTarget::Saved(SessionKey::claude("OLD")),
+    );
+    pelhaim_board::sync(&mut r.view, &r.snap);
+    assert!(r.view.popup.is_none());
+    assert!(
+        r.texts()
+            .iter()
+            .any(|s| s.ends_with("waiting on you · Tab"))
+    );
+    r.key(UiKey::Tab);
+    assert!(r.view.train_view.is_none() && r.view.popup.is_some());
+}
+
+#[test]
+fn scrolling_an_empty_conversation() {
+    let mut r = Rig::opened();
+    let ConvStatus::Ready(l) = loaded(&r.snap) else {
+        unreachable!()
+    };
+    let mut l = (*l).clone();
+    l.rows.clear();
+    r.status = ConvStatus::Ready(Arc::new(l));
+    for k in [
+        UiKey::PageUp,
+        UiKey::Home,
+        UiKey::Up,
+        UiKey::Down,
+        UiKey::Enter,
+        UiKey::End,
+        UiKey::PageDown,
+    ] {
+        r.key(k);
+    }
+    r.send(UiInput::Scroll { dx: 0.0, dy: 400.0 });
+    r.clamp();
+    assert_eq!(r.tv().back, 0);
+    assert_eq!(r.tv().row, None);
+    assert!(r.texts().iter().any(|s| s == NOTHING_SAVED));
+}
+
+#[test]
+fn scrolling_a_huge_conversation() {
+    let mut r = Rig::opened();
+    r.status = many(&r.snap, 20_000);
+    assert!(r.texts().iter().any(|s| s == "row 19999"));
+    r.key(UiKey::Home);
+    let t = r.texts();
+    assert!(
+        t.iter().any(|s| s == "row 0"),
+        "Home reaches the oldest loaded row"
+    );
+    let back = r.tv().back;
+    r.send(UiInput::Scroll { dx: 0.0, dy: 1.0e6 });
+    r.clamp();
+    assert_eq!(r.tv().back, back, "the wheel cannot scroll past the top");
+    r.key(UiKey::End);
+    assert!(r.texts().iter().any(|s| s == "row 19999"));
+    let (a, b) = r.tv().visible;
+    assert!(
+        b == 20_000 && b - a < 100,
+        "only the rows on screen: {a}..{b}"
+    );
+}
+
+#[test]
+fn palette_board_commands_close_the_view() {
+    let mut r = Rig::opened();
+    r.cmd(UiKey::Char('k'));
+    for c in "go to".chars() {
+        r.key(if c == ' ' {
+            UiKey::Space
+        } else {
+            UiKey::Char(c)
+        });
+    }
+    r.key(UiKey::Enter);
+    r.key(UiKey::Enter);
+    assert!(
+        r.view.train_view.is_none(),
+        "Go to a line acts on the board, so the view closes"
+    );
+}
+
+#[test]
+fn console_prompt_addresses_the_viewed_train() {
+    let r = Rig::opened();
+    let n = pelhaim_core::format_train_number(r.snap.trains[&T].number);
+    assert_eq!(
+        pelhaim_board::scene::console::prompt(&r.snap, &r.view),
+        format!("TO {n} ▸ ")
+    );
 }

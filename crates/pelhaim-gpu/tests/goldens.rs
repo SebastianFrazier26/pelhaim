@@ -639,11 +639,13 @@ fn conversation(snap: &Snapshot) -> pelhaim_core::conversation::ConvStatus {
         ConvFile, ConvKind, ConvRow, ConvStatus, LoadedConversation, RowKind,
     };
     let at = pelhaim_core::testkit::ts("2026-11-23T14:00:00Z");
-    let row = |kind, text: &str, fold: Option<&str>| ConvRow {
-        at,
-        kind,
-        text: text.into(),
-        fold: fold.map(str::to_owned),
+    let row = |kind, text: &str, fold: Option<&str>| {
+        std::sync::Arc::new(ConvRow {
+            at,
+            kind,
+            text: text.into(),
+            fold: fold.map(str::to_owned),
+        })
     };
     ConvStatus::Ready(std::sync::Arc::new(LoadedConversation {
         file: ConvFile {

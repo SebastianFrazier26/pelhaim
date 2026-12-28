@@ -627,8 +627,8 @@ pub enum ConvTarget {
 #[derive(Clone, PartialEq, Debug)]
 pub struct LoadedConversation {
     pub file: ConvFile,
-    /// Oldest first.
-    pub rows: Vec<ConvRow>,
+    /// Oldest first. Shared, so adding live rows copies pointers, not text.
+    pub rows: Vec<std::sync::Arc<ConvRow>>,
     /// The read started past the file's beginning: older rows are not loaded.
     pub earlier: bool,
     /// How many saved records those are (from the index), for the `+N earlier` row.

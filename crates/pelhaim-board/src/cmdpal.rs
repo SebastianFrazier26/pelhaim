@@ -32,6 +32,8 @@ pub enum Action {
     Help,
 }
 
+/// "Saved conversations…" is a proposal (M3c build), as are its picker's title and empty
+/// text below.
 const ACTIONS: &[(Action, &str)] = &[
     (Action::PlanGoal, "Plan a goal…"),
     (Action::Train(TrainAct::Message), "Message a train…"),
@@ -105,6 +107,7 @@ pub fn title(stage: &Stage) -> &'static str {
         Stage::Train(TrainAct::Stop) => "Stop which train?",
         Stage::Queued => "Cancel which message?",
         Stage::Line => "Go to which line?",
+        // Proposals (M3c build).
         Stage::SavedProject => "Saved conversations",
         Stage::Saved(_) => "Open which conversation?",
     }
@@ -199,9 +202,10 @@ fn all_entries(snap: &Snapshot, st: &PaletteState) -> Vec<Entry> {
             .collect(),
         Stage::SavedProject => {
             let mut out: Vec<Entry> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for s in st.saved.iter() {
                 let p = &s.file.project;
-                if !out.iter().any(|e| e.pick == Pick::SavedProject(p.clone())) {
+                if seen.insert(p.as_str()) {
                     out.push(Entry {
                         label: crate::scene::train_view::project_name(snap, p),
                         pick: Pick::SavedProject(p.clone()),
@@ -239,6 +243,7 @@ pub fn empty_text(stage: &Stage) -> &'static str {
         Stage::Train(_) => "no train pelhaim drives",
         Stage::Queued => "no queued messages",
         Stage::Line => "no line matches",
+        // Proposal (M3c build).
         Stage::SavedProject | Stage::Saved(_) => "no saved conversations",
     }
 }

@@ -1,6 +1,8 @@
 //! M3c: the full-screen train view (spec §8.2): its state, keys and clicks. Drawn by
 //! `scene::train_view`.
 
+use std::sync::Arc;
+
 use pelhaim_core::conversation::{ConvStatus, ConvTarget};
 use pelhaim_core::{AlertId, Command, SessionKey, Snapshot, TrainId, format_train_number};
 
@@ -8,7 +10,7 @@ use crate::cards::{CardRow, Mark};
 use crate::input::{
     Compose, InsetState, Mods, UiAction, UiKey, ViewState, close_popup,
     console_key_talk as console_key, log_push, open_alert, open_stop_review, popup_key, review_key,
-    start_compose, trains_with_open_alerts,
+    start_compose,
 };
 use crate::scene::{Layout, inset, line_train_of};
 
@@ -45,7 +47,72 @@ pub struct Restore {
     pub oy: f32,
 }
 
-#[derive(Clone, PartialEq, Debug)]
+/// The conversation's display lines, kept between frames: wrapping every row costs too much
+/// to do per frame and per key.
+#[derive(Clone, Default, Debug)]
+pub struct LinesCache {
+    key: Option<LinesKey>,
+    pub lines: Arc<Vec<crate::scene::train_view::TvLine>>,
+}
+
+/// Compared by key alone, so `ViewState`'s change check never walks the lines.
+impl PartialEq for LinesCache {
+    fn eq(&self, o: &Self) -> bool {
+        self.key == o.key
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct LinesKey {
+    status: (u8, usize),
+    width: usize,
+    opened: Vec<usize>,
+    all_open: bool,
+    row: Option<usize>,
+    focus: Panel,
+}
+
+/// The status by identity: a new load or a live append is a new `Arc`.
+fn status_key(s: &ConvStatus) -> (u8, usize) {
+    match s {
+        ConvStatus::Loading => (0, 0),
+        ConvStatus::Missing => (1, 0),
+        ConvStatus::Ready(l) => (2, Arc::as_ptr(l) as usize),
+    }
+}
+
+fn lines_key(tv: &TrainView, width: usize) -> LinesKey {
+    LinesKey {
+        status: status_key(&tv.status),
+        width,
+        opened: tv.opened.clone(),
+        all_open: tv.all_open,
+        row: tv.row,
+        focus: tv.focus,
+    }
+}
+
+/// The cached lines when they still match, else freshly built (the scene, which cannot
+/// store them).
+pub fn cached_lines(tv: &TrainView, width: usize) -> Arc<Vec<crate::scene::train_view::TvLine>> {
+    if tv.lines.key.as_ref() == Some(&lines_key(tv, width)) {
+        return tv.lines.lines.clone();
+    }
+    Arc::new(crate::scene::train_view::conv_lines(tv, width))
+}
+
+fn refresh_lines(tv: &mut TrainView, width: usize) -> Arc<Vec<crate::scene::train_view::TvLine>> {
+    let key = lines_key(tv, width);
+    if tv.lines.key.as_ref() != Some(&key) {
+        tv.lines = LinesCache {
+            lines: Arc::new(crate::scene::train_view::conv_lines(tv, width)),
+            key: Some(key),
+        };
+    }
+    tv.lines.lines.clone()
+}
+
+#[derive(Clone, Debug)]
 pub struct TrainView {
     pub target: ConvTarget,
     /// The session shown, so a train that leaves the board stays open as a saved session.
@@ -67,6 +134,31 @@ pub struct TrainView {
     /// Set each frame from the backend.
     pub status: ConvStatus,
     pub restore: Restore,
+    pub lines: LinesCache,
+    /// The conversation rows on screen at the last layout, `start..end`: the a11y tree
+    /// lists only these.
+    pub visible: (usize, usize),
+}
+
+/// By hand: the status compares by identity, so the per-input change check is cheap.
+impl PartialEq for TrainView {
+    fn eq(&self, o: &Self) -> bool {
+        self.target == o.target
+            && self.key == o.key
+            && self.focus == o.focus
+            && self.row == o.row
+            && self.opened == o.opened
+            && self.all_open == o.all_open
+            && self.back == o.back
+            && self.seen_lines == o.seen_lines
+            && self.progress_sel == o.progress_sel
+            && self.decisions_sel == o.decisions_sel
+            && self.confirm_forget == o.confirm_forget
+            && status_key(&self.status) == status_key(&o.status)
+            && self.restore == o.restore
+            && self.lines == o.lines
+            && self.visible == o.visible
+    }
 }
 
 impl TrainView {
@@ -125,6 +217,8 @@ pub fn open_train_view(view: &mut ViewState, snap: &Snapshot, target: ConvTarget
         confirm_forget: false,
         status: ConvStatus::Loading,
         restore,
+        lines: LinesCache::default(),
+        visible: (0, 0),
     });
 }
 
@@ -159,16 +253,19 @@ fn focus_talk(view: &mut ViewState, snap: &Snapshot, redirect: bool) {
     }
 }
 
-/// The first other train with an open alert, for the strip and `Tab`.
-pub fn other_waiting(view: &ViewState, snap: &Snapshot) -> Option<(TrainId, AlertId)> {
-    let mine = view.train_view.as_ref()?.train();
-    let members: Vec<TrainId> = match mine {
-        Some(t) => line_train_of(snap, t).map_or_else(|| vec![t], |lt| lt.members.clone()),
-        None => Vec::new(),
-    };
-    trains_with_open_alerts(snap)
-        .into_iter()
-        .find(|(t, _)| !members.contains(t))
+/// The oldest open alert that is not this train's, for the strip and `Tab`: another
+/// train's, or one with no train (a Failure, such as saving stopped). A saved session has no
+/// train, so every open alert counts.
+pub fn other_waiting(view: &ViewState, snap: &Snapshot) -> Option<(Option<TrainId>, AlertId)> {
+    let tv = view.train_view.as_ref()?;
+    let members = members(snap, tv);
+    snap.alerts
+        .iter()
+        .filter(|a| a.is_open())
+        .find_map(|a| match a.train {
+            Some(t) if members.contains(&t) || !snap.trains.contains_key(&t) => None,
+            t => Some((t, a.id.clone())),
+        })
 }
 
 /// The view's train and its line train's agents: whose alerts and decisions it lists.
@@ -179,18 +276,11 @@ pub fn members(snap: &Snapshot, tv: &TrainView) -> Vec<TrainId> {
     }
 }
 
-/// Called each frame before the scene is built: takes the backend's status, keeps a
-/// scrolled-up conversation in place as rows arrive, and turns a train that left the board
-/// into its saved session.
-pub fn clamp_train_view(
-    view: &mut ViewState,
-    snap: &Snapshot,
-    status: ConvStatus,
-    viewport: (f32, f32),
-) {
-    let Some(tv) = view.train_view.as_mut() else {
-        return;
-    };
+/// Turns a train that left the board into its saved session (or closes the view), and
+/// returns what the view shows. The window calls this before asking the backend for the
+/// conversation, so a departed train never shows "no saved conversation" for a frame.
+pub fn train_view_target(view: &mut ViewState, snap: &Snapshot) -> Option<ConvTarget> {
+    let tv = view.train_view.as_mut()?;
     if let ConvTarget::Train(t) = tv.target
         && !snap.trains.contains_key(&t)
     {
@@ -198,25 +288,60 @@ pub fn clamp_train_view(
             Some(k) => tv.target = ConvTarget::Saved(k),
             None => {
                 close_train_view(view);
-                return;
+                return None;
             }
         }
     }
-    tv.status = status;
+    view.train_view.as_ref().map(|tv| tv.target.clone())
+}
+
+/// Called each frame before the scene is built: takes the backend's status and keeps a
+/// scrolled-up conversation in place as rows arrive.
+pub fn clamp_train_view(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    status: ConvStatus,
+    viewport: (f32, f32),
+) {
+    if train_view_target(view, snap).is_none() {
+        return;
+    }
+    if let Some(tv) = view.train_view.as_mut() {
+        tv.status = status;
+        if let ConvStatus::Ready(l) = &tv.status {
+            let n = l.rows.len();
+            tv.row = tv.row.filter(|r| *r < n);
+            tv.opened.retain(|r| *r < n);
+        }
+    }
+    relayout(view, snap, viewport, true);
+}
+
+/// Rebuilds the lines if needed, then clamps the scroll. `new_rows`: lines added since the
+/// last layout are rows that arrived, so a scrolled-up view moves with them; otherwise
+/// (a fold or `F`) the count is just taken.
+fn relayout(view: &mut ViewState, snap: &Snapshot, viewport: (f32, f32), new_rows: bool) {
     let g = crate::scene::train_view::geom_for(snap, view, viewport);
     let Some(tv) = view.train_view.as_mut() else {
         return;
     };
-    let lines = crate::scene::train_view::conv_lines(tv, g.conv_chars);
+    let lines = refresh_lines(tv, g.conv_chars);
     let total = lines.len();
-    if tv.back > 0 && total > tv.seen_lines {
+    if new_rows && tv.back > 0 && total > tv.seen_lines {
         tv.back += total - tv.seen_lines;
     }
     tv.seen_lines = total;
     tv.back = tv.back.min(total.saturating_sub(g.conv_rows));
-    if let ConvStatus::Ready(l) = &tv.status {
-        tv.row = tv.row.filter(|r| *r < l.rows.len());
-    }
+    let first = total.saturating_sub(g.conv_rows + tv.back);
+    let mut rows = lines
+        .iter()
+        .skip(first)
+        .take(g.conv_rows)
+        .filter_map(|l| l.row);
+    tv.visible = match rows.next() {
+        Some(a) => (a, rows.next_back().unwrap_or(a) + 1),
+        None => (0, 0),
+    };
 }
 
 fn row_count(tv: &TrainView) -> usize {
@@ -252,9 +377,10 @@ fn show_selected(view: &mut ViewState, snap: &Snapshot, viewport: (f32, f32)) {
     };
     let Some(row) = tv.row else {
         tv.back = 0;
+        relayout(view, snap, viewport, false);
         return;
     };
-    let lines = crate::scene::train_view::conv_lines(tv, g.conv_chars);
+    let lines = refresh_lines(tv, g.conv_chars);
     let total = lines.len();
     let (Some(first), Some(last)) = (
         lines.iter().position(|l| l.row == Some(row)),
@@ -269,7 +395,12 @@ fn show_selected(view: &mut ViewState, snap: &Snapshot, viewport: (f32, f32)) {
     } else if last >= top + shown {
         tv.back = total.saturating_sub(last + 1);
     }
-    tv.seen_lines = total;
+    relayout(view, snap, viewport, false);
+}
+
+/// Proposal (M3c build): the reply-log echo of `S` in the train view.
+pub fn stop_note(train_number: &str) -> String {
+    format!("▸ stop {train_number}")
 }
 
 fn note(view: &mut ViewState, text: String) {
@@ -288,7 +419,7 @@ fn stop(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
         return vec![];
     };
     let n = format_train_number(snap.trains[&t].number);
-    note(view, format!("▸ stop {n}"));
+    note(view, stop_note(&n));
     vec![UiAction::Command(Command::StopTrain {
         train: t,
         at: snap.now,
@@ -302,7 +433,9 @@ fn go_other(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
         return vec![];
     };
     close_train_view(view);
-    view.selected = Some(t);
+    if t.is_some() {
+        view.selected = t;
+    }
     open_alert(view, snap, &id)
 }
 
@@ -363,6 +496,22 @@ pub(crate) fn train_view_key(
     if k == UiKey::Esc && !m.cmd {
         return escape(view, snap);
     }
+    // The forget question comes before talk, so its `1` is never typed into the field.
+    let asking = view.popup.is_none()
+        && view.review.is_none()
+        && view.train_view.as_ref().is_some_and(|tv| tv.confirm_forget);
+    if asking {
+        let tv = view.train_view.as_mut().expect("asking");
+        return match k {
+            _ if m.cmd => vec![],
+            UiKey::Char('1') => forget(view),
+            UiKey::Char('n' | 'N') => {
+                tv.confirm_forget = false;
+                vec![]
+            }
+            _ => vec![],
+        };
+    }
     if view.console_focused {
         let to = view.compose;
         let out = console_key(view, snap, k, m);
@@ -387,19 +536,6 @@ pub(crate) fn train_view_key(
     }
     if m.cmd {
         return vec![];
-    }
-    let Some(tv) = view.train_view.as_mut() else {
-        return vec![];
-    };
-    if tv.confirm_forget {
-        return match k {
-            UiKey::Char('1') => forget(view),
-            UiKey::Char('n' | 'N') => {
-                tv.confirm_forget = false;
-                vec![]
-            }
-            _ => vec![],
-        };
     }
     let driven = talk_train(view, snap).is_some();
     let Some(tv) = view.train_view.as_mut() else {
@@ -478,6 +614,7 @@ pub(crate) fn train_view_key(
                 if !tv.all_open {
                     tv.opened.clear();
                 }
+                relayout(view, snap, viewport, false);
             }
             'm' | 't' if driven => focus_talk(view, snap, false),
             'd' if driven => focus_talk(view, snap, true),
@@ -537,6 +674,9 @@ pub(crate) fn train_view_click(
             }
             TvAct::Forget => {
                 tv.confirm_forget = true;
+                // Text kept; the question takes the keys until it is answered.
+                view.console_focused = false;
+                view.compose = None;
                 vec![]
             }
             TvAct::ForgetYes => forget(view),

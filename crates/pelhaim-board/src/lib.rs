@@ -33,6 +33,6 @@ pub use scene::{
 };
 pub use textinput::TextInput;
 pub use train_view::{
-    Panel, TrainView, TvAct, clamp_train_view, close_train_view, open_train_view,
+    Panel, TrainView, TvAct, clamp_train_view, close_train_view, open_train_view, train_view_target,
 };
 pub use view::{View, fit};

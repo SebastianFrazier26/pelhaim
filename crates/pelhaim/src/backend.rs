@@ -1447,6 +1447,42 @@ mod tests {
         }
 
         #[test]
+        fn live_rows_capped() {
+            use crate::conversations::live::LIVE_RECORDS;
+            let k = SessionKey::claude("S1");
+            let body = format!("{}\n{}\n", line("one"), line("two"));
+            let r = rig(empty_engine(), &[(&k, &body)], &[]);
+            let who = ConvTarget::Saved(k.clone());
+            ready(settle(&r.b, &who));
+            let row = ConvIndexRow {
+                conv: conv_file(&k, body.len() as u64),
+                file: "proj/x".into(),
+                records: 2,
+            };
+            let extra = LIVE_RECORDS + 5;
+            for i in 0..extra {
+                let rec = Record::new(
+                    at(),
+                    Src::Owner,
+                    serde_json::json!({ "text": format!("live {i}") }),
+                );
+                r.live
+                    .push(&k, &row, body.len() as u64 + i as u64 * 10, rec);
+                if i % 500 == 0 {
+                    r.b.conversation(who.clone());
+                }
+            }
+            let l = ready(r.b.conversation(who));
+            assert_eq!(
+                l.rows.len(),
+                2 + LIVE_RECORDS,
+                "read rows plus the live cap"
+            );
+            assert!(l.earlier && l.earlier_records == 5);
+            assert_eq!(l.rows.last().unwrap().text, format!("live {}", extra - 1));
+        }
+
+        #[test]
         fn saved_session_loads_without_train() {
             let k = SessionKey::claude("GONE");
             let r = rig(empty_engine(), &[(&k, &(line("hello") + "\n"))], &[]);

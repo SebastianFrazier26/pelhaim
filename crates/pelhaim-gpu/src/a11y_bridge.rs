@@ -21,6 +21,40 @@ pub fn focus_id(view: &ViewState, nodes: &[A11yNode]) -> String {
         let row = format!("palette:{}", st.highlighted);
         return if present(&row) { row } else { "palette".into() };
     }
+    if let Some(tv) = &view.train_view {
+        if view.console_focused && present("train-view:talk") {
+            return "train-view:talk".into();
+        }
+        if view.console_focused {
+            return CONSOLE_ID.into();
+        }
+        let review = view
+            .review
+            .as_ref()
+            .map(|r| format!("review:{}", r.station.0));
+        let panel = match tv.focus {
+            pelhaim_board::Panel::Progress => {
+                format!("train-view:progress:{}", tv.progress_sel)
+            }
+            pelhaim_board::Panel::Conversation => tv
+                .row
+                .map(pelhaim_board::a11y::train_view_row_id)
+                .unwrap_or_else(|| "train-view:conversation".into()),
+            pelhaim_board::Panel::Decisions => {
+                format!("train-view:decision:{}", tv.decisions_sel)
+            }
+        };
+        let group = match tv.focus {
+            pelhaim_board::Panel::Progress => "train-view:progress",
+            pelhaim_board::Panel::Conversation => "train-view:conversation",
+            pelhaim_board::Panel::Decisions => "train-view:decisions",
+        };
+        return [dialog, review, Some(panel), Some(group.into())]
+            .into_iter()
+            .flatten()
+            .find(|id| present(id))
+            .unwrap_or_else(|| "train-view".into());
+    }
     if view.console_focused {
         return CONSOLE_ID.into();
     }
@@ -67,6 +101,28 @@ mod tests {
     use super::*;
     use pelhaim_board::{PopupState, a11y_tree, sync};
     use pelhaim_core::testkit::sample_board;
+
+    /// M3c: focus follows the train view's panel, its selected row and its talk field.
+    #[test]
+    fn focus_follows_the_train_view() {
+        let snap = sample_board();
+        let mut view = ViewState::default();
+        let t = pelhaim_core::TrainId(2);
+        pelhaim_board::open_train_view(
+            &mut view,
+            &snap,
+            pelhaim_core::conversation::ConvTarget::Train(t),
+        );
+        let focus = |view: &ViewState| {
+            let nodes = a11y_tree(&snap, view);
+            focus_id(view, &nodes)
+        };
+        assert_eq!(focus(&view), "train-view:conversation");
+        view.train_view.as_mut().unwrap().focus = pelhaim_board::Panel::Progress;
+        assert_eq!(focus(&view), "train-view:progress:0");
+        view.console_focused = true;
+        assert_eq!(focus(&view), "train-view:talk");
+    }
 
     #[test]
     fn tree_update_names_match_board() {

@@ -30,6 +30,10 @@ pub const FORGET: &str = "[Forget]";
 /// Proposals (plan Task 10).
 pub const SAVED_READ_ONLY: &str = "saved conversation, read-only";
 pub const FORGET_ASK: &str = "Forget this train's saved conversation?";
+/// Proposals (M3c build): wording the plan did not give.
+pub const FORGET_ASK_SAVED: &str = "Forget this saved conversation?";
+pub const SAVED_TITLE: &str = "SAVED CONVERSATION";
+pub const NOW: &str = "now: ";
 pub const FORGET_YES: &str = "[1] Forget";
 pub const FORGET_NO: &str = "[N] Not now";
 /// Proposals (M3c build): wording the plan did not give.
@@ -45,12 +49,25 @@ pub fn earlier_text(n: u64) -> String {
     format!("+{n} earlier (not loaded)")
 }
 
-pub fn waiting_strip(snap: &Snapshot, train: pelhaim_core::TrainId) -> Option<String> {
-    let t = snap.trains.get(&train)?;
+/// Proposal (plan Task 10) for a train's alert; an alert with no train (a Failure) names its
+/// line and kind instead (proposal, M3c build).
+pub fn waiting_strip(
+    snap: &Snapshot,
+    train: Option<pelhaim_core::TrainId>,
+    alert: &AlertId,
+) -> Option<String> {
+    if let Some(t) = train.and_then(|t| snap.trains.get(&t)) {
+        return Some(format!(
+            "{} {} waiting on you · Tab",
+            format_train_number(t.number),
+            super::train_line(snap, t).to_uppercase()
+        ));
+    }
+    let a = snap.alerts.iter().find(|a| &a.id == alert)?;
     Some(format!(
         "{} {} waiting on you · Tab",
-        format_train_number(t.number),
-        super::train_line(snap, t).to_uppercase()
+        super::popup::alert_line(snap, a).to_uppercase(),
+        a.kind.tab()
     ))
 }
 
@@ -237,6 +254,9 @@ pub fn conv_lines(tv: &TrainView, width: usize) -> Vec<TvLine> {
         ConvStatus::Loading => return vec![TvLine::new(LOADING, Tone::Dim)],
         ConvStatus::Missing => return vec![TvLine::new(NOTHING_SAVED, Tone::Dim)],
     };
+    if l.rows.is_empty() && !l.earlier {
+        return vec![TvLine::new(NOTHING_SAVED, Tone::Dim)];
+    }
     if l.earlier {
         out.push(TvLine::new(earlier_text(l.earlier_records), Tone::Dim));
     }
@@ -376,7 +396,7 @@ fn progress_lines(snap: &Snapshot, tv: &TrainView, width: usize) -> Vec<TvLine> 
     }
     if let Some(tool) = &t.current_tool {
         out.push(TvLine::new("", Tone::Dim));
-        wrapped(&mut out, tool, "now: ", "     ", width, Tone::Work);
+        wrapped(&mut out, tool, NOW, "     ", width, Tone::Work);
     }
     out
 }
@@ -496,7 +516,7 @@ pub fn title(snap: &Snapshot, tv: &TrainView) -> String {
         (_, ConvTarget::Saved(k)) => k.0.clone(),
         _ => String::new(),
     };
-    format!("SAVED CONVERSATION · {}", project.to_uppercase())
+    format!("{SAVED_TITLE} · {}", project.to_uppercase())
 }
 
 /// A saved project folder's display name: the line's name when it has one.
@@ -649,8 +669,13 @@ pub fn build_train_view(out: &mut Scene, inp: &SceneInput, tv: &TrainView) {
 
     if tv.confirm_forget {
         let mut x = MARGIN;
+        let ask = if tv.train().is_some() {
+            FORGET_ASK
+        } else {
+            FORGET_ASK_SAVED
+        };
         for (s, color, hit) in [
-            (FORGET_ASK, p.wait, None),
+            (ask, p.wait, None),
             (FORGET_YES, p.label, Some(TvAct::ForgetYes)),
             (FORGET_NO, p.label, Some(TvAct::ForgetNo)),
         ] {
@@ -672,7 +697,8 @@ pub fn build_train_view(out: &mut Scene, inp: &SceneInput, tv: &TrainView) {
             }
             x += w + advance();
         }
-    } else if let Some(s) = other_waiting(inp.view, snap).and_then(|(t, _)| waiting_strip(snap, t))
+    } else if let Some(s) =
+        other_waiting(inp.view, snap).and_then(|(t, id)| waiting_strip(snap, t, &id))
     {
         let w = s.chars().count() as f32 * advance();
         text(out, MARGIN, g.strip_y, w, &s, p.wait);
@@ -717,7 +743,7 @@ pub fn build_train_view(out: &mut Scene, inp: &SceneInput, tv: &TrainView) {
     draw_lines(out, &p, pc, &lines, first_for_highlight(&lines, shown));
 
     let cc = content(g.conv);
-    let lines = conv_lines(tv, g.conv_chars);
+    let lines = crate::train_view::cached_lines(tv, g.conv_chars);
     let first = lines.len().saturating_sub(g.conv_rows + tv.back);
     draw_lines(out, &p, cc, &lines, first);
 
