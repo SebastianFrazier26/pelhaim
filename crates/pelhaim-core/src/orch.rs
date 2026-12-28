@@ -274,6 +274,11 @@ pub enum OrchEvent {
         train: Option<TrainId>,
         reason: String,
     },
+    /// The conversation writer stopped saving; it keeps draining and discarding.
+    ConversationsFailed {
+        reason: String,
+    },
+    ConversationsResumed,
 }
 
 /// A job whose failure `Command::RetryJob` can run again, named by its Failure alert's id
@@ -307,6 +312,9 @@ impl RetryableJob {
         })
     }
 }
+
+/// The id of the conversation writer's one Failure alert.
+pub const CONVERSATIONS_ALERT: &str = "conversations-failed";
 
 /// In every refusal the train push block produces (`pelhaim::train_env`).
 pub const PUSH_BLOCKED_MARK: &str = "pelhaim-push-blocked";

@@ -24,6 +24,7 @@ fn decision(id: i64, title: &str, why: &str) -> Decision {
         written_to_md: false,
         project_name: None,
         plan_step: None,
+        session: None,
     }
 }
 

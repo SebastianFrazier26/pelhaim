@@ -304,6 +304,11 @@ fn log_event(e: &OrchEvent) {
         OrchEvent::ReviewCaptureFailed { station, .. } => {
             tracing::warn!(what = "capture review", station = station.0, "job failed");
         }
+        // The reason can name a path, so only the kind is logged.
+        OrchEvent::ConversationsFailed { .. } => {
+            tracing::warn!("saving conversations stopped");
+        }
+        OrchEvent::ConversationsResumed => tracing::info!("saving conversations resumed"),
         _ => {}
     }
 }

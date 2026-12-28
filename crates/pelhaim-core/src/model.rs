@@ -170,6 +170,12 @@ pub struct Train {
     pub version_untested: bool,
     #[serde(skip)]
     pub tail: Vec<String>,
+    /// Memory only, like `tail`: never in a serialized snapshot or the remote.
+    #[serde(skip)]
+    pub checklist: Option<crate::conversation::Checklist>,
+    /// The newest tool call's one-line summary, cleared at turn end. Memory only.
+    #[serde(skip)]
+    pub current_tool: Option<String>,
     #[serde(default)]
     pub worktree: Option<Worktree>,
     /// The projected clock of the last station on its plan's final column.
@@ -392,6 +398,10 @@ pub struct Decision {
     /// The plan step whose train the decision was made for (M3b review's Decisions tab).
     #[serde(default)]
     pub plan_step: Option<(PlanId, String)>,
+    /// The session of the train whose alert the decision was made on, so observed trains
+    /// (and their reviews) have decisions too.
+    #[serde(default)]
+    pub session: Option<SessionKey>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug, Default)]

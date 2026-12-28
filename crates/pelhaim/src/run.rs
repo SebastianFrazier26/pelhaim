@@ -556,6 +556,7 @@ mod tests {
             written_to_md: false,
             project_name: None,
             plan_step: None,
+            session: None,
         }
     }
 

@@ -482,6 +482,7 @@ impl Engine {
             source_alert: Some(alert.clone()),
             at,
             plan_step: Some((plan, step)),
+            train: None,
         };
         self.decide(row, alert);
     }
@@ -907,6 +908,7 @@ impl Engine {
             source_alert: Some(alert.clone()),
             at,
             plan_step: None,
+            train: None,
         };
         self.decide(row, alert);
     }
@@ -937,6 +939,7 @@ impl Engine {
             source_alert: Some(alert.clone()),
             at,
             plan_step: None,
+            train: None,
         };
         self.effects.push(Effect::Job(Job::PushAndOpenPrs {
             alert: alert.clone(),

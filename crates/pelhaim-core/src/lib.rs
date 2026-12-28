@@ -1,3 +1,4 @@
+pub mod conversation;
 pub mod engine;
 pub mod event;
 pub mod ids;

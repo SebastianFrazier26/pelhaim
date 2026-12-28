@@ -173,6 +173,12 @@ pub enum Event {
         mechanism: Option<String>,
         on_battery: Option<bool>,
     },
+    /// The agent's own task list (Claude `TodoWrite`, Codex `update_plan`); the last one wins.
+    Checklist {
+        key: SessionKey,
+        items: Vec<crate::conversation::ChecklistItem>,
+        at: Ts,
+    },
 }
 
 impl Event {
@@ -192,6 +198,7 @@ impl Event {
             | SubagentFinished { at, .. }
             | Failed { at, .. }
             | Activity { at, .. }
+            | Checklist { at, .. }
             | DecisionExported { at, .. } => Some(*at),
             _ => None,
         }
@@ -216,6 +223,7 @@ impl Event {
             | Failed { key, .. }
             | Activity { key, .. }
             | TranscriptTail { key, .. }
+            | Checklist { key, .. }
             | SessionReset { key }
             | SessionGone { key } => Some(key),
             SpawnRequested { parent, .. } => Some(parent),

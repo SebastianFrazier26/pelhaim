@@ -767,6 +767,7 @@ fn decisions_command_lists_up_to_ten() {
         written_to_md: true,
         project_name: None,
         plan_step: None,
+        session: None,
     };
     snap.decisions_recent = (0..12)
         .map(|i| pelhaim_core::Decision {

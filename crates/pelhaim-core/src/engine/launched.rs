@@ -77,7 +77,8 @@ fn set_session(e: &mut Event, to: SessionKey) -> bool {
         | WorkStarted { key, .. }
         | Failed { key, .. }
         | Activity { key, .. }
-        | TranscriptTail { key, .. } => key,
+        | TranscriptTail { key, .. }
+        | Checklist { key, .. } => key,
         SpawnRequested { parent, .. } => parent,
         _ => return false,
     };
@@ -448,6 +449,7 @@ impl Engine {
             source_alert: Some(aid.clone()),
             at: self.now,
             plan_step: self.plan_step_of_train(train),
+            train: Some(train),
         });
         let kind = AlertKind::ParkedDefault {
             question,
@@ -505,6 +507,7 @@ impl Engine {
             source_alert: Some(AlertId(format!("{}:answer", alert.0))),
             at,
             plan_step: train.and_then(|t| self.plan_step_of_train(t)),
+            train,
         });
         if let ParkAnswer::Override(text) = a {
             match train.filter(|&t| self.drives(t)) {
@@ -620,6 +623,7 @@ impl Engine {
         self.recover(train);
         let t = self.train_mut(train);
         t.counters.turns += 1;
+        t.current_tool = None;
         t.position.berthed = true;
         let waiting = matches!(t.state, TrainState::Waiting(_));
         if matches!(t.state, TrainState::Working | TrainState::ProbablyWaiting) {
