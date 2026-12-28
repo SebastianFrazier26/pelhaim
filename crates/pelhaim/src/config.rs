@@ -345,6 +345,8 @@ impl Default for ReviewCfg {
     }
 }
 
+pub const KEEP_DAYS_MAX: u32 = 36_500;
+
 /// M3c saved conversations (spec §5; answers Q3 and Q4): kept 90 days and 2 GiB at most,
 /// masked by default. `save = false` stops all writing; saved files stay until retention or
 /// `forget`.
@@ -707,6 +709,13 @@ impl Config {
                 "must be at least 1 (to stop saving, set save = false)",
             ));
         }
+        // Past this the retention cutoff overflows `chrono::Duration` and panics.
+        if self.conversations.keep_days > KEEP_DAYS_MAX {
+            return Err(invalid(
+                "conversations.keep_days",
+                "must be at most 36500 (100 years)",
+            ));
+        }
         if !is_branch_prefix(&self.git.branch_prefix) {
             return Err(invalid(
                 "git.branch_prefix",
@@ -1025,6 +1034,15 @@ mod tests {
         assert!(!l.config.conversations.save);
         let msg = err_text("[conversations]\nkeep_days = 0\n");
         assert!(msg.contains("conversations.keep_days"), "{msg}");
+        let msg = err_text("[conversations]\nkeep_days = 4000000000\n");
+        assert!(msg.contains("at most 36500"), "{msg}");
+        assert!(
+            load_str(
+                "[conversations]\nkeep_days = 36500\n",
+                MapEnv::new("/tmp/h")
+            )
+            .is_ok()
+        );
     }
 
     #[test]

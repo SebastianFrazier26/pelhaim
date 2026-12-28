@@ -364,6 +364,12 @@ impl Shared {
     /// A launched train's, a Codex thread's or the planner's key: the writer drops observe's
     /// copy of that session (the launch stream is saved instead).
     async fn note_launched_key(&self, e: &OrchEvent) {
+        if let OrchEvent::Exited { train, .. } | OrchEvent::ProcessEnded { train } = e {
+            if let Some(c) = self.conv() {
+                let _ = c.cmds.send(ConvCmd::TrainEnded(*train)).await;
+            }
+            return;
+        }
         let key = match e {
             OrchEvent::Launched { key: Some(k), .. }
             | OrchEvent::ThreadKnown { key: k, .. }

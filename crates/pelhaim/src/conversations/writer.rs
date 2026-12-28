@@ -57,6 +57,9 @@ pub enum ConvCmd {
     /// Taken over in a terminal: observe saves it from now on.
     TakenOver(SessionKey),
     Retry,
+    /// A train's process ended: lines still held for it (a Codex train that never named
+    /// its thread) can no longer be keyed, so they are dropped.
+    TrainEnded(TrainId),
     /// Fsyncs and sends the index batch now; replies once done.
     Flush(Option<oneshot::Sender<()>>),
     Shutdown,
@@ -398,6 +401,11 @@ impl Writer {
                 self.launched.remove(&k);
             }
             ConvCmd::Retry => self.retry().await,
+            ConvCmd::TrainEnded(t) => {
+                if let Some((_, held)) = self.held.remove(&t) {
+                    self.dropped += held.len() as u64;
+                }
+            }
             ConvCmd::Flush(reply) => {
                 self.flush();
                 if let Some(r) = reply {

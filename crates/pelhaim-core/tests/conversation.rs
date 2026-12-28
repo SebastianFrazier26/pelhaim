@@ -233,6 +233,15 @@ fn key_file_name_refuses_dotdot_and_long() {
     assert_eq!(key_from_file_name("a/b.jsonl"), None);
     assert_eq!(key_from_file_name("a%2.jsonl"), None);
     assert_eq!(key_from_file_name("a%41.jsonl"), None, "non-canonical");
+    assert_eq!(
+        key_from_file_name("claude%3aS1.jsonl"),
+        None,
+        "lower-case hex"
+    );
+    assert_eq!(
+        key_from_file_name("claude%3AS1.jsonl"),
+        Some(SessionKey("claude:S1".into()))
+    );
     assert_eq!(key_from_file_name("a.json"), None);
 }
 

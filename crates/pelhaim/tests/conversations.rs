@@ -1248,3 +1248,17 @@ fn writer_forget_tombstones_before_deleting() {
     w.flush();
     assert_eq!(line_texts(&rig.file("claude:S1")), ["one"]);
 }
+
+/// Review nit: a Codex train that ends without naming its thread frees the lines held for it.
+#[test]
+fn held_lines_dropped_when_train_ends_without_a_key() {
+    let rig = Rig::new();
+    let w = rig.start();
+    w.send(launch(None, "{\"type\":\"turn.started\"}"));
+    w.cmd(ConvCmd::TrainEnded(TrainId(1)));
+    w.flush();
+    // The same train's next process names a thread: only its own lines are saved.
+    w.send(launch(Some("codex:T2"), "{\"type\":\"thread.started\"}"));
+    w.flush();
+    assert_eq!(line_texts(&rig.file("codex:T2")).len(), 1);
+}

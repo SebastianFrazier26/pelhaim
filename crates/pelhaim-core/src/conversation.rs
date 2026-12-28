@@ -519,6 +519,13 @@ pub fn decode_name(s: &str) -> Option<String> {
         match b[i] {
             b'%' => {
                 let hex = s.get(i + 1..i + 3)?;
+                // Only the upper-case form `encode_name` writes, so one name has one file.
+                if !hex
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(&c))
+                {
+                    return None;
+                }
                 let v = u8::from_str_radix(hex, 16).ok()?;
                 if keep_byte(v) {
                     return None;
