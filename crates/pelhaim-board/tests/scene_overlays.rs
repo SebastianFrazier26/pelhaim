@@ -592,9 +592,9 @@ fn inset_snapshot_contains_clip_and_state_word() {
         actions,
         [
             InsetAction::Close,
+            InsetAction::TrainView,
             InsetAction::OpenCwd,
-            InsetAction::CopySessionId,
-            InsetAction::TrainView
+            InsetAction::CopySessionId
         ]
     );
     let hits: Vec<_> = s

@@ -398,10 +398,12 @@ pub fn draw(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     ov.hit(out, close, Hit::InsetAction(InsetAction::Close));
     let buttons_y = body.y + body.h - LINE_H - 2.0;
     let selected = selected_agent(inp.snap, t.id, inp.view.inset_agent);
-    let actions = selected
+    let mut actions = selected
         .and_then(|id| inp.snap.trains.get(&id))
         .map(|a| agent_actions(inp.snap, a))
         .unwrap_or_default();
+    // Flowed with the agent's actions, so it wraps inside the frame like they do.
+    actions.push((InsetAction::TrainView, TRAIN_VIEW));
     let action_rows = flow_buttons(&actions, wc);
     let text_end = buttons_y - action_rows.len() as f32 * LINE_H;
     let mut y = body.y + 16.0;
@@ -450,15 +452,6 @@ pub fn draw(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
         p.idle,
     );
     ov.hit(out, b2, Hit::InsetAction(InsetAction::CopySessionId));
-    let b3 = ov.button(
-        &mut out.list,
-        TRAIN_VIEW,
-        b2.x + b2.w + 6.0,
-        buttons_y,
-        Cut::C5x7,
-        p.idle,
-    );
-    ov.hit(out, b3, Hit::InsetAction(InsetAction::TrainView));
 }
 
 /// Proposal (plan Task 10).
