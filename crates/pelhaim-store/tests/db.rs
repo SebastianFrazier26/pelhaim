@@ -1,6 +1,7 @@
 use chrono::{NaiveDate, TimeZone, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pelhaim_core::conversation::{ConvFile, ConvKind};
 use pelhaim_core::review::{
@@ -1435,4 +1436,167 @@ fn conversations_not_in_events_table() {
         .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
         .unwrap();
     assert_eq!(events, 0);
+}
+
+// M3c Task 7: masking saved reviews and the schema 5 backup.
+
+/// Made up; matches the AWS key shape only.
+const FAKE_AWS: &str = "AKIAFAKEFAKEFAKEFAKE";
+
+fn secret_review(plan: u32, step: &str) -> StationReview {
+    StationReview {
+        notes: Some(format!("the deploy key is {FAKE_AWS}")),
+        ..review(plan, step, 1, "abc")
+    }
+}
+
+fn mask(r: &mut StationReview) {
+    pelhaim_core::redact::redact_review(r);
+}
+
+fn bytes_contain(path: &Path, needle: &str) -> bool {
+    std::fs::read(path)
+        .map(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        .unwrap_or(false)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(suffix);
+    p.into()
+}
+
+#[test]
+fn masked_review_secret_absent_from_db_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.save_review(&secret_review(4, "a"), t(1), 0).unwrap();
+    s.truncate_wal(Duration::from_millis(10), Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        bytes_contain(&path, FAKE_AWS),
+        "the sentinel is on disk first"
+    );
+
+    assert_eq!(s.mask_reviews(1, mask).unwrap(), 1);
+    assert!(
+        s.truncate_wal(Duration::from_millis(10), Duration::from_secs(1))
+            .unwrap()
+    );
+    assert!(!bytes_contain(&path, FAKE_AWS), "pelhaim.db still holds it");
+    assert!(
+        !bytes_contain(&sidecar(&path, "-wal"), FAKE_AWS),
+        "the WAL still holds it"
+    );
+    let notes = s.review(PlanId(4), "a").unwrap().unwrap().notes.unwrap();
+    assert!(notes.contains("[redacted:aws]"), "{notes}");
+    assert!(s.reviews_masked_below(1).unwrap().is_empty());
+}
+
+#[test]
+fn rules_version_bump_masks_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.save_review(&secret_review(4, "a"), t(1), 0).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let count = |r: &mut StationReview| {
+        calls.set(calls.get() + 1);
+        mask(r);
+    };
+    assert_eq!(s.mask_reviews(1, count).unwrap(), 1);
+    assert_eq!(s.mask_reviews(1, count).unwrap(), 0, "once per version");
+    assert_eq!(
+        s.mask_reviews(2, count).unwrap(),
+        1,
+        "a new rules version runs again"
+    );
+    assert_eq!(calls.get(), 2);
+}
+
+#[test]
+fn wal_checkpoint_busy_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.save_review(&secret_review(4, "a"), t(1), 0).unwrap();
+    // A reader in a transaction pins the WAL, so the truncating checkpoint is busy.
+    let reader = Connection::open(&path).unwrap();
+    reader.busy_timeout(Duration::from_millis(1)).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let n: i64 = reader
+        .query_row("SELECT count(*) FROM station_reviews", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+    s.save_review(&review(4, "b", 1, "def"), t(2), 0).unwrap();
+    assert!(
+        !s.truncate_wal(Duration::from_millis(20), Duration::from_millis(200))
+            .unwrap(),
+        "busy while the reader holds the WAL"
+    );
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        reader.execute_batch("COMMIT").unwrap();
+        drop(reader);
+    });
+    assert!(
+        s.truncate_wal(Duration::from_millis(50), Duration::from_secs(10))
+            .unwrap(),
+        "truncated once the reader let go"
+    );
+    release.join().unwrap();
+    assert_eq!(
+        std::fs::metadata(sidecar(&path, "-wal")).unwrap().len(),
+        0,
+        "the WAL is empty"
+    );
+}
+
+#[test]
+fn schema5_backup_masked_after_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v5_file(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        let r = secret_review(4, "b");
+        conn.execute(
+            "INSERT INTO station_reviews(plan_id, step, capture_seq, head, brief_json, body_json, at) VALUES (4, 'b', 1, 'abc', ?1, ?2, '2026-12-23T10:00:00Z')",
+            rusqlite::params![
+                serde_json::to_string(&r.brief()).unwrap(),
+                serde_json::to_string(&r).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    drop(Store::open(&path).unwrap());
+    let baks = pelhaim_store::schema5_backups(&path);
+    assert_eq!(baks, [dir.path().join("pelhaim.db.schema5.bak")]);
+    let bak = &baks[0];
+    assert!(bytes_contain(bak, FAKE_AWS));
+
+    let n = pelhaim_store::mask_backup(bak, pelhaim_core::redact::redact_review).unwrap();
+    assert_eq!(n, 1, "only the row with a hit is rewritten");
+    assert!(!bytes_contain(bak, FAKE_AWS), "the backup still holds it");
+    assert_eq!(user_version(bak), 5, "still a schema 5 backup");
+    for s in ["-wal", "-shm", "-journal"] {
+        assert!(!sidecar(bak, s).exists(), "{s} left beside the backup");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(bak).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let body: String = Connection::open(bak)
+        .unwrap()
+        .query_row(
+            "SELECT body_json FROM station_reviews WHERE step = 'b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(body.contains("[redacted:aws]"));
+    let again = pelhaim_store::mask_backup(bak, pelhaim_core::redact::redact_review).unwrap();
+    assert_eq!(again, 0, "a second run changes nothing");
 }

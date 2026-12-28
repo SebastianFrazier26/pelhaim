@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
+use pelhaim_core::redact::{RULES_VERSION, redact_review, redact_text};
 use pelhaim_core::review::{LoadedReview, ReviewKey, StationReview};
-use pelhaim_core::{Decision, Event, Input, OwnerEvent, Ts};
-use pelhaim_store::Store;
+use pelhaim_core::{Choice, Decision, Event, Input, OwnerEvent, Ts};
 use pelhaim_store::decision_log::{LogProject, open_decisions, write_decision};
+use pelhaim_store::{Store, mask_backup, schema5_backups};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::conversations::{ConvIndexOp, apply_ops};
@@ -28,6 +30,21 @@ pub enum StoreJob {
 /// `None` is sent by `Drop`: the thread stops there even while another sender (the
 /// conversation writer's) is still alive, so shutdown never waits on it.
 type Msg = Option<StoreJob>;
+
+/// Open questions 3 (a) and 5 (b), M3b answer 4 (a): what the worker masks.
+#[derive(Clone, Default, Debug)]
+pub struct Masking {
+    /// `[conversations] redact`: reviews, decisions, answers (and the alert text in them) are
+    /// masked before they are saved or written to `DECISION-LOG.md`.
+    pub redact: bool,
+    /// The database file, in board modes: before its first job the worker masks the saved
+    /// reviews below `RULES_VERSION` and the schema 5 upgrade backups beside it.
+    pub startup: Option<PathBuf>,
+}
+
+/// While a reader holds the WAL, the truncating checkpoint is retried this often, this long.
+const WAL_RETRY_EVERY: Duration = Duration::from_millis(100);
+const WAL_RETRY_FOR: Duration = Duration::from_secs(10);
 
 pub struct StoreWorker {
     jobs: Option<std_mpsc::Sender<Msg>>,
@@ -54,16 +71,30 @@ impl StoreWorker {
         projects: Vec<LogProject>,
         back: mpsc::Sender<Input>,
     ) -> StoreWorker {
+        Self::spawn_masked(store, log_path, projects, back, Masking::default())
+    }
+
+    pub fn spawn_masked(
+        store: Store,
+        log_path: PathBuf,
+        projects: Vec<LogProject>,
+        back: mpsc::Sender<Input>,
+        masking: Masking,
+    ) -> StoreWorker {
         let (tx, rx) = std_mpsc::channel();
         let mut w = Worker {
             store,
             log_path,
             projects,
             back,
+            redact: masking.redact,
         };
         let thread = std::thread::Builder::new()
             .name("pelhaim-store".into())
             .spawn(move || {
+                if let Some(db) = masking.startup.filter(|_| masking.redact) {
+                    w.mask_saved(&db);
+                }
                 for job in rx.iter().map_while(|m| m) {
                     w.run(job);
                 }
@@ -108,12 +139,42 @@ struct Worker {
     log_path: PathBuf,
     projects: Vec<LogProject>,
     back: mpsc::Sender<Input>,
+    redact: bool,
 }
 
 impl Worker {
+    /// Counts only in the log. The checkpoint runs at every start, so one that found the
+    /// WAL held is retried next time even when no row is left to mask.
+    fn mask_saved(&mut self, db: &Path) {
+        match self.store.mask_reviews(RULES_VERSION, |r| {
+            redact_review(r);
+        }) {
+            Ok(n) if n > 0 => tracing::info!(reviews = n, "saved reviews masked"),
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "masking saved reviews failed"),
+        }
+        match self.store.truncate_wal(WAL_RETRY_EVERY, WAL_RETRY_FOR) {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!(
+                "the database WAL could not be truncated; trying again at the next start"
+            ),
+            Err(e) => tracing::warn!(error = %e, "truncating the database WAL failed"),
+        }
+        for bak in schema5_backups(db) {
+            match mask_backup(&bak, redact_review) {
+                Ok(n) if n > 0 => tracing::info!(reviews = n, "upgrade backup masked"),
+                Ok(_) => {}
+                Err(e) => tracing::error!(error = %e, "masking the upgrade backup failed"),
+            }
+        }
+    }
+
     fn run(&mut self, job: StoreJob) {
         match job {
-            StoreJob::Persist(ev, at) => {
+            StoreJob::Persist(mut ev, at) => {
+                if self.redact {
+                    mask_event(&mut ev);
+                }
                 if let Err(e) = self.store.append(&ev, at) {
                     tracing::error!(kind = owner_kind(&ev), error = %e, "persisting owner event failed");
                     self.reply(Event::StoreWriteFailed {
@@ -122,7 +183,10 @@ impl Worker {
                     });
                 }
             }
-            StoreJob::Export(d) => {
+            StoreJob::Export(mut d) => {
+                if self.redact {
+                    mask_decision(&mut d);
+                }
                 let event = self.export(&d);
                 self.reply(event);
             }
@@ -132,8 +196,14 @@ impl Worker {
                 }
             }
             // No transcript text in the log: ids only.
-            StoreJob::SaveReview(r, at) => {
-                if let Err(e) = self.store.save_review(&r, at, 0) {
+            StoreJob::SaveReview(mut r, at) => {
+                let masked = if self.redact {
+                    redact_review(&mut r);
+                    RULES_VERSION
+                } else {
+                    0
+                };
+                if let Err(e) = self.store.save_review(&r, at, masked) {
                     tracing::error!(seq = r.capture_seq, error = %e, "saving a review failed");
                 }
             }
@@ -225,6 +295,30 @@ impl Worker {
         if self.back.blocking_send(Input::Event(ev)).is_err() {
             tracing::debug!("engine stopped; store reply dropped");
         }
+    }
+}
+
+/// Open question 5 (b): only new text is masked; what is already saved is not rewritten.
+fn mask_event(ev: &mut OwnerEvent) {
+    match ev {
+        OwnerEvent::Answered {
+            choice: Choice::Text(t),
+            ..
+        } => mask(t),
+        OwnerEvent::DecisionLogged(d) => mask_decision(d),
+        _ => {}
+    }
+}
+
+fn mask_decision(d: &mut Decision) {
+    mask(&mut d.title);
+    mask(&mut d.why);
+}
+
+fn mask(s: &mut String) {
+    let r = redact_text(s);
+    if r.total() > 0 {
+        *s = r.text.into_owned();
     }
 }
 
@@ -545,5 +639,218 @@ mod tests {
             branch_scope: pelhaim_core::review::BranchScope::Head,
         };
         assert_eq!(ask(observed), None);
+    }
+
+    // M3c Task 7: masking in the store worker.
+
+    /// Made up; matches the AWS key shape only.
+    const FAKE_AWS: &str = "AKIAFAKEFAKEFAKEFAKE";
+
+    fn masked_worker(
+        f: &Fixture,
+        redact: bool,
+        startup: bool,
+    ) -> (StoreWorker, mpsc::Receiver<Input>) {
+        let (tx, rx) = mpsc::channel(16);
+        let w = StoreWorker::spawn_masked(
+            Store::open(&f.db).unwrap(),
+            f.log.clone(),
+            vec![LogProject::new("ethica", "ETHICA", None)],
+            tx,
+            Masking {
+                redact,
+                startup: startup.then(|| f.db.clone()),
+            },
+        );
+        (w, rx)
+    }
+
+    fn secret_review(step: &str) -> StationReview {
+        let mut r = pelhaim_core::testkit::sample_review(pelhaim_core::PlanId(4), step, 1);
+        r.files[0].hunks[0].lines[0].text = format!("let key = \"{FAKE_AWS}\";");
+        r
+    }
+
+    fn db_text(f: &Fixture, sql: &str) -> String {
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.join("\n")
+    }
+
+    fn secret_decision() -> Decision {
+        Decision {
+            title: format!("Use {FAKE_AWS} for the bucket"),
+            why: format!("Which key? {FAKE_AWS}"),
+            ..decision("ethica")
+        }
+    }
+
+    #[test]
+    fn new_review_saved_masked() {
+        let f = fixture(Some(LOG));
+        {
+            let (w, _rx) = masked_worker(&f, true, false);
+            w.send(StoreJob::SaveReview(
+                Box::new(secret_review("a")),
+                chrono::Utc::now(),
+            ));
+        }
+        let s = Store::open(&f.db).unwrap();
+        let r = s.review(pelhaim_core::PlanId(4), "a").unwrap().unwrap();
+        let line = &r.files[0].hunks[0].lines[0].text;
+        assert!(line.contains("[redacted:aws]"), "{line}");
+        assert!(s.reviews_masked_below(RULES_VERSION).unwrap().is_empty());
+        assert!(!db_text(&f, "SELECT body_json FROM station_reviews").contains(FAKE_AWS));
+    }
+
+    #[test]
+    fn redact_off_leaves_reviews() {
+        let f = fixture(Some(LOG));
+        {
+            let mut s = Store::open(&f.db).unwrap();
+            s.save_review(&secret_review("a"), chrono::Utc::now(), 0)
+                .unwrap();
+        }
+        {
+            let (w, _rx) = masked_worker(&f, false, true);
+            w.send(StoreJob::SaveReview(
+                Box::new(secret_review("b")),
+                chrono::Utc::now(),
+            ));
+        }
+        let s = Store::open(&f.db).unwrap();
+        assert_eq!(s.reviews_masked_below(1).unwrap().len(), 2);
+        assert_eq!(
+            db_text(&f, "SELECT body_json FROM station_reviews")
+                .matches(FAKE_AWS)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn startup_masks_old_reviews_once() {
+        let f = fixture(Some(LOG));
+        {
+            let mut s = Store::open(&f.db).unwrap();
+            s.save_review(&secret_review("a"), chrono::Utc::now(), 0)
+                .unwrap();
+        }
+        drop(masked_worker(&f, true, true));
+        let body = db_text(&f, "SELECT body_json FROM station_reviews");
+        assert!(!body.contains(FAKE_AWS) && body.contains("[redacted:aws]"));
+        assert!(
+            Store::open(&f.db)
+                .unwrap()
+                .reviews_masked_below(RULES_VERSION)
+                .unwrap()
+                .is_empty()
+        );
+        drop(masked_worker(&f, true, true));
+        assert_eq!(db_text(&f, "SELECT body_json FROM station_reviews"), body);
+    }
+
+    /// A backup written before a crash that stopped the first pass is masked at the next
+    /// start, as is one masked already left alone.
+    #[test]
+    fn schema5_backup_masked_after_crash_before_pass() {
+        let f = fixture(Some(LOG));
+        drop(Store::open(&f.db).unwrap());
+        let bak = pelhaim_store::backup_path(&f.db, 5);
+        {
+            let conn = rusqlite::Connection::open(&bak).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE station_reviews(plan_id INTEGER NOT NULL, step TEXT NOT NULL, capture_seq INTEGER NOT NULL, head TEXT NOT NULL, brief_json TEXT NOT NULL, body_json TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(plan_id, step));
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+            let r = secret_review("a");
+            conn.execute(
+                "INSERT INTO station_reviews VALUES (4, 'a', 1, 'abc', ?1, ?2, '2026-12-23T10:00:00Z')",
+                rusqlite::params![
+                    serde_json::to_string(&r.brief()).unwrap(),
+                    serde_json::to_string(&r).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        drop(masked_worker(&f, true, true));
+        let raw = std::fs::read(&bak).unwrap();
+        assert!(
+            !raw.windows(FAKE_AWS.len())
+                .any(|w| w == FAKE_AWS.as_bytes())
+        );
+        let v: i64 = rusqlite::Connection::open(&bak)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 5);
+    }
+
+    #[test]
+    fn answered_text_masked_in_events_row() {
+        let f = fixture(Some(LOG));
+        {
+            let (w, _rx) = masked_worker(&f, true, false);
+            w.send(StoreJob::Persist(
+                OwnerEvent::Answered {
+                    alert: AlertId("q:claude:S1:toolu_q".into()),
+                    choice: Choice::Text(format!("use {FAKE_AWS}")),
+                    origin: Origin::Local,
+                },
+                chrono::Utc::now(),
+            ));
+        }
+        let events = db_text(&f, "SELECT payload_json FROM events");
+        assert!(events.contains("[redacted:aws]"), "{events}");
+        assert!(!events.contains(FAKE_AWS));
+    }
+
+    #[test]
+    fn decision_logged_masked_in_db() {
+        let f = fixture(Some(LOG));
+        {
+            let (w, _rx) = masked_worker(&f, true, false);
+            w.send(StoreJob::Persist(
+                OwnerEvent::DecisionLogged(secret_decision()),
+                chrono::Utc::now(),
+            ));
+        }
+        let d = &Store::open(&f.db).unwrap().decisions(10).unwrap()[0];
+        assert_eq!(d.title, "Use [redacted:aws] for the bucket");
+        assert_eq!(d.why, "Which key? [redacted:aws]");
+        let raw = db_text(&f, "SELECT payload_json FROM events");
+        assert!(!raw.contains(FAKE_AWS));
+    }
+
+    #[test]
+    fn export_writes_masked_entry() {
+        let f = fixture(Some(LOG));
+        let (w, mut rx) = masked_worker(&f, true, false);
+        w.send(StoreJob::Export(secret_decision()));
+        assert!(matches!(recv(&mut rx), Event::DecisionExported { .. }));
+        let doc = std::fs::read_to_string(&f.log).unwrap();
+        assert!(doc.contains("Use [redacted:aws] for the bucket"), "{doc}");
+        assert!(!doc.contains(FAKE_AWS));
+    }
+
+    #[test]
+    fn redact_off_leaves_decisions() {
+        let f = fixture(Some(LOG));
+        let (w, mut rx) = masked_worker(&f, false, false);
+        w.send(StoreJob::Persist(
+            OwnerEvent::DecisionLogged(secret_decision()),
+            chrono::Utc::now(),
+        ));
+        w.send(StoreJob::Export(secret_decision()));
+        assert!(matches!(recv(&mut rx), Event::DecisionExported { .. }));
+        drop(w);
+        assert!(std::fs::read_to_string(&f.log).unwrap().contains(FAKE_AWS));
+        assert!(db_text(&f, "SELECT payload_json FROM events").contains(FAKE_AWS));
     }
 }

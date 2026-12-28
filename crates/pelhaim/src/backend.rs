@@ -6,6 +6,7 @@ use std::time::Duration;
 use pelhaim_adapters::conv::{ConvSink, Origin as ConvOrigin, RawLine};
 use pelhaim_board::input::LOG_KEEP;
 use pelhaim_board::{CardRow, Mark, UiAction};
+use pelhaim_core::redact::redact_review;
 use pelhaim_core::review::{
     LoadedReview, ReviewKey, ReviewMissing, ReviewStatus, StationReview, observed_window,
 };
@@ -54,6 +55,9 @@ pub struct ReviewSource {
     git_bin: PathBuf,
     limit: Duration,
     retry_after: Duration,
+    /// `[conversations] redact`: an observed review is masked before it is cached, as a
+    /// saved one is before it is saved.
+    redact: bool,
 }
 
 /// Review fix 2026-12-23: a lookup that failed for a reason that may pass (the engine's
@@ -75,6 +79,7 @@ impl ReviewSource {
             git_bin: git_bin(env),
             limit: GitLimits::default().other,
             retry_after: REVIEW_RETRY_AFTER,
+            redact: cfg.conversations.redact,
         }
     }
 }
@@ -289,30 +294,34 @@ async fn observed_review(
             return Outcome::Transient;
         }
     };
-    Outcome::Ready(Box::new(LoadedReview {
-        review: StationReview {
-            key: ReviewKey::Observed {
-                repo_dir: dir,
-                from,
-                to,
-                branch_scope: scope,
-            },
-            head: String::new(),
-            base: String::new(),
-            summary: String::new(),
-            notes: None,
-            started: st.started,
-            closed: st.closed,
-            estimate_secs: st.estimate_secs,
-            files: Vec::new(),
-            commits,
-            checks: Vec::new(),
-            truncated: false,
-            approximate: true,
-            uncommitted: None,
-            capture_seq: 0,
-            max_diff: None,
+    let mut review = StationReview {
+        key: ReviewKey::Observed {
+            repo_dir: dir,
+            from,
+            to,
+            branch_scope: scope,
         },
+        head: String::new(),
+        base: String::new(),
+        summary: String::new(),
+        notes: None,
+        started: st.started,
+        closed: st.closed,
+        estimate_secs: st.estimate_secs,
+        files: Vec::new(),
+        commits,
+        checks: Vec::new(),
+        truncated: false,
+        approximate: true,
+        uncommitted: None,
+        capture_seq: 0,
+        max_diff: None,
+    };
+    if src.src.redact {
+        redact_review(&mut review);
+    }
+    Outcome::Ready(Box::new(LoadedReview {
+        review,
         decisions: Vec::new(),
     }))
 }
@@ -642,6 +651,7 @@ mod tests {
             git_bin: PathBuf::from("/nonexistent/git"),
             limit: Duration::from_secs(10),
             retry_after: REVIEW_RETRY_AFTER,
+            redact: false,
         }
     }
 
@@ -775,7 +785,9 @@ mod tests {
             );
         };
         git(&["init", "-q", "-b", "main"], None);
-        for (msg, at) in [("before", "09:50:00"), ("inside", "10:10:00")] {
+        // Made up; matches the AWS key shape only. The cached copy must be masked.
+        let inside = "inside AKIAFAKEFAKEFAKEFAKE";
+        for (msg, at) in [("before", "09:50:00"), (inside, "10:10:00")] {
             git(&["commit", "-q", "--allow-empty", "-m", msg], Some(at));
         }
         git(&["checkout", "-q", "-b", "other"], None);
@@ -812,6 +824,7 @@ mod tests {
             git_bin: wrapper.clone(),
             limit: Duration::from_secs(30),
             retry_after: REVIEW_RETRY_AFTER,
+            redact: true,
         };
         let b = Backend::new(handle, rt.handle().clone(), src);
         assert_eq!(b.review(ids[0]), ReviewStatus::Loading);
@@ -832,8 +845,8 @@ mod tests {
             .collect();
         assert_eq!(
             subjects,
-            ["inside"],
-            "the checked-out branch, inside the window"
+            ["inside [redacted:aws]"],
+            "the checked-out branch, inside the window, masked before it is cached"
         );
         assert!(got.review.approximate);
         assert!(got.review.files.is_empty() && got.decisions.is_empty());
@@ -1123,6 +1136,7 @@ mod tests {
             git_bin: wrapper,
             limit: Duration::from_secs(30),
             retry_after: Duration::from_millis(50),
+            redact: false,
         };
         let (_rt, b) = spawned(engine, &root, src);
         assert_eq!(
@@ -1160,6 +1174,7 @@ mod tests {
             git_bin: wrapper,
             limit: Duration::from_secs(30),
             retry_after: Duration::from_millis(20),
+            redact: false,
         };
         let (_rt, b) = spawned(engine, &root, src);
         let want = 1 + REVIEW_RETRIES as usize;

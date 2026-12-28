@@ -369,7 +369,43 @@ impl Store {
 
     /// Runs `f` over every review masked below `version` and saves it back with
     /// `masked = version`, one transaction per row. Returns how many rows it rewrote.
+    /// `secure_delete` is on for the pass, so freed pages and cell space are zeroed and the
+    /// old text leaves the file too (once `truncate_wal` has run).
     pub fn mask_reviews(
+        &mut self,
+        version: u32,
+        f: impl Fn(&mut StationReview),
+    ) -> Result<usize, StoreError> {
+        self.conn.pragma_update(None, "secure_delete", "ON")?;
+        let n = self.mask_reviews_inner(version, f);
+        self.conn.pragma_update(None, "secure_delete", "OFF")?;
+        n
+    }
+
+    /// `PRAGMA wal_checkpoint(TRUNCATE)`, so the WAL no longer holds old pages. While a
+    /// reader holds the WAL the checkpoint reports busy; it is retried every `every` until
+    /// `within` has passed. `false` when it never got through.
+    pub fn truncate_wal(
+        &self,
+        every: std::time::Duration,
+        within: std::time::Duration,
+    ) -> Result<bool, StoreError> {
+        let until = std::time::Instant::now() + within;
+        loop {
+            let busy: i64 = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy == 0 {
+                return Ok(true);
+            }
+            if std::time::Instant::now() >= until {
+                return Ok(false);
+            }
+            std::thread::sleep(every);
+        }
+    }
+
+    fn mask_reviews_inner(
         &mut self,
         version: u32,
         f: impl Fn(&mut StationReview),
@@ -638,6 +674,79 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Every `<db>.schema5*.bak` beside `db`: the upgrade backups that still hold M3b's reviews.
+pub fn schema5_backups(db: &Path) -> Vec<std::path::PathBuf> {
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}.schema5");
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".bak"))
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Open question 3 (a): masks the reviews in a schema 5 upgrade backup. A plain connection,
+/// never `Store::open`, which would migrate the backup and write another one. Each row `f`
+/// changes is rewritten with `secure_delete` on, then the file is vacuumed; it stays at
+/// `user_version = 5` and 0600, with no journal left beside it. Returns the rows changed;
+/// rows already masked count none, so a second run (or a re-run after a crash) is cheap.
+pub fn mask_backup(
+    path: &Path,
+    f: impl Fn(&mut StationReview) -> u32,
+) -> Result<usize, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let has_reviews: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'station_reviews')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_reviews {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT plan_id, step, body_json FROM station_reviews")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut n = 0;
+    for (plan, step, body) in rows {
+        let mut r: StationReview = serde_json::from_str(&body)?;
+        if f(&mut r) == 0 {
+            continue;
+        }
+        conn.execute(
+            "UPDATE station_reviews SET body_json = ?1, brief_json = ?2 WHERE plan_id = ?3 AND step = ?4",
+            params![
+                serde_json::to_string(&r)?,
+                serde_json::to_string(&r.brief())?,
+                plan,
+                step
+            ],
+        )?;
+        n += 1;
+    }
+    if n > 0 {
+        conn.execute_batch("VACUUM")?;
+    }
+    drop(conn);
+    restrict(path)?;
+    Ok(n)
 }
 
 /// `<db>.schema<N>.bak`, the file as it was before an upgrade from schema N.

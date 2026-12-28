@@ -28,7 +28,7 @@ use crate::engine_task::{EngineHandle, JobRunner, input_channel};
 use crate::env::Env;
 use crate::keep_awake::{Holder, Os, detect};
 use crate::orchestrator::{ConvFeed, Orchestrator};
-use crate::store_worker::{StoreJob, StoreWorker};
+use crate::store_worker::{Masking, StoreJob, StoreWorker};
 
 pub const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DUMP_VIEWPORT: (f32, f32) = (1600.0, 900.0);
@@ -296,11 +296,15 @@ fn start(
     let cmds = conv_init.as_ref().map(|_| command_channel());
     let lines = conv_init.as_ref().map(|_| line_channel());
     let (tx, rx) = input_channel();
-    let worker = StoreWorker::spawn(
+    let worker = StoreWorker::spawn_masked(
         store,
         cfg.decision_log_path(env),
         log_projects(cfg),
         tx.clone(),
+        Masking {
+            redact: cfg.conversations.redact,
+            startup: Some(db.clone()),
+        },
     );
     let jobs: Option<Box<dyn JobRunner>> = if orchestrates {
         let exe = std::env::current_exe().context("finding pelhaim's own executable")?;
