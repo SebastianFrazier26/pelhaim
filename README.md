@@ -221,12 +221,19 @@ cargo run --release -p pelhaim -- plan --project <slug> "goal"
 cargo run --release -p pelhaim -- launch --project <slug> [--tool codex] [--estimate 2h] "prompt"
 cargo run --release -p pelhaim -- doctor      # CLI versions and launch flags, Codex resume keys, gh auth, project repos, config, data dir, log, keep-awake, GPU
 cargo run --release -p pelhaim -- decisions   # logged decisions, newest first; --open lists open ones
+cargo run --release -p pelhaim -- forget --session <key> | --project <slug> | --before <YYYY-MM-DD> | --all [--dry-run]
 cargo run --release -p pelhaim -- --headless --dump-scene out.json   # catch up once, write the scene, exit
 ```
 
 Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`, and for launch `worktrees/`, `plans/` (plan files for editing), `launch/` (each train's MCP config and schema file) and `terminal/` (take-over and editor scripts).
 
 This build stores plans, stations, pushed branch heads and station reviews at database schema 5. Its first run backs up the database (`pelhaim.db.schema4.bak`, or the next free name) and migrates it; an older pelhaim (schema 4 or earlier), such as a previously installed app, then refuses to open it.
+
+### Forgetting saved conversations
+
+`pelhaim forget` deletes saved conversations: one session (`--session claude:<id>`), a project's (`--project <slug>`), every file last written before a date (`--before 2026-12-01`, local midnight), or all of them (`--all`, which includes the console's monthly files). Give exactly one. It deletes the files and their index rows, prints one line per file, and marks each session as forgotten, so it is never saved again, even while it goes on running or from a copy pelhaim reads again later. The console is not marked: new console rows are saved into a fresh file. `--dry-run` prints the same and deletes nothing. It refuses while the board runs (quit pelhaim first, or use `[Forget]` in the train view); on a database this build has never opened, there is nothing saved and it changes nothing.
+
+It does not delete the stop reviews and decisions pelhaim keeps in `pelhaim.db`, the entries in `DECISION-LOG.md`, the `pelhaim.db` upgrade backups, Time Machine or other backup copies, or the session files Claude Code and Codex keep in `~/.claude` and `~/.codex`.
 
 Run the tests with `cargo test --workspace`.
 

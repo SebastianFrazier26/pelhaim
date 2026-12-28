@@ -152,9 +152,10 @@ impl BoardMode {
                 estimate_secs: estimate,
                 prompt,
             },
-            None | Some(Cmd::Doctor | Cmd::Decisions { .. } | Cmd::McpStep { .. }) => {
-                BoardMode::Configured
-            }
+            None
+            | Some(
+                Cmd::Doctor | Cmd::Decisions { .. } | Cmd::McpStep { .. } | Cmd::Forget { .. },
+            ) => BoardMode::Configured,
         }
     }
 
@@ -598,6 +599,24 @@ pub fn dump_scene(loaded: &Loaded, env: &dyn Env, out: &Path) -> anyhow::Result<
 }
 
 /// Read-only: never creates the store or the log.
+/// `pelhaim forget`: what it removed, or why it refused.
+pub fn forget(
+    loaded: &Loaded,
+    env: &dyn Env,
+    sel: &crate::conversations::forget::Selector,
+    dry_run: bool,
+) -> anyhow::Result<String> {
+    crate::conversations::forget::run(
+        &loaded.config,
+        env,
+        sel,
+        dry_run,
+        local_offset(),
+        chrono::Utc::now(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 pub fn decisions(loaded: &Loaded, env: &dyn Env, open: bool) -> anyhow::Result<String> {
     let cfg = &loaded.config;
     let mut out = String::new();

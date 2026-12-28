@@ -23,6 +23,7 @@ use pelhaim_store::{ConvIndexRow, SourceRow, SourceState, Store, StoreError};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::forget::{Selector, remove_file, tombstones};
 use super::perms::{self, PermError};
 
 /// Proposal (plan Task 4): lines the feed may queue before observe waits for room.
@@ -47,6 +48,9 @@ pub const RESET_MARKER: &str = "(session file replaced; saved again from its sta
 
 pub enum ConvCmd {
     Retain,
+    /// `[Forget]` in a running board: deletes the matching files and rows and tombstones
+    /// their sessions, as `pelhaim forget` does.
+    Forget(Selector),
     /// A launched train's (or the planner's) key: observe's copy of it is dropped.
     Launched(SessionKey),
     /// Taken over in a terminal: observe saves it from now on.
@@ -64,6 +68,7 @@ pub enum ConvIndexOp {
     Remove(SessionKey),
     SourceSave(SourceRow),
     SourceExpire(String),
+    Forget(SessionKey, Ts),
 }
 
 pub fn apply_ops(store: &mut Store, ops: &[ConvIndexOp]) -> Result<(), StoreError> {
@@ -73,6 +78,7 @@ pub fn apply_ops(store: &mut Store, ops: &[ConvIndexOp]) -> Result<(), StoreErro
             ConvIndexOp::Remove(k) => store.conversation_remove(k)?,
             ConvIndexOp::SourceSave(s) => store.source_save(s)?,
             ConvIndexOp::SourceExpire(s) => store.source_expire(s)?,
+            ConvIndexOp::Forget(k, at) => store.forget_key(k, *at)?,
         }
     }
     Ok(())
@@ -355,6 +361,10 @@ impl Writer {
         match c {
             ConvCmd::Retain => {
                 self.retain();
+                self.flush();
+            }
+            ConvCmd::Forget(sel) => {
+                self.forget(&sel);
                 self.flush();
             }
             ConvCmd::Launched(k) => {
@@ -835,6 +845,55 @@ impl Writer {
 
     pub(super) fn queue_op(&mut self, op: ConvIndexOp) {
         self.pending_ops.push(op);
+    }
+
+    /// Also a session not saved yet is tombstoned, so a forgotten running session stays
+    /// unsaved whatever it writes next (Open question 2 (a)).
+    fn forget(&mut self, sel: &Selector) {
+        let now = self.now();
+        let mut keys: Vec<SessionKey> = self
+            .index
+            .values()
+            .filter(|r| sel.matches(&r.conv, self.cfg.local_offset))
+            .map(|r| r.conv.key.clone())
+            .collect();
+        if let Selector::Session(k) = sel
+            && !keys.contains(k)
+        {
+            keys.push(k.clone());
+        }
+        let mut removed = 0u64;
+        for key in keys {
+            self.close(&key);
+            if let Some(row) = self.index.get(&key) {
+                if let Err(e) = remove_file(&self.cfg.root.join(&row.file)) {
+                    tracing::warn!(session = key.0.as_str(), kind = %e.kind(), "forget could not delete a file");
+                    continue;
+                }
+                self.index.remove(&key);
+                self.queue_op(ConvIndexOp::Remove(key.clone()));
+                removed += 1;
+            }
+            let sources: Vec<String> = self
+                .sources
+                .values()
+                .filter(|s| s.session_key == key)
+                .map(|s| s.source.clone())
+                .collect();
+            for s in sources {
+                if let Some(row) = self.sources.get_mut(&s) {
+                    row.state = SourceState::Expired;
+                }
+                self.dirty_sources.remove(&s);
+                self.queue_op(ConvIndexOp::SourceExpire(s));
+            }
+            self.lost.remove(&key);
+            if tombstones(&key) {
+                self.forgotten.insert(key.clone());
+                self.queue_op(ConvIndexOp::Forget(key, now));
+            }
+        }
+        tracing::info!(files = removed, "conversations forgotten");
     }
 
     pub(super) fn close(&mut self, key: &SessionKey) {

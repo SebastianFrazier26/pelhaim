@@ -996,3 +996,103 @@ fn console_log_restored_after_restart() {
     let later = chrono::NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
     assert!(console_history(&rig.root(), later, 500).is_empty());
 }
+
+// M3c Task 8: forget.
+
+use pelhaim::conversations::forget::Selector;
+
+#[test]
+fn forgotten_source_not_resaved_after_restart() {
+    let rig = Rig::new();
+    let src = rig.p("src/S1.jsonl");
+    let lines = observe_all(&src, (1, 1), &["{\"a\":1}", "{\"a\":2}"]);
+    let w = rig.start();
+    w.send(lines[0].clone());
+    w.cmd(ConvCmd::Forget(Selector::Session(SessionKey::claude("S1"))));
+    w.flush();
+    assert!(!rig.file("claude:S1").exists());
+    drop(w);
+    // A restart's catch-up re-reads the source from 0.
+    let w = rig.start();
+    for l in &lines {
+        w.send(l.clone());
+    }
+    w.flush();
+    assert!(!rig.file("claude:S1").exists());
+    assert!(rig.store().conversations().unwrap().is_empty());
+}
+
+#[test]
+fn forgotten_source_new_inode_not_resaved() {
+    let rig = Rig::new();
+    let src = rig.p("src/S1.jsonl");
+    let w = rig.start();
+    w.send(observe(&src, (1, 1), 0, "{\"a\":1}"));
+    w.cmd(ConvCmd::Forget(Selector::Session(SessionKey::claude("S1"))));
+    w.send(observe(&src, (1, 2), 0, "{\"a\":1}"));
+    w.send(observe(
+        &src.with_file_name("other.jsonl"),
+        (1, 3),
+        0,
+        "{\"b\":1}",
+    ));
+    w.flush();
+    assert!(!rig.file("claude:S1").exists());
+}
+
+#[test]
+fn forgotten_launched_session_not_resaved() {
+    let rig = Rig::new();
+    let w = rig.start();
+    w.send(launch(Some("claude:L1"), "{\"type\":\"turn.started\"}"));
+    w.send(owner("claude:L1", "hello"));
+    w.flush();
+    assert!(rig.file("claude:L1").exists());
+    w.cmd(ConvCmd::Forget(Selector::Session(SessionKey(
+        "claude:L1".into(),
+    ))));
+    w.send(launch(Some("claude:L1"), "{\"type\":\"turn.completed\"}"));
+    w.send(owner("claude:L1", "again"));
+    w.flush();
+    assert!(!rig.file("claude:L1").exists());
+    drop(w);
+    let w = rig.start();
+    w.send(launch(Some("claude:L1"), "{\"type\":\"turn.started\"}"));
+    w.flush();
+    assert!(!rig.file("claude:L1").exists());
+    assert!(
+        rig.store()
+            .forgotten()
+            .unwrap()
+            .contains(&SessionKey("claude:L1".into()))
+    );
+}
+
+/// `[Forget]` in a running board: the console's file goes but saving goes on in a new one,
+/// and a session not saved yet is tombstoned too.
+#[test]
+fn writer_forget_all_keeps_console_and_tombstones_sessions() {
+    let rig = Rig::new();
+    let w = rig.start();
+    w.send(console("before"));
+    w.send(owner("claude:S1", "one"));
+    w.flush();
+    w.cmd(ConvCmd::Forget(Selector::All));
+    // A command applies after the lines queued when it is handled, so the flush is the
+    // point after which a row belongs to the fresh file.
+    w.flush();
+    w.send(console("after"));
+    w.send(owner("claude:S1", "two"));
+    w.flush();
+    let console_file = rig.root().join("_pelhaim/console%3A2026-12.jsonl");
+    assert_eq!(line_texts(&console_file), ["after"]);
+    assert!(!rig.file("claude:S1").exists());
+    w.cmd(ConvCmd::Forget(Selector::Session(SessionKey::claude("S9"))));
+    w.send(owner("claude:S9", "never"));
+    w.flush();
+    assert!(!rig.file("claude:S9").exists());
+    let forgotten = rig.store().forgotten().unwrap();
+    assert!(forgotten.contains(&SessionKey::claude("S1")));
+    assert!(forgotten.contains(&SessionKey::claude("S9")));
+    assert!(!forgotten.iter().any(|k| k.0.starts_with("console:")));
+}

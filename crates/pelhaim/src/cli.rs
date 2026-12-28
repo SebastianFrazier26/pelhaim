@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
 use pelhaim_core::{Tool, parse_estimate};
 
 /// Spec §6.7.
@@ -49,6 +49,25 @@ pub enum Cmd {
         #[arg(long)]
         open: bool,
     },
+    /// Delete saved conversations and never save those sessions again (refused while the board runs).
+    #[command(group(ArgGroup::new("what").required(true).multiple(false)))]
+    Forget {
+        /// One session, by its key (e.g. claude:<session id>).
+        #[arg(long, group = "what", value_name = "KEY")]
+        session: Option<String>,
+        /// Every session saved under this project.
+        #[arg(long, group = "what", value_name = "SLUG")]
+        project: Option<String>,
+        /// Every file last written before this date (local midnight).
+        #[arg(long, group = "what", value_name = "YYYY-MM-DD", value_parser = parse_date_arg)]
+        before: Option<chrono::NaiveDate>,
+        /// Everything, the console's files included.
+        #[arg(long, group = "what")]
+        all: bool,
+        /// Print what would be removed and delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Serve the `step_complete` MCP tool over stdio for one launched train (spawned by pelhaim).
     #[command(hide = true)]
     McpStep {
@@ -79,6 +98,35 @@ pub fn parse_estimate_arg(s: &str) -> Result<u32, String> {
     parse_estimate(s).ok_or_else(|| format!("{s:?} is not an estimate like 45m, 2h or 2h30m"))
 }
 
+pub fn parse_date_arg(s: &str) -> Result<chrono::NaiveDate, String> {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .map_err(|_| format!("{s:?} is not a date like 2026-12-01"))
+}
+
+impl Cmd {
+    /// `forget`'s one selector; `None` for every other command.
+    pub fn forget_selector(&self) -> Option<crate::conversations::forget::Selector> {
+        use crate::conversations::forget::Selector;
+        let Cmd::Forget {
+            session,
+            project,
+            before,
+            all,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        match (session, project, before, all) {
+            (Some(k), ..) => Some(Selector::Session(pelhaim_core::SessionKey(k.clone()))),
+            (_, Some(p), ..) => Some(Selector::Project(p.clone())),
+            (_, _, Some(d), _) => Some(Selector::Before(*d)),
+            (.., true) => Some(Selector::All),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +154,31 @@ mod tests {
             })
         );
         assert!(Cli::try_parse_from(["pelhaim", "mcp-step"]).is_err());
+    }
+
+    #[test]
+    fn forget_needs_exactly_one_selector() {
+        use crate::conversations::forget::Selector;
+        let sel = |args: &[&str]| {
+            Cli::try_parse_from(args)
+                .ok()
+                .and_then(|c| c.command)
+                .and_then(|c| c.forget_selector())
+        };
+        assert_eq!(
+            sel(&["pelhaim", "forget", "--session", "claude:S1"]),
+            Some(Selector::Session(pelhaim_core::SessionKey::claude("S1")))
+        );
+        assert_eq!(
+            sel(&["pelhaim", "forget", "--before", "2026-12-01", "--dry-run"]),
+            Some(Selector::Before(
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()
+            ))
+        );
+        assert_eq!(sel(&["pelhaim", "forget", "--all"]), Some(Selector::All));
+        assert!(Cli::try_parse_from(["pelhaim", "forget"]).is_err());
+        assert!(Cli::try_parse_from(["pelhaim", "forget", "--all", "--project", "x"]).is_err());
+        assert!(Cli::try_parse_from(["pelhaim", "forget", "--before", "12/01/2026"]).is_err());
+        assert!(Cli::try_parse_from(["pelhaim", "forget", "--dry-run"]).is_err());
     }
 }
