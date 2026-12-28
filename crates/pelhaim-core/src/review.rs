@@ -185,6 +185,18 @@ pub fn is_arrival(prev: &Snapshot, next: &Snapshot, station: StationId) -> bool 
             .is_some_and(|s| closed(s.status))
 }
 
+/// A stop that closed longer ago than this, on the snapshot clock, is a startup catch-up
+/// replay (an observed stop closes at its marker's transcript time): it gets no arrival card
+/// and no notification (owner ruling B, 2026-12-27).
+pub const CATCHUP_GRACE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+
+/// `station` in `next` closed within `CATCHUP_GRACE` of `next.now`, or has no close time.
+pub fn closed_recently(next: &Snapshot, station: StationId) -> bool {
+    next.stations
+        .get(&station)
+        .is_some_and(|s| s.closed.is_none_or(|c| next.now - c <= CATCHUP_GRACE))
+}
+
 impl StationReview {
     pub fn brief(&self) -> ReviewBrief {
         brief_of(&self.files)
@@ -770,6 +782,25 @@ fff\0fff\0B\x002026-12-23T09:00:00Z\0second\n";
         assert!(is_arrival(&prev, &next, id));
         next.stations.get_mut(&id).unwrap().status = StationStatus::Failed;
         assert!(!is_arrival(&prev, &next, id));
+    }
+
+    #[test]
+    fn closed_recently_holds_up_to_the_grace_and_not_past_it() {
+        let mut snap = crate::testkit::sample_board();
+        let id = *snap.stations.keys().next().expect("a station");
+        let now = snap.now;
+        let at = |snap: &mut Snapshot, closed: Option<Ts>| {
+            snap.stations.get_mut(&id).unwrap().closed = closed;
+            closed_recently(snap, id)
+        };
+        assert!(at(&mut snap, None));
+        assert!(at(&mut snap, Some(now)));
+        assert!(at(&mut snap, Some(now - CATCHUP_GRACE)));
+        assert!(!at(
+            &mut snap,
+            Some(now - CATCHUP_GRACE - chrono::TimeDelta::seconds(1))
+        ));
+        assert!(!closed_recently(&snap, StationId(u32::MAX)));
     }
 
     #[test]

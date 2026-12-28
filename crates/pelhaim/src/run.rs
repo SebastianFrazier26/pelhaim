@@ -338,7 +338,7 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
     if cfg.notify.enabled {
         rt.spawn(crate::notify::run(
             handle.watch(),
-            backend.focus_flag(),
+            backend.attention(),
             crate::notify::Poster::system(),
             crate::notify::MIN_GAP,
         ));

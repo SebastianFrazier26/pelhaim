@@ -1,6 +1,7 @@
 //! M3a: macOS notifications when a train waits on the owner or arrives while pelhaim's
-//! window is not focused. Text carries train, line and kind only: notifications show on the
-//! lock screen, so question and transcript text stay out (spec 2026-12-21-pelhaim-m3 §7.6).
+//! window is not focused or is hidden from view. Text carries train, line and kind only:
+//! notifications show on the lock screen, so question and transcript text stay out (spec
+//! 2026-12-21-pelhaim-m3 §7.6).
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -74,7 +75,9 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
     }
     for st in next.stations.values() {
         // Shared with the board's arrival card, so both agree on what an arrival is.
-        if !pelhaim_core::review::is_arrival(prev, next, st.id) {
+        if !pelhaim_core::review::is_arrival(prev, next, st.id)
+            || !pelhaim_core::review::closed_recently(next, st.id)
+        {
             continue;
         }
         let Some(t) = next.trains.values().find(|t| t.track == st.track) else {
@@ -111,6 +114,49 @@ pub fn argv(title: &str, body: &str) -> Vec<String> {
     v
 }
 
+/// Whether the owner can be looking at the board: its window is the key window and not
+/// occluded (screen locked, display asleep, fully covered). Owner 2026-12-27: notify
+/// whenever they are not.
+#[derive(Debug)]
+pub struct Attention {
+    focused: AtomicBool,
+    occluded: AtomicBool,
+}
+
+impl Attention {
+    /// Starts unfocused, so a board with no window yet (or one that never becomes key)
+    /// notifies. It starts not occluded: winit sends `Occluded` only on a change, so a
+    /// window that opens visible may never report it, and focus alone carries the start.
+    pub fn new() -> Arc<Attention> {
+        Arc::new(Attention {
+            focused: AtomicBool::new(false),
+            occluded: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set_focused(&self, f: bool) {
+        self.focused.store(f, Ordering::Relaxed);
+    }
+
+    pub fn set_occluded(&self, o: bool) {
+        self.occluded.store(o, Ordering::Relaxed);
+    }
+
+    pub fn looking(&self) -> bool {
+        self.focused.load(Ordering::Relaxed) && !self.occluded.load(Ordering::Relaxed)
+    }
+}
+
+/// Why a notification was not posted. Kinds only: the helper's output and the body (about
+/// the owner's trains) are never logged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PostError {
+    Spawn(std::io::ErrorKind),
+    Wait(std::io::ErrorKind),
+    Exit(Option<i32>),
+    TimedOut,
+}
+
 /// Where notifications go: `osascript` on macOS, nowhere elsewhere; tests point it at a
 /// recorder.
 #[derive(Clone, Debug)]
@@ -125,39 +171,57 @@ impl Poster {
         }
     }
 
-    pub async fn post(&self, body: &str) {
+    pub async fn post(&self, body: &str) -> Result<(), PostError> {
         let Some(program) = &self.program else {
-            return;
+            return Ok(());
         };
-        let child = tokio::process::Command::new(program)
+        let mut child = tokio::process::Command::new(program)
             .args(argv(TITLE, body))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
-            .spawn();
-        match child {
-            Ok(mut c) => {
-                if tokio::time::timeout(SPAWN_LIMIT, c.wait()).await.is_err() {
-                    tracing::warn!("notification helper ran over its time limit; killed");
-                }
-            }
-            // The error only: the body is about the owner's trains.
-            Err(e) => tracing::warn!(error = %e, "posting a notification failed"),
+            .spawn()
+            .map_err(|e| PostError::Spawn(e.kind()))?;
+        match tokio::time::timeout(SPAWN_LIMIT, child.wait()).await {
+            Err(_) => Err(PostError::TimedOut),
+            Ok(Err(e)) => Err(PostError::Wait(e.kind())),
+            Ok(Ok(st)) if !st.success() => Err(PostError::Exit(st.code())),
+            Ok(Ok(_)) => Ok(()),
         }
     }
 }
 
-/// Watches snapshots and posts while `focused` is false, batching to one per `gap`.
+/// Logs the first failed post only, so a helper that always fails (`osascript` missing)
+/// does not fill the log every 5 seconds.
+#[derive(Default, Debug)]
+pub struct FailureLog {
+    logged: bool,
+}
+
+impl FailureLog {
+    /// Whether this failure was logged.
+    pub fn note(&mut self, e: PostError) -> bool {
+        if self.logged {
+            return false;
+        }
+        self.logged = true;
+        tracing::warn!(kind = ?e, "posting a notification failed; later failures are not logged");
+        true
+    }
+}
+
+/// Watches snapshots and posts while the owner is not `looking`, batching to one per `gap`.
 pub async fn run(
     mut rx: watch::Receiver<Arc<Snapshot>>,
-    focused: Arc<AtomicBool>,
+    attention: Arc<Attention>,
     poster: Poster,
     gap: Duration,
 ) {
     let mut prev = rx.borrow_and_update().clone();
     let mut pending: Vec<String> = Vec::new();
     let mut last: Option<tokio::time::Instant> = None;
+    let mut failures = FailureLog::default();
     loop {
         let wait = match (pending.is_empty(), last) {
             (false, Some(l)) => Some(l + gap),
@@ -169,14 +233,14 @@ pub async fn run(
                     return;
                 }
                 let next = rx.borrow_and_update().clone();
-                if !focused.load(Ordering::Relaxed) {
+                if !attention.looking() {
                     pending.extend(notices(&prev, &next));
                 }
                 prev = next;
             }
             () = sleep_until(wait) => {}
         }
-        if focused.load(Ordering::Relaxed) {
+        if attention.looking() {
             pending.clear();
             continue;
         }
@@ -185,7 +249,9 @@ pub async fn run(
             continue;
         }
         if let Some(b) = body(&pending) {
-            poster.post(&b).await;
+            if let Err(e) = poster.post(&b).await {
+                failures.note(e);
+            }
             pending.clear();
             last = Some(tokio::time::Instant::now());
         }
@@ -290,6 +356,38 @@ mod tests {
         );
     }
 
+    /// Owner ruling B (2026-12-27): a stop that closed over `CATCHUP_GRACE` before the
+    /// snapshot clock is a catch-up replay, as for the arrival card.
+    #[test]
+    fn replayed_arrivals_are_not_announced_and_fresh_ones_are() {
+        use pelhaim_core::review::CATCHUP_GRACE;
+        let prev = sample_board();
+        let t = prev.trains[&T].track;
+        let id = prev
+            .stations
+            .values()
+            .find(|s| s.track == t && s.status == StationStatus::Active)
+            .expect("train 7's open stop")
+            .id;
+        let announced = |age: chrono::TimeDelta| {
+            let mut next = prev.clone();
+            let now = next.now;
+            let st = next.stations.get_mut(&id).unwrap();
+            st.status = StationStatus::AwaitingSignoff;
+            st.closed = Some(now - age);
+            notices(&prev, &next)
+                .iter()
+                .any(|s| s.contains(" arrived: "))
+        };
+        assert!(announced(chrono::TimeDelta::zero()), "fresh");
+        assert!(announced(CATCHUP_GRACE), "at the boundary");
+        assert!(
+            !announced(CATCHUP_GRACE + chrono::TimeDelta::seconds(1)),
+            "just past it"
+        );
+        assert!(!announced(chrono::TimeDelta::hours(3)), "replayed");
+    }
+
     #[test]
     fn trains_new_in_this_snapshot_are_not_announced() {
         let mut prev = sample_board();
@@ -353,6 +451,157 @@ mod tests {
         calls(log)
     }
 
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failing_helper_is_an_error_kind_and_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let fail = Poster {
+            program: Some(script(dir.path(), "osascript", "exit 3")),
+        };
+        assert_eq!(fail.post("x").await, Err(PostError::Exit(Some(3))));
+        let missing = Poster {
+            program: Some(dir.path().join("absent")),
+        };
+        assert_eq!(
+            missing.post("x").await,
+            Err(PostError::Spawn(std::io::ErrorKind::NotFound))
+        );
+        let ok = Poster {
+            program: Some(script(dir.path(), "ok", "exit 0")),
+        };
+        assert_eq!(ok.post("x").await, Ok(()));
+        assert_eq!(Poster { program: None }.post("x").await, Ok(()));
+        let mut log = FailureLog::default();
+        assert!(log.note(PostError::Exit(Some(3))));
+        assert!(!log.note(PostError::Exit(Some(3))));
+        assert!(!log.note(PostError::TimedOut));
+    }
+
+    #[test]
+    fn looking_needs_focus_and_an_unoccluded_window() {
+        let a = Attention::new();
+        assert!(!a.looking(), "starts not looking");
+        a.set_focused(true);
+        assert!(a.looking());
+        a.set_occluded(true);
+        assert!(!a.looking(), "focused but locked, asleep or covered");
+        a.set_focused(false);
+        a.set_occluded(false);
+        assert!(!a.looking());
+    }
+
+    /// A focused window that turns occluded (screen locked, display asleep) posts; turning
+    /// visible again with focus drops what was held back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_focused_but_occluded_window_posts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        let _ = std::process::Command::new(&bin).status();
+        std::fs::remove_file(&log).unwrap();
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let attention = Attention::new();
+        attention.set_focused(true);
+        let gap = Duration::from_secs(2);
+        let task = tokio::spawn(run(
+            rx,
+            attention.clone(),
+            Poster { program: Some(bin) },
+            gap,
+        ));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        assert!(
+            calls(&log).is_empty(),
+            "focused and visible: nothing posted"
+        );
+
+        attention.set_occluded(true);
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        assert_eq!(calls_reach(&log, 1).await.len(), 1, "occluded: posted");
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        attention.set_occluded(false);
+        tokio::time::sleep(gap * 2).await;
+        assert_eq!(calls(&log).len(), 1, "visible again before the gap passed");
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    /// The attention the backend hands the notifier starts unfocused: before the window exists,
+    /// or if it never becomes key, the board still notifies.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_board_whose_window_never_reported_focus_notifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let attention = Attention::new();
+        assert!(!attention.looking());
+        let task = tokio::spawn(run(rx, attention, Poster { program: Some(bin) }, MIN_GAP));
+        // Let `run` take its first snapshot before the change it should see.
+        tokio::task::yield_now().await;
+        tx.send(Arc::new(waiting(base))).unwrap();
+        assert_eq!(
+            calls_reach(&log, 1).await,
+            ["1423 SAFEASCENT: waiting on you (Question)"]
+        );
+        drop(tx);
+        task.await.unwrap();
+    }
+
+    /// Losing focus (another app frontmost, minimised, hidden, another Space: winit sends
+    /// `Focused(false)` for each) turns posting on; regaining it drops what was held back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn focus_lost_posts_and_focus_regained_drops_the_held_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, log) = recorder(dir.path());
+        let _ = std::process::Command::new(&bin).status();
+        std::fs::remove_file(&log).unwrap();
+        let mut base = sample_board();
+        base.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let (tx, rx) = watch::channel(Arc::new(base.clone()));
+        let focused = Attention::new();
+        focused.set_focused(true);
+        let gap = Duration::from_secs(2);
+        let task = tokio::spawn(run(rx, focused.clone(), Poster { program: Some(bin) }, gap));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+
+        focused.set_focused(false);
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        assert_eq!(calls_reach(&log, 1).await.len(), 1, "unfocused: posted");
+        tx.send(Arc::new(base.clone())).unwrap();
+        settle().await;
+        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        settle().await;
+        focused.set_focused(true);
+        tokio::time::sleep(gap * 2).await;
+        assert_eq!(
+            calls(&log).len(),
+            1,
+            "the owner looked before the gap passed"
+        );
+        drop(tx);
+        task.await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn posts_only_in_the_background_and_batches_within_the_gap() {
         let dir = tempfile::tempdir().unwrap();
@@ -363,7 +612,8 @@ mod tests {
         let mut base = sample_board();
         base.trains.get_mut(&T).unwrap().state = TrainState::Working;
         let (tx, rx) = watch::channel(Arc::new(base.clone()));
-        let focused = Arc::new(AtomicBool::new(true));
+        let focused = Attention::new();
+        focused.set_focused(true);
         let poster = Poster { program: Some(bin) };
         let gap = Duration::from_secs(2);
         let task = tokio::spawn(run(rx, focused.clone(), poster, gap));
@@ -376,7 +626,7 @@ mod tests {
         settle().await;
         assert!(calls(&log).is_empty(), "focused: nothing posted");
 
-        focused.store(false, Ordering::Relaxed);
+        focused.set_focused(false);
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         assert_eq!(calls_reach(&log, 1).await, std::slice::from_ref(&want));
 

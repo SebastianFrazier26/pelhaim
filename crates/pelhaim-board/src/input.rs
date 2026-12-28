@@ -1629,10 +1629,6 @@ pub fn clamp_review(
     rv.scroll = rv.scroll.min(rows.saturating_sub(1));
 }
 
-/// An arrival older than this when the window first sees it is a catch-up replay (an
-/// observed stop closes at its marker's transcript time), so it gets no card.
-const ARRIVAL_FRESH: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
-
 /// Adds a card for each stop a train reached between the last two frames (answer 1(b):
 /// shown 5 s) and drops expired ones. A stop must be in `prev`, so a restart shows none.
 pub fn sync_arrivals(view: &mut ViewState, prev: &Snapshot, next: &Snapshot, now_s: f64) {
@@ -1640,8 +1636,9 @@ pub fn sync_arrivals(view: &mut ViewState, prev: &Snapshot, next: &Snapshot, now
         crate::scene::arrival::live(c, now_s) && next.stations.contains_key(&c.station)
     });
     for st in next.stations.values() {
-        let fresh = st.closed.is_none_or(|c| next.now - c <= ARRIVAL_FRESH);
-        if fresh && pelhaim_core::review::is_arrival(prev, next, st.id) {
+        if pelhaim_core::review::is_arrival(prev, next, st.id)
+            && pelhaim_core::review::closed_recently(next, st.id)
+        {
             view.arrivals.retain(|c| c.station != st.id);
             view.arrivals.push(ArrivalCard {
                 station: st.id,
