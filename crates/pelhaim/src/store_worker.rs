@@ -108,7 +108,7 @@ impl Worker {
             }
             // No transcript text in the log: ids only.
             StoreJob::SaveReview(r, at) => {
-                if let Err(e) = self.store.save_review(&r, at) {
+                if let Err(e) = self.store.save_review(&r, at, 0) {
                     tracing::error!(seq = r.capture_seq, error = %e, "saving a review failed");
                 }
             }

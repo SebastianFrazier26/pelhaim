@@ -2,6 +2,7 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use pelhaim_core::conversation::{ConvFile, ConvKind};
 use pelhaim_core::review::{
     BranchScope, DiffLine, Hunk, LineKind, ReviewBrief, ReviewFile, ReviewKey, StationReview,
 };
@@ -10,7 +11,7 @@ use pelhaim_core::{
     PlanStatus, PlanStep, PushedHead, RefSnapshot, RestoredPlan, RestoredState, RestoredStation,
     SavedPlan, SessionKey, StationStatus, StationTiming, Tool, Ts, Who,
 };
-use pelhaim_store::Store;
+use pelhaim_store::{SourceRow, SourceState, Store};
 use rusqlite::Connection;
 
 fn t(secs: i64) -> Ts {
@@ -342,7 +343,7 @@ fn reopening_db_keeps_data_and_schema_version() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let kinds: Vec<String> = conn
         .prepare("SELECT kind FROM events ORDER BY id")
         .unwrap()
@@ -546,7 +547,7 @@ fn changed(plan: u32, s: &RestoredStation) -> OwnerEvent {
 }
 
 #[test]
-fn v1_database_migrates_to_v5() {
+fn v1_database_migrates_to_v6() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
@@ -555,7 +556,7 @@ fn v1_database_migrates_to_v5() {
         seed_v1_rows(&conn);
     }
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 5);
+    assert_eq!(user_version(&path), 6);
     let restored = s.load().unwrap();
     assert_eq!(
         restored.decisions,
@@ -578,7 +579,7 @@ fn v1_database_migrates_to_v5() {
 }
 
 #[test]
-fn v2_database_migrates_to_v5() {
+fn v2_database_migrates_to_v6() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     {
@@ -598,7 +599,7 @@ fn v2_database_migrates_to_v5() {
         }
     }
     let s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 5);
+    assert_eq!(user_version(&path), 6);
     let restored = s.load().unwrap();
     assert_eq!(
         restored.timings,
@@ -783,7 +784,7 @@ fn every_upgrade_keeps_its_own_backup_of_the_old_schema() {
     let bak = pelhaim_store::backup_path(&path, 2);
     assert_eq!(bak, dir.path().join("pelhaim.db.schema2.bak"));
     Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 5);
+    assert_eq!(user_version(&path), 6);
     assert_eq!(user_version(&bak), 2, "the backup is the old schema");
     let n: i64 = Connection::open(&bak)
         .unwrap()
@@ -915,7 +916,7 @@ fn v3_database_upgrades_with_a_backup() {
     std::fs::write(&first, b"kept").unwrap();
 
     let mut s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 5);
+    assert_eq!(user_version(&path), 6);
     assert_eq!(std::fs::read(&first).unwrap(), b"kept");
     let bak = dir.path().join("pelhaim.db.schema3.2.bak");
     assert_eq!(user_version(&bak), 3, "the backup is the old schema");
@@ -1028,12 +1029,12 @@ fn review(plan: u32, step: &str, seq: u64, head: &str) -> StationReview {
 
 /// M3b: the upgrade keeps a backup of the v4 file and every v4 row, pushed heads included.
 #[test]
-fn v4_database_migrates_to_v5_with_backup() {
+fn v4_database_migrates_to_v6_with_backup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pelhaim.db");
     let h = v4_file(&path);
     let s = Store::open(&path).unwrap();
-    assert_eq!(user_version(&path), 5);
+    assert_eq!(user_version(&path), 6);
     let bak = dir.path().join("pelhaim.db.schema4.bak");
     assert_eq!(user_version(&bak), 4, "the backup is the old schema");
     let restored = s.load().unwrap();
@@ -1056,11 +1057,11 @@ fn read_only_open_of_v4_needs_upgrade() {
     Store::open(&path).unwrap();
     Connection::open(&path)
         .unwrap()
-        .execute_batch("PRAGMA user_version = 6;")
+        .execute_batch("PRAGMA user_version = 7;")
         .unwrap();
     assert!(matches!(
         Store::open(&path).err(),
-        Some(pelhaim_store::StoreError::NewerSchema(6))
+        Some(pelhaim_store::StoreError::NewerSchema(7))
     ));
 }
 
@@ -1069,7 +1070,7 @@ fn review_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(&dir);
     let r = review(3, "a", 1, "abc");
-    s.save_review(&r, t(70)).unwrap();
+    s.save_review(&r, t(70), 0).unwrap();
     assert_eq!(s.review(PlanId(3), "a").unwrap(), Some(r.clone()));
     assert_eq!(s.review(PlanId(3), "b").unwrap(), None);
     let observed = StationReview {
@@ -1081,7 +1082,7 @@ fn review_round_trip() {
         },
         ..r
     };
-    s.save_review(&observed, t(80)).unwrap();
+    s.save_review(&observed, t(80), 0).unwrap();
     assert_eq!(
         s.review_briefs().unwrap().len(),
         1,
@@ -1094,10 +1095,10 @@ fn review_round_trip() {
 fn older_review_does_not_overwrite_newer() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(&dir);
-    s.save_review(&review(3, "a", 2, "two"), t(10)).unwrap();
-    s.save_review(&review(3, "a", 1, "one"), t(20)).unwrap();
+    s.save_review(&review(3, "a", 2, "two"), t(10), 0).unwrap();
+    s.save_review(&review(3, "a", 1, "one"), t(20), 0).unwrap();
     assert_eq!(s.review(PlanId(3), "a").unwrap().unwrap().head, "two");
-    s.save_review(&review(3, "a", 3, "three"), t(5)).unwrap();
+    s.save_review(&review(3, "a", 3, "three"), t(5), 0).unwrap();
     assert_eq!(s.review(PlanId(3), "a").unwrap().unwrap().head, "three");
 }
 
@@ -1105,8 +1106,8 @@ fn older_review_does_not_overwrite_newer() {
 fn briefs_load_without_bodies() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(&dir);
-    s.save_review(&review(3, "b", 4, "x"), t(1)).unwrap();
-    s.save_review(&review(3, "a", 2, "y"), t(1)).unwrap();
+    s.save_review(&review(3, "b", 4, "x"), t(1), 0).unwrap();
+    s.save_review(&review(3, "a", 2, "y"), t(1), 0).unwrap();
     let brief = ReviewBrief {
         files: 1,
         added: 12,
@@ -1125,7 +1126,7 @@ fn review_not_in_events_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/data/pelhaim.db");
     let mut s = Store::open(&path).unwrap();
-    s.save_review(&review(3, "a", 1, "abc"), t(1)).unwrap();
+    s.save_review(&review(3, "a", 1, "abc"), t(1), 0).unwrap();
     let n: i64 = Connection::open(&path)
         .unwrap()
         .query_row(
@@ -1147,7 +1148,7 @@ fn review_not_in_events_table() {
 fn rebuild_keeps_reviews() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = open(&dir);
-    s.save_review(&review(3, "a", 1, "abc"), t(1)).unwrap();
+    s.save_review(&review(3, "a", 1, "abc"), t(1), 0).unwrap();
     s.rebuild_projections().unwrap();
     assert_eq!(s.review_briefs().unwrap().len(), 1);
     assert!(s.review(PlanId(3), "a").unwrap().is_some());
@@ -1178,4 +1179,260 @@ fn decisions_for_step() {
         .collect();
     assert_eq!(ids, [1, 5]);
     assert!(s.decisions_for(PlanId(9), "a").unwrap().is_empty());
+}
+
+const V5_SQL: &str = "
+CREATE TABLE station_reviews(plan_id INTEGER NOT NULL, step TEXT NOT NULL, capture_seq INTEGER NOT NULL, head TEXT NOT NULL, brief_json TEXT NOT NULL, body_json TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(plan_id, step));
+PRAGMA user_version = 5;
+";
+
+/// A v5 file as M3b left it, with one unmasked review row.
+fn v5_file(path: &Path) -> StationReview {
+    v4_file(path);
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(V5_SQL).unwrap();
+    let r = review(4, "a", 1, "abc");
+    conn.execute(
+        "INSERT INTO station_reviews(plan_id, step, capture_seq, head, brief_json, body_json, at) VALUES (4, 'a', 1, 'abc', ?1, ?2, '2026-12-23T10:00:00Z')",
+        rusqlite::params![
+            serde_json::to_string(&r.brief()).unwrap(),
+            serde_json::to_string(&r).unwrap()
+        ],
+    )
+    .unwrap();
+    r
+}
+
+fn masked_of(path: &Path, plan: u32, step: &str) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT masked FROM station_reviews WHERE plan_id = ?1 AND step = ?2",
+            rusqlite::params![plan, step],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// M3c: the upgrade keeps a backup of the v5 file, and its review rows stay, unmasked (0).
+#[test]
+fn v5_database_migrates_to_v6_with_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let r = v5_file(&path);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(user_version(&path), 6);
+    let bak = dir.path().join("pelhaim.db.schema5.bak");
+    assert_eq!(user_version(&bak), 5, "the backup is the old schema");
+    assert_eq!(s.review(PlanId(4), "a").unwrap(), Some(r));
+    assert_eq!(masked_of(&path, 4, "a"), 0);
+    assert!(s.conversations().unwrap().is_empty());
+    assert!(s.sources().unwrap().is_empty());
+    assert!(s.forgotten().unwrap().is_empty());
+}
+
+#[test]
+fn read_only_open_of_v5_needs_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    v5_file(&path);
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_read_only(&path).err().expect("refused");
+    assert!(
+        matches!(err, pelhaim_store::StoreError::NeedsUpgrade(5)),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!pelhaim_store::backup_path(&path, 5).exists());
+}
+
+fn conv(key: &str, last: i64, bytes: u64) -> ConvFile {
+    ConvFile {
+        key: SessionKey(key.into()),
+        project: "ethica".into(),
+        kind: ConvKind::Observed,
+        tool: Some(Tool::Claude),
+        bytes,
+        first_at: t(0),
+        last_at: t(last),
+    }
+}
+
+#[test]
+fn conversation_index_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    let a = conv("claude:A", 20, 100);
+    let console = ConvFile {
+        key: SessionKey("console:2026-12".into()),
+        project: "_pelhaim".into(),
+        kind: ConvKind::Console,
+        tool: None,
+        ..conv("x", 10, 5)
+    };
+    s.conversation_upsert(&a, "ethica/claude%3AA.jsonl", 3)
+        .unwrap();
+    s.conversation_upsert(&console, "_pelhaim/console%3A2026-12.jsonl", 1)
+        .unwrap();
+    assert_eq!(s.conversations().unwrap(), vec![console.clone(), a.clone()]);
+    let grown = ConvFile {
+        bytes: 250,
+        last_at: t(30),
+        ..a.clone()
+    };
+    s.conversation_upsert(&grown, "ethica/claude%3AA.jsonl", 7)
+        .unwrap();
+    let index = s.conversation_index().unwrap();
+    assert_eq!(index.len(), 2);
+    assert_eq!(index[1].conv, grown);
+    assert_eq!(index[1].file, "ethica/claude%3AA.jsonl");
+    assert_eq!(index[1].records, 7);
+    assert_eq!(index[0].conv, console);
+}
+
+#[test]
+fn conversation_remove_drops_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.conversation_upsert(&conv("claude:A", 1, 1), "p/a.jsonl", 1)
+        .unwrap();
+    s.conversation_upsert(&conv("claude:B", 2, 1), "p/b.jsonl", 1)
+        .unwrap();
+    s.conversation_remove(&SessionKey("claude:A".into()))
+        .unwrap();
+    let keys: Vec<String> = s
+        .conversations()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.key.0)
+        .collect();
+    assert_eq!(keys, ["claude:B"]);
+}
+
+fn source(saved_to: u64, identity: Option<(u64, u64)>) -> SourceRow {
+    SourceRow {
+        source: "/fixture-home/.claude/projects/p/S1.jsonl".into(),
+        path_hash: "0011223344556677".into(),
+        identity,
+        session_key: SessionKey::claude("S1"),
+        saved_to,
+        state: SourceState::Saving,
+    }
+}
+
+#[test]
+fn source_offset_only_moves_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.source_save(&source(100, Some((1, 7)))).unwrap();
+    s.source_save(&source(40, Some((1, 7)))).unwrap();
+    assert_eq!(s.sources().unwrap(), vec![source(100, Some((1, 7)))]);
+    s.source_save(&source(160, Some((1, 7)))).unwrap();
+    assert_eq!(s.sources().unwrap()[0].saved_to, 160);
+    s.source_expire("/fixture-home/.claude/projects/p/S1.jsonl")
+        .unwrap();
+    assert_eq!(s.sources().unwrap()[0].state, SourceState::Expired);
+}
+
+#[test]
+fn source_new_inode_replaces_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.source_save(&source(100, Some((1, 7)))).unwrap();
+    s.source_save(&source(10, Some((1, 8)))).unwrap();
+    assert_eq!(s.sources().unwrap(), vec![source(10, Some((1, 8)))]);
+    s.source_save(&source(5, None)).unwrap();
+    assert_eq!(s.sources().unwrap(), vec![source(5, None)]);
+    s.source_save(&source(3, None)).unwrap();
+    assert_eq!(
+        s.sources().unwrap()[0].saved_to,
+        5,
+        "same (unknown) identity"
+    );
+}
+
+#[test]
+fn forgotten_key_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.forget_key(&SessionKey::claude("S1"), t(1)).unwrap();
+    s.forget_key(&SessionKey::claude("S1"), t(2)).unwrap();
+    drop(s);
+    let s = open(&dir);
+    assert_eq!(
+        s.forgotten().unwrap().into_iter().collect::<Vec<_>>(),
+        [SessionKey::claude("S1")]
+    );
+}
+
+#[test]
+fn save_review_conflict_sets_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.save_review(&review(3, "a", 1, "one"), t(1), 0).unwrap();
+    assert_eq!(masked_of(&path, 3, "a"), 0);
+    s.save_review(&review(3, "a", 2, "two"), t(2), 1).unwrap();
+    assert_eq!(masked_of(&path, 3, "a"), 1);
+    s.save_review(&review(3, "a", 3, "three"), t(3), 0).unwrap();
+    assert_eq!(masked_of(&path, 3, "a"), 0);
+    s.save_review(&review(3, "a", 1, "old"), t(4), 1).unwrap();
+    assert_eq!(
+        masked_of(&path, 3, "a"),
+        0,
+        "an older capture changes nothing"
+    );
+}
+
+#[test]
+fn reviews_masked_below_lists_only_old_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.save_review(&review(3, "a", 1, "x"), t(1), 0).unwrap();
+    s.save_review(&review(3, "b", 1, "x"), t(1), 1).unwrap();
+    s.save_review(&review(4, "a", 1, "x"), t(1), 2).unwrap();
+    assert_eq!(
+        s.reviews_masked_below(2).unwrap(),
+        vec![(PlanId(3), "a".to_string()), (PlanId(3), "b".to_string())]
+    );
+    let n = s.mask_reviews(2, |r| r.summary = "masked".into()).unwrap();
+    assert_eq!(n, 2);
+    assert!(s.reviews_masked_below(2).unwrap().is_empty());
+    assert_eq!(s.review(PlanId(3), "a").unwrap().unwrap().summary, "masked");
+    assert_eq!(
+        s.review(PlanId(4), "a").unwrap().unwrap().summary,
+        "Parser done"
+    );
+}
+
+#[test]
+fn rebuild_keeps_conversations_sources_and_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = open(&dir);
+    s.conversation_upsert(&conv("claude:A", 1, 1), "p/a.jsonl", 1)
+        .unwrap();
+    s.source_save(&source(10, Some((1, 2)))).unwrap();
+    s.forget_key(&SessionKey::claude("S9"), t(1)).unwrap();
+    s.save_review(&review(3, "a", 1, "x"), t(1), 1).unwrap();
+    s.rebuild_projections().unwrap();
+    assert_eq!(s.conversations().unwrap().len(), 1);
+    assert_eq!(s.sources().unwrap().len(), 1);
+    assert_eq!(s.forgotten().unwrap().len(), 1);
+    assert!(s.reviews_masked_below(1).unwrap().is_empty());
+}
+
+#[test]
+fn conversations_not_in_events_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pelhaim.db");
+    let mut s = Store::open(&path).unwrap();
+    s.conversation_upsert(&conv("claude:A", 1, 1), "p/a.jsonl", 1)
+        .unwrap();
+    s.source_save(&source(10, Some((1, 2)))).unwrap();
+    s.forget_key(&SessionKey::claude("S9"), t(1)).unwrap();
+    let events: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(events, 0);
 }
