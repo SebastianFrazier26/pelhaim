@@ -599,7 +599,7 @@ impl Writer {
                 let replaced = row.is_some_and(|r| r.identity != *identity);
                 if reset || replaced {
                     if known {
-                        self.marker(&key, kind, tool, RESET_MARKER);
+                        self.reset_marker(&key, kind, tool, &path_hash(source.as_bytes()));
                     }
                     self.set_source(source, *identity, &key, 0);
                     if reset {
@@ -658,6 +658,15 @@ impl Writer {
             },
         );
         self.dirty_sources.insert(source.to_string());
+    }
+
+    /// Names the source's path hash, so the start-up repair ignores the ends saved from the
+    /// replaced file before it.
+    fn reset_marker(&mut self, key: &SessionKey, kind: ConvKind, tool: Option<Tool>, hash: &str) {
+        let at = self.now();
+        let rec = serde_json::json!({ "text": RESET_MARKER, "reset": hash }).to_string();
+        let line = envelope(at, &Src::Pelhaim, &rec);
+        let _ = self.append_sync(key, kind, tool, line.as_bytes(), at);
     }
 
     /// A `Pelhaim` marker line in `key`'s file.
@@ -1191,10 +1200,19 @@ fn scan_file(path: &Path) -> Result<Scan, PermError> {
         .split(|b| *b == b'\n')
         .filter_map(|l| serde_json::from_slice(l).ok())
         .collect();
-    let mut ends = Vec::new();
+    // In file order, a reset marker drops the ends saved before it from the replaced file:
+    // they are offsets in a file that no longer exists, and would skip the new one's lines.
+    let mut ends: Vec<(String, u64)> = Vec::new();
     for r in &records {
-        if let Src::Observe { path_hash, end, .. } = &r.src {
-            ends.push((path_hash.clone(), *end));
+        match &r.src {
+            Src::Observe { path_hash, end, .. } => ends.push((path_hash.clone(), *end)),
+            Src::Pelhaim if r.rec.get("text").and_then(Value::as_str) == Some(RESET_MARKER) => {
+                match r.rec.get("reset").and_then(Value::as_str) {
+                    Some(h) => ends.retain(|(e, _)| e != h),
+                    None => ends.clear(),
+                }
+            }
+            _ => {}
         }
     }
     let mut first = Vec::new();

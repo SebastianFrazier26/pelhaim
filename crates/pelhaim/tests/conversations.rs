@@ -1154,3 +1154,41 @@ fn writer_forget_clears_live_ring() {
         "a reader can tell its copy predates the forget"
     );
 }
+
+/// Review fix: the start-up repair raises `saved_to` only from ends after the source's last
+/// reset marker. The replaced file's larger ends would otherwise skip the new file's lines.
+#[test]
+fn repair_ignores_ends_from_before_a_reset() {
+    let long = "{\"old\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}";
+    let new = ["{\"n\":1}", "{\"n\":2}", "{\"n\":3}"];
+    for indexed in [true, false] {
+        let rig = Rig::new();
+        let src = rig.p("src/S1.jsonl");
+        let first = if indexed {
+            rig.start()
+        } else {
+            // A crash before any index batch: the restart has only the file to go by.
+            rig.start_with(ConvInit::default(), Box::new(|_| {}))
+        };
+        for l in observe_all(&src, (1, 1), &[long, long, long]) {
+            first.send(l);
+        }
+        first.send(observe(&src, (1, 2), 0, new[0]));
+        first.flush();
+        drop(first);
+
+        let w = rig.start();
+        for l in observe_all(&src, (1, 2), &new) {
+            w.send(l);
+        }
+        w.flush();
+        let texts = line_texts(&rig.file("claude:S1"));
+        let after: Vec<&str> = texts
+            .iter()
+            .skip_while(|t| *t != RESET_MARKER)
+            .skip(1)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(after, new, "indexed: {indexed}");
+    }
+}
