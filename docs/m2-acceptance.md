@@ -1,14 +1,14 @@
-# Launch acceptance run (owner checklist): M2 launch mode, M3a and M3b
+# Launch acceptance run (owner checklist): M2 launch mode, M3a, M3b and M3c
 
-This is the live run of launch mode with the real `claude`, `codex` and `gh`: spec §13's "done when" for M2 (sections 0–6), then the M3a controls (section 7, spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7) and M3b's review at the stop (section 8, the same spec §8.1), step by step, on current `main`. Sections 9 and 10 are the optional checks and the clean-up. Write your results in the hand-off report, not in this repo.
+This is the live run of launch mode with the real `claude`, `codex` and `gh`: spec §13's "done when" for M2 (sections 0–6), then the M3a controls (section 7, spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §7), M3b's review at the stop (section 8, the same spec §8.1) and M3c's saved conversations and train view (section 9, the same spec §5 and §8.2), step by step, on current `main`. Sections 10 and 11 are the optional checks and the clean-up. Write your results in the hand-off report, not in this repo.
 
-Checklist updated 2026-12-23 for `main` at 3eccccb (M2 #4, M3a #5, schema 4 #7). Before that it pointed at the old `feat/m2-launch` checkout. Section 8 (M3b, schema 5) added 2026-12-23 for `feat/m3b` (draft PR #10); run it once that branch is on `main`.
+Checklist updated 2026-12-23 for `main` at 3eccccb (M2 #4, M3a #5, schema 4 #7). Before that it pointed at the old `feat/m2-launch` checkout. Section 8 (M3b, schema 5) added 2026-12-23 for `feat/m3b` (draft PR #10); run it once that branch is on `main`. Section 9 (M3c, schema 6) added 2026-12-28 for `feat/m3c`; run it once that branch is on `main`.
 
 **Read this first.**
 
 - **The tests never run a real `claude`, `codex` or `gh`.** Every launch test drives a scripted fake (`pelhaim-fakes`), a temp git repository and a bare local `origin`. Real runs so far: the Task 1 spike on 2026-11-24 (`claude` 2.1.332, `codex` 0.158.0, in a throwaway repo), and an agent's launch on 2026-12-21 (three real Claude sessions in a throwaway project; agent-reported in the decision log). That run passed plan, edit, approve, worktrees, stacking, the question, checks, sign-off, the PR popup, decisions and timings. It did **not** cover the real window, Codex steps, take-over or a real push and PR: steps 9–12 and 16–17 below, which are yours (owner decision 2026-12-22). Nothing in section 7 (M3a) has been seen in a real window or against a real agent (PR #5), nor anything in section 8 (M3b, PR #10). The list of what has never been checked is at the end.
 - **Use a throwaway repository, not a real project.** Agents will commit to branches in it, and approving a pull request pushes those branches and opens pull requests on GitHub. Create a new scratch repository on GitHub for this run.
-- **The first run of this build creates or migrates the database at schema 5** (schema 4 before M3b; `SCHEMA_VERSION` in `crates/pelhaim-store/src/db.rs`). An existing older database is first copied to `pelhaim.db.schema<N>.bak` beside it. After that, an older pelhaim, such as the app you installed earlier, refuses to open it with "the store has schema version 5, newer than this pelhaim (N)". Step 0 keeps the trial in its own data directory so your real database is untouched.
+- **The first run of this build creates or migrates the database at schema 6** (schema 5 before M3c, 4 before M3b; `SCHEMA_VERSION` in `crates/pelhaim-store/src/db.rs`). An existing older database is first copied to `pelhaim.db.schema<N>.bak` beside it. After that, an older pelhaim, such as the app you installed earlier, refuses to open it with "the store has schema version 6, newer than this pelhaim (N)". Step 0 keeps the trial in its own data directory so your real database is untouched.
 - **Launch mode is on by default.** With this build, a bare `pelhaim` opens the board **and starts the orchestrator** (so it can run planners and agents). `pelhaim observe` never starts it, whatever the config says. The installed app opens `pelhaim observe`.
 - **Accepted risk.** Launched Claude agents run in auto mode, which does not ask before network reads or writes outside their worktree. `network = "ask"` and `outside_worktree = "ask"` are not enforced for Claude (owner decision 2026-11-24, spec §10.1 R17). Trains cannot push or publish by themselves: they run under the push block (owner ruling 2026-12-21, design doc §7.8), and a push happens only when you press Approve.
 
@@ -194,13 +194,30 @@ Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §8.1, plan `docs/superpo
 45. [ ] Observed: in a terminal Claude Code session on a configured repo, emit two markers with a commit between them. Clicking the first stop shows that commit under the approximate label, and no diff.
 46. [ ] With a train selected and no inset open, `R` opens its line's newest reviewable stop; `[` / `]` step between stops. Optionally, a diff over 2 MiB shows the cut note, and a dirty worktree shows the `N files changed but not committed` row.
 
-## 9. Optional checks
+## 9. M3c: saved conversations and the train view
+
+Spec `docs/superpowers/specs/2026-12-21-pelhaim-m3.md` §5 and §8.2, plan `docs/superpowers/plans/2026-12-27-pelhaim-m3c.md`. Every step runs with the trial's temp `PELHAIM_DATA_DIR`; your installed app and its data are never touched. The train view's layout, labels and keys, `[V] Train view`, the `— earlier session —` row and the saved-conversation picker's labels are proposals: note anything that reads wrong.
+
+47. [ ] Upgrade: copy a schema 5 `pelhaim.db` (step 37's, or a copy of your installed app's) into `$PELHAIM_DATA_DIR` before the first run of this build; that run creates `pelhaim.db.schema5.bak`; `pelhaim decisions` from the M3b build refuses the file.
+48. [ ] `ls -la $PELHAIM_DATA_DIR/conversations`: the folder is `drwx------`, files `-rw-------`, one folder per project.
+49. [ ] Launch a train on a throwaway project and send it one message: its file holds the stream and your message. The planner's conversation is saved under the same project.
+50. [ ] In a terminal Claude Code session (observed), say a few lines: its file appears and grows. Nothing under `~/.claude` changed except what Claude Code itself wrote (`ls -la` its project folder before and after).
+51. [ ] Paste a made-up `AKIA` + 16 capitals key and a `-----BEGIN PRIVATE KEY-----` block into a session: the saved file shows `[redacted:aws]` and `[redacted:private-key]`, and an M3b review saved before the upgrade no longer shows a key you planted in its diff.
+52. [ ] `chmod 755 $PELHAIM_DATA_DIR/conversations`: a Failure says saving stopped and names the fix, and the board keeps working. Say a line in the observed session, and send a message to the launched train. `chmod 700`, then `[R] Retry`: the observed session's file gets the missed line (and no line twice); the launched train's file shows the "saving was stopped" marker instead of the lines from that gap.
+53. [ ] Restart pelhaim: no line is saved twice (`wc -l` before and after), the launched train's transcript is not copied again from `~/.claude`, and the reply log shows the earlier session's rows.
+54. [ ] Double-click a train (and, another time, `[V]` in its inset): the train view opens. Progress shows the stations, the checklist once the agent writes one, and the current tool; the conversation is newest at the bottom; a tool result opens on `Enter`.
+55. [ ] Talk to the train from the view: message, redirect (`Esc`, then `D`), stop and cancel a queued message, each as from the board. `Esc` steps back one layer at a time and finally returns to the board where you left it.
+56. [ ] Open an observed train's view: no talk box, "answer in its own terminal". Open a past session from the palette's **Saved conversations**.
+57. [ ] While a train view is open, make another train ask a question: the strip shows it and `Tab` goes to it. With pelhaim in the background, the Mac notification still fires.
+58. [ ] `pelhaim forget --session <key>` while the board runs refuses with "pelhaim is running: use [Forget] in the train view, or quit pelhaim first"; quit, run it, start again: the file and row are gone and the session is not saved again, even as it goes on. `[Forget]` in a train view does the same for that train. Optionally, set `keep_days = 1` and restart a day later: files last written more than a day before are deleted.
+
+## 10. Optional checks
 
 - [ ] **Restart while running.** Start a second short plan, quit while an agent works, and run `./target/release/pelhaim` again (with the trial variables set). No `claude`/`codex` from the first run is left (`pgrep` as above). The station that was running comes back Failed "interrupted by restart" with `[R] Retry station`; Retry resumes it without a second worktree or branch.
 - [ ] **One agent, no plan.** `./target/release/pelhaim launch --project trial --estimate 30m "Add a docstring to every public function"` runs one train with an arrival clock.
 - [ ] **`@train` and `/plan`.** In the console, `@<train number> <text>` sends text to a launched agent; `/plan trial <goal>` drafts a plan.
 
-## 10. After
+## 11. After
 
 Close the PRs on GitHub without merging, delete the remote branches, and delete the scratch repository if you no longer need it (your call; pelhaim never does). Locally:
 
@@ -239,6 +256,7 @@ Rechecked against `main` (3eccccb) on 2026-12-23. Each item is one an earlier ta
 - **M3b review (section 8):** nothing has been seen in a real window or against a real agent's branch. The modal, the arrival card and the sign-off buttons in the review were checked only by unit tests, insta snapshots and offscreen goldens (matte palette, 1× scale, bundled font only). Never checked: normal lettering on a Retina display (2× scale), the system-font fallback for characters JetBrains Mono lacks (live window only), the card's 5 s expiry with the real window's wake-up, the capture against a real train's worktree (Checking, AwaitingSignoff and Done), and the observed `git log` on a real session (steps 38–46).
 - **Schema 5 upgrade:** the 4 → 5 upgrade and its backup ran only on test databases. As for schema 4, the trial starts from an empty folder; step 37 needs your installed app's database (or a copy of it).
 - **Review save versus worktree removal (known gap, plan Risk 9):** the removal gate opens on the capture's reply, not on the database write, so a failed review save can still let `[git] remove_worktrees` remove the worktree. Not built for M3b; never provoked.
+- **M3c saved conversations and train view (section 9):** nothing has been seen in a real window or against a real agent. The writer, retention, forget and the backend's loads ran only against tempdir data dirs, fake homes and `pelhaim-fakes`; the train view only in unit tests, insta snapshots and offscreen goldens (matte palette, 1× scale, bundled font only). Never checked: the Codex `update_plan` item layout against a real Codex session (the parser and its test follow a synthetic line in the rollout layout, not a recording), a real retention cut at the 2 GiB cap, what Time Machine copies of `<data_dir>/conversations`, the 4 MiB tail read and live appends against a real long session, and the schema 5 → 6 upgrade and the backup's masking on your installed app's database (step 47).
 - **Linux:** not run; process-group signals (`rustix` `kill_process_group` since 2026-12-21, open question 13; before that `/bin/kill -- -<pgid>`) were exercised on macOS only. (Tasks 9, 12, 13) Notifications post nothing off macOS by design.
 
 ## Open questions for you (parked, not decided)
