@@ -123,8 +123,9 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<Notice> {
 }
 
 /// One notification body for a batch: the first notice, and a count of the rest. A train
-/// gets one line, its most urgent notice (the earliest among equals), kept in its own
-/// place; owner 2026-12-28: "waiting on you" and "arrived" for one stop read as one.
+/// gets one line, its most urgent notice (the latest among equals, so a train that went
+/// from a question to sign-off reads as sign-off), kept in its own place; owner
+/// 2026-12-28: "waiting on you" and "arrived" for one stop read as one.
 pub fn body(batch: &[Notice]) -> Option<String> {
     let kept: Vec<&Notice> = batch
         .iter()
@@ -134,7 +135,7 @@ pub fn body(batch: &[Notice]) -> Option<String> {
                 return true;
             };
             !batch.iter().enumerate().any(|(j, o)| {
-                j != i && o.train == Some(train) && (o.kind > n.kind || (o.kind == n.kind && j < i))
+                j != i && o.train == Some(train) && (o.kind > n.kind || (o.kind == n.kind && j > i))
             })
         })
         .map(|(_, n)| n)
@@ -527,7 +528,8 @@ mod tests {
         ];
         assert_eq!(
             body(&batch).as_deref(),
-            Some("1423 SAFEASCENT arrived: one")
+            Some("1423 SAFEASCENT arrived: two"),
+            "the latest, so the line is not out of date"
         );
         let mixed = [
             notice(3, Kind::Arrived, "x"),
@@ -535,7 +537,28 @@ mod tests {
             notice(7, Kind::Waiting, "w"),
             notice(3, Kind::Arrived, "y"),
         ];
-        assert_eq!(body(&mixed).as_deref(), Some("x (and 1 more)"));
+        assert_eq!(body(&mixed).as_deref(), Some("w (and 1 more)"));
+    }
+
+    #[test]
+    fn a_train_waiting_twice_in_one_batch_shows_the_latest_wait() {
+        let batch = [
+            notice(
+                7,
+                Kind::Waiting,
+                "1423 SAFEASCENT: waiting on you (Question)",
+            ),
+            notice(7, Kind::Arrived, "1423 SAFEASCENT arrived: rehearse"),
+            notice(
+                7,
+                Kind::Waiting,
+                "1423 SAFEASCENT: waiting on you (Sign-off)",
+            ),
+        ];
+        assert_eq!(
+            body(&batch).as_deref(),
+            Some("1423 SAFEASCENT: waiting on you (Sign-off)")
+        );
     }
 
     #[test]
@@ -763,20 +786,31 @@ mod tests {
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         assert_eq!(calls_reach(&log, 1).await, std::slice::from_ref(&want));
 
-        // Two more within the gap come as one notification once it has passed.
+        // Train 7 twice and another train once within the gap come as one notification
+        // once it has passed: one line each, folded.
+        let other = *base
+            .trains
+            .keys()
+            .find(|&&k| k != T)
+            .expect("a second train");
+        let mut both = waiting(base.clone());
+        both.trains.get_mut(&other).unwrap().state = TrainState::Waiting(AlertId("q:other".into()));
         tx.send(Arc::new(base.clone())).unwrap();
         settle().await;
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         settle().await;
         tx.send(Arc::new(base.clone())).unwrap();
         settle().await;
-        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        tx.send(Arc::new(both)).unwrap();
         settle().await;
         assert_eq!(calls(&log).len(), 1, "held back inside the gap");
         assert_eq!(
             calls_reach(&log, 2).await,
-            [want.clone(), want],
-            "one train held twice is one line"
+            [
+                want,
+                "1330 DISPATCH: waiting on you (Question) (and 1 more)".into()
+            ],
+            "board order: the other train comes first"
         );
         drop(tx);
         task.await.unwrap();
