@@ -279,7 +279,20 @@ impl Writer {
             snap,
             state: State::Running,
             forgotten: init.forgotten,
-            launched: init.launched,
+            // A planner's session (`claude -p --session-id`, persisted by Claude Code) is in no
+            // restored station, so its index row is what keeps observe's start-up catch-up
+            // from saving its transcript a second time. Launched rows are not used: a train
+            // taken over is saved from observe into the same row.
+            launched: init
+                .launched
+                .into_iter()
+                .chain(
+                    init.index
+                        .iter()
+                        .filter(|r| r.conv.kind == ConvKind::Planner)
+                        .map(|r| r.conv.key.clone()),
+                )
+                .collect(),
             hints: BTreeMap::new(),
             sources: init
                 .sources

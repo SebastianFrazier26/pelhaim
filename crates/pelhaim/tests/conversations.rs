@@ -1192,3 +1192,35 @@ fn repair_ignores_ends_from_before_a_reset() {
         assert_eq!(after, new, "indexed: {indexed}");
     }
 }
+
+/// Review fix: Claude Code persists the planner's session, and no restored station names
+/// it; its index row keeps a restart's catch-up from saving it again from observe.
+#[test]
+fn restart_does_not_resave_planner_transcript() {
+    let rig = Rig::new();
+    let w = rig.start();
+    w.send(RawLine {
+        origin: Origin::Launch {
+            kind: ConvKind::Planner,
+            train: None,
+            project: Some("proj".into()),
+        },
+        key: Some(SessionKey::claude("P1")),
+        line: br#"{"type":"result","subtype":"success"}"#.to_vec(),
+    });
+    w.flush();
+    drop(w);
+    let planner_file = rig
+        .root()
+        .join("proj")
+        .join(pelhaim_core::conversation::key_file_name(&SessionKey::claude("P1")).unwrap());
+    let before = fs::read(&planner_file).unwrap();
+
+    let w = rig.start();
+    let mut line = observe(&rig.p("src/P1.jsonl"), (1, 1), 0, "{\"a\":1}");
+    line.key = Some(SessionKey::claude("P1"));
+    w.send(line);
+    w.flush();
+    assert_eq!(fs::read(&planner_file).unwrap(), before);
+    assert!(!rig.file("claude:P1").exists());
+}
