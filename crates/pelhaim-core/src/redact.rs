@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use crate::review::StationReview;
 
 /// Raised whenever a rule is added or changed, so saved reviews are masked again.
-pub const RULES_VERSION: u32 = 1;
+pub const RULES_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Kind {
@@ -313,10 +313,22 @@ fn is_marker(v: &str) -> bool {
     v.starts_with("[redacted:") && v.ends_with(']') && !v[1..].contains('[')
 }
 
-/// For one line, the byte range of a secret value to replace, if the line is an assignment
-/// to a secret-looking key.
-fn env_value(line: &str) -> Option<(usize, usize)> {
+/// Where an assignment may start inside a line (review fix 2026-12-28): after whitespace, a
+/// shell separator (`;`, `&&`, `||`, `|`), an opening quote, brace, bracket or comma. That
+/// covers `cd x && export DB_PASSWORD=…`, a command inside a JSON-encoded tool call, and a
+/// one-line `{"OPENAI_API_KEY": "…"}`.
+fn mid_boundary(c: u8) -> bool {
+    matches!(
+        c,
+        b' ' | b'\t' | b';' | b'&' | b'|' | b'"' | b'\'' | b'{' | b'[' | b',' | b'('
+    )
+}
+
+/// Byte ranges of the secret values in one line: an assignment at its start (after `cat -n`
+/// numbering), then any later ones.
+fn env_values(line: &str) -> Vec<(usize, usize)> {
     let b = line.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0;
     // `cat -n` / Read tool numbering: optional spaces, digits, a tab.
     let ws = run_len(b, 0, |c| c == b' ' || c == b'\t');
@@ -325,7 +337,34 @@ fn env_value(line: &str) -> Option<(usize, usize)> {
         i = ws + digits + 1;
     }
     i += run_len(b, i, |c| c == b' ' || c == b'\t');
-    if line[i..].starts_with("export ") {
+    let mut from = i + 1;
+    if let Some(v) = assign_at(line, i, false) {
+        out.push(v);
+        from = v.1;
+    }
+    let mut p = from.max(1);
+    while p < b.len() {
+        if mid_boundary(b[p - 1])
+            && let Some(v) = assign_at(line, p, true)
+        {
+            out.push(v);
+            p = v.1.max(p + 1);
+            continue;
+        }
+        p += 1;
+    }
+    out
+}
+
+/// The value range of a secret-named assignment starting at `i`. At a line's start an
+/// unquoted value runs to the line's end (`KEY: value with spaces`). Mid-line, an unquoted
+/// key must be upper case unless after `export` (so code such as `let api_key = f()` is left),
+/// a quoted key needs a quoted value (a JSON pair), and an unquoted value ends at whitespace
+/// or a separator.
+fn assign_at(line: &str, mut i: usize, mid: bool) -> Option<(usize, usize)> {
+    let b = line.as_bytes();
+    let export = line[i..].starts_with("export ");
+    if export {
         i += 7;
         i += run_len(b, i, |c| c == b' ');
     }
@@ -347,18 +386,31 @@ fn env_value(line: &str) -> Option<(usize, usize)> {
     }
     i += run_len(b, i, |c| c == b' ');
     match b.get(i) {
-        Some(b'=') => i += 1,
-        Some(b':') => i += 1,
+        Some(b'=' | b':') => i += 1,
         _ => return None,
+    }
+    // `==`, `::` and `:=` are code, not an assignment of a value.
+    if matches!(b.get(i), Some(b'=' | b':')) {
+        return None;
     }
     i += run_len(b, i, |c| c == b' ' || c == b'\t');
     if !secret_key_name(key) {
+        return None;
+    }
+    if mid && quote.is_none() && !export && key.bytes().any(|c| c.is_ascii_lowercase()) {
         return None;
     }
     let (vs, ve) = match b.get(i) {
         Some(&q @ (b'"' | b'\'')) => {
             let close = line[i + 1..].find(q as char)? + i + 1;
             (i + 1, close)
+        }
+        _ if mid && quote.is_some() => return None,
+        _ if mid => {
+            let n = run_len(b, i, |c| {
+                !(c.is_ascii_whitespace() || matches!(c, b';' | b'&' | b'|' | b',' | b'}' | b')'))
+            });
+            (i, i + n)
         }
         _ => {
             let mut e = line.len();
@@ -380,7 +432,7 @@ fn mask_env_lines(s: &str, hits: &mut BTreeMap<Kind, u32>) -> Option<String> {
     let mut done = 0;
     let mut start = 0;
     for line in s.split('\n') {
-        if let Some((vs, ve)) = env_value(line) {
+        for (vs, ve) in env_values(line) {
             let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
             o.push_str(&s[done..start + vs]);
             o.push_str(&Kind::EnvSecret.marker());

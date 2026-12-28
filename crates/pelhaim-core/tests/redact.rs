@@ -312,3 +312,69 @@ proptest! {
         }
     }
 }
+
+// Review fix 2026-12-28: assignments in the middle of a line. Values are obviously fake.
+
+#[test]
+fn env_secret_after_shell_separator_masked() {
+    assert_eq!(
+        masked("cd /w && export DB_PASSWORD=fake-not-real; make"),
+        "cd /w && export DB_PASSWORD=[redacted:env]; make"
+    );
+    assert_eq!(
+        masked("true || GH_TOKEN=fakefake gh api x | API_KEY=nope cat"),
+        "true || GH_TOKEN=[redacted:env] gh api x | API_KEY=[redacted:env] cat"
+    );
+    assert_eq!(
+        masked("docker run -e AWS_SECRET=fake-value img"),
+        "docker run -e AWS_SECRET=[redacted:env] img"
+    );
+}
+
+/// A Codex `function_call.arguments` string, as the writer sees it once the record is
+/// parsed: JSON text holding the command.
+#[test]
+fn env_secret_in_codex_arguments_masked() {
+    let args =
+        r#"{"command":["bash","-lc","export DB_PASSWORD=fake-not-real && psql"],"workdir":"/w"}"#;
+    assert_eq!(
+        masked(args),
+        r#"{"command":["bash","-lc","export DB_PASSWORD=[redacted:env] && psql"],"workdir":"/w"}"#
+    );
+}
+
+#[test]
+fn json_secret_pair_on_one_line_masked() {
+    assert_eq!(
+        masked(r#"{"OPENAI_API_KEY": "fake-not-real", "model": "x"}"#),
+        r#"{"OPENAI_API_KEY": "[redacted:env]", "model": "x"}"#
+    );
+    assert_eq!(
+        masked(r#"{"name":"a","db_password":"fake"}"#),
+        r#"{"name":"a","db_password":"[redacted:env]"}"#
+    );
+}
+
+#[test]
+fn mid_line_lookalikes_kept() {
+    kept("let api_key = load_key();");
+    kept("if API_KEY == expected { go() }");
+    kept("use crate::API_KEY::new;");
+    kept(r#"{"api_key": null, "token_count": 3}"#);
+    kept("echo PATH=/bin && MONKEY=banana run");
+    kept("run API_KEY=${API_KEY} now");
+    kept(&format!("see task-sk-{TAIL20} here"));
+}
+
+#[test]
+fn mid_line_masking_is_idempotent() {
+    for s in [
+        "cd /w && export DB_PASSWORD=fake-not-real; make",
+        r#"{"OPENAI_API_KEY": "fake-not-real"}"#,
+        r#"{"command":["bash","-lc","export DB_PASSWORD=fake && psql"]}"#,
+    ] {
+        let once = masked(s);
+        assert_eq!(masked(&once), once, "{s}");
+        assert!(redact_text(&once).hits.is_empty());
+    }
+}
