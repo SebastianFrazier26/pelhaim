@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use pelhaim_core::{AlertKind, Snapshot, Train, TrainState, format_train_number, truncate_chars};
+use pelhaim_core::{
+    AlertKind, Snapshot, Train, TrainId, TrainState, format_train_number, truncate_chars,
+};
 use tokio::sync::watch;
 
 pub const TITLE: &str = "pelhaim";
@@ -39,10 +41,25 @@ fn waits(s: &TrainState) -> bool {
     )
 }
 
+/// Declared least urgent first: a batch keeps a train's most urgent notice.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Kind {
+    Arrived,
+    PlanReview,
+    Waiting,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Notice {
+    pub train: Option<TrainId>,
+    pub kind: Kind,
+    pub text: String,
+}
+
 /// What changed from `prev` to `next` that the owner should hear about, in board order.
 /// Only changes between two snapshots count, so the first snapshot after start-up (a
 /// restart's catch-up) notifies nothing.
-pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
+pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<Notice> {
     let mut out = Vec::new();
     for t in next.trains.values() {
         let was = prev.trains.get(&t.id).is_some_and(|p| waits(&p.state));
@@ -55,11 +72,15 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
                     .map_or("Question", |a| a.kind.tab()),
                 _ => "Sign-off",
             };
-            out.push(format!(
-                "{} {}: waiting on you ({kind})",
-                format_train_number(t.number),
-                line_name(next, t)
-            ));
+            out.push(Notice {
+                train: Some(t.id),
+                kind: Kind::Waiting,
+                text: format!(
+                    "{} {}: waiting on you ({kind})",
+                    format_train_number(t.number),
+                    line_name(next, t)
+                ),
+            });
         }
     }
     let reviews_before: BTreeSet<_> = prev
@@ -70,7 +91,11 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
         .collect();
     for a in next.alerts.iter().filter(|a| a.is_open()) {
         if matches!(a.kind, AlertKind::PlanReview { .. }) && !reviews_before.contains(&a.id) {
-            out.push("a plan is ready for your review".into());
+            out.push(Notice {
+                train: None,
+                kind: Kind::PlanReview,
+                text: "a plan is ready for your review".into(),
+            });
         }
     }
     for st in next.stations.values() {
@@ -83,20 +108,40 @@ pub fn notices(prev: &Snapshot, next: &Snapshot) -> Vec<String> {
         let Some(t) = next.trains.values().find(|t| t.track == st.track) else {
             continue;
         };
-        out.push(format!(
-            "{} {} arrived: {}",
-            format_train_number(t.number),
-            line_name(next, t),
-            truncate_chars(&pelhaim_core::sanitize_line(&st.title), STATION_CHARS)
-        ));
+        out.push(Notice {
+            train: Some(t.id),
+            kind: Kind::Arrived,
+            text: format!(
+                "{} {} arrived: {}",
+                format_train_number(t.number),
+                line_name(next, t),
+                truncate_chars(&pelhaim_core::sanitize_line(&st.title), STATION_CHARS)
+            ),
+        });
     }
     out
 }
 
-/// One notification body for a batch: the first notice, and a count of the rest.
-pub fn body(batch: &[String]) -> Option<String> {
-    let first = batch.first()?;
-    Some(match batch.len() {
+/// One notification body for a batch: the first notice, and a count of the rest. A train
+/// gets one line, its most urgent notice (the latest among equals, so a train that went
+/// from a question to sign-off reads as sign-off), kept in its own place; owner
+/// 2026-12-28: "waiting on you" and "arrived" for one stop read as one.
+pub fn body(batch: &[Notice]) -> Option<String> {
+    let kept: Vec<&Notice> = batch
+        .iter()
+        .enumerate()
+        .filter(|&(i, n)| {
+            let Some(train) = n.train else {
+                return true;
+            };
+            !batch.iter().enumerate().any(|(j, o)| {
+                j != i && o.train == Some(train) && (o.kind > n.kind || (o.kind == n.kind && j > i))
+            })
+        })
+        .map(|(_, n)| n)
+        .collect();
+    let first = &kept.first()?.text;
+    Some(match kept.len() {
         1 => first.clone(),
         n => format!("{first} (and {} more)", n - 1),
     })
@@ -219,7 +264,7 @@ pub async fn run(
     gap: Duration,
 ) {
     let mut prev = rx.borrow_and_update().clone();
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending: Vec<Notice> = Vec::new();
     let mut last: Option<tokio::time::Instant> = None;
     let mut failures = FailureLog::default();
     loop {
@@ -273,6 +318,18 @@ mod tests {
 
     const T: TrainId = TrainId(7);
 
+    fn texts(n: &[Notice]) -> Vec<&str> {
+        n.iter().map(|n| n.text.as_str()).collect()
+    }
+
+    fn notice(train: u32, kind: Kind, text: &str) -> Notice {
+        Notice {
+            train: Some(TrainId(train)),
+            kind,
+            text: text.into(),
+        }
+    }
+
     fn waiting(mut s: Snapshot) -> Snapshot {
         let id = AlertId("q:claude:S1:toolu_q".into());
         s.trains.get_mut(&T).unwrap().state = TrainState::Waiting(id);
@@ -285,7 +342,7 @@ mod tests {
         prev.trains.get_mut(&T).unwrap().state = TrainState::Working;
         let next = waiting(prev.clone());
         let n = notices(&prev, &next);
-        assert_eq!(n, ["1423 SAFEASCENT: waiting on you (Question)"]);
+        assert_eq!(texts(&n), ["1423 SAFEASCENT: waiting on you (Question)"]);
         assert!(notices(&next, &next).is_empty());
     }
 
@@ -302,14 +359,14 @@ mod tests {
         st.status = StationStatus::Done;
         let title = st.title.clone();
         let n = notices(&prev, &next);
-        assert_eq!(n, [format!("1423 SAFEASCENT arrived: {title}")]);
+        assert_eq!(texts(&n), [format!("1423 SAFEASCENT arrived: {title}")]);
         let question = prev.alerts.iter().find_map(|a| match &a.kind {
             AlertKind::Question { questions } => questions.first().map(|q| q.question.clone()),
             _ => None,
         });
         let q = question.expect("the sample board has a question");
         let w = notices(&prev, &waiting(prev.clone()));
-        assert!(w.iter().all(|s| !s.contains(&q)), "{w:?}");
+        assert!(w.iter().all(|s| !s.text.contains(&q)), "{w:?}");
     }
 
     /// M3b: the notice and the board's arrival card share `review::is_arrival`.
@@ -331,7 +388,9 @@ mod tests {
             if !keep {
                 p.stations.remove(&id);
             }
-            let announced = notices(&p, &n).iter().any(|s| s.contains(" arrived: "));
+            let announced = notices(&p, &n)
+                .iter()
+                .any(|s| s.text.contains(" arrived: "));
             assert_eq!(
                 announced,
                 pelhaim_core::review::is_arrival(&p, &n, id),
@@ -377,7 +436,7 @@ mod tests {
             st.closed = Some(now - age);
             notices(&prev, &next)
                 .iter()
-                .any(|s| s.contains(" arrived: "))
+                .any(|s| s.text.contains(" arrived: "))
         };
         assert!(announced(chrono::TimeDelta::zero()), "fresh");
         assert!(announced(CATCHUP_GRACE), "at the boundary");
@@ -398,10 +457,107 @@ mod tests {
     #[test]
     fn batches_name_the_first_and_count_the_rest() {
         assert_eq!(body(&[]), None);
-        assert_eq!(body(&["a".into()]).as_deref(), Some("a"));
+        let a = notice(1, Kind::Arrived, "a");
+        assert_eq!(body(std::slice::from_ref(&a)).as_deref(), Some("a"));
+        let review = Notice {
+            train: None,
+            kind: Kind::PlanReview,
+            text: "r".into(),
+        };
         assert_eq!(
-            body(&["a".into(), "b".into(), "c".into()]).as_deref(),
-            Some("a (and 2 more)")
+            body(&[a, review.clone(), review, notice(2, Kind::Waiting, "c")]).as_deref(),
+            Some("a (and 3 more)"),
+            "different trains and plan reviews still fold"
+        );
+    }
+
+    /// Owner ruling 2026-12-28: a stop that starts awaiting sign-off is one line, the
+    /// waiting one, not "waiting on you" plus "arrived" folded as "(and 1 more)".
+    #[test]
+    fn a_train_waiting_and_arriving_in_one_batch_is_one_waiting_line() {
+        let mut prev = sample_board();
+        prev.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let mut next = prev.clone();
+        let track = next.trains[&T].track;
+        let st = next
+            .stations
+            .values_mut()
+            .find(|s| s.track == track && s.status == StationStatus::Active)
+            .expect("train 7's open stop");
+        st.status = StationStatus::AwaitingSignoff;
+        next.trains.get_mut(&T).unwrap().state =
+            TrainState::DoneAwaitingSignoff(AlertId("signoff:7".into()));
+        let n = notices(&prev, &next);
+        assert_eq!(n.len(), 2, "{n:?}");
+        let want = "1423 SAFEASCENT: waiting on you (Sign-off)";
+        assert_eq!(body(&n).as_deref(), Some(want));
+        let mut reversed = n.clone();
+        reversed.reverse();
+        assert_eq!(body(&reversed).as_deref(), Some(want), "arrival held first");
+    }
+
+    /// Owner ruling 2026-12-28: a startup catch-up drops the replayed arrival but still
+    /// announces "waiting on you", since that needs the owner.
+    #[test]
+    fn a_catch_up_still_announces_waiting() {
+        let mut prev = sample_board();
+        prev.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let mut next = prev.clone();
+        let now = next.now;
+        let track = next.trains[&T].track;
+        let st = next
+            .stations
+            .values_mut()
+            .find(|s| s.track == track && s.status == StationStatus::Active)
+            .expect("train 7's open stop");
+        st.status = StationStatus::AwaitingSignoff;
+        st.closed = Some(now - chrono::TimeDelta::hours(3));
+        next.trains.get_mut(&T).unwrap().state =
+            TrainState::DoneAwaitingSignoff(AlertId("signoff:7".into()));
+        assert_eq!(
+            texts(&notices(&prev, &next)),
+            ["1423 SAFEASCENT: waiting on you (Sign-off)"]
+        );
+    }
+
+    #[test]
+    fn a_train_arriving_twice_in_one_batch_is_one_line() {
+        let batch = [
+            notice(7, Kind::Arrived, "1423 SAFEASCENT arrived: one"),
+            notice(7, Kind::Arrived, "1423 SAFEASCENT arrived: two"),
+        ];
+        assert_eq!(
+            body(&batch).as_deref(),
+            Some("1423 SAFEASCENT arrived: two"),
+            "the latest, so the line is not out of date"
+        );
+        let mixed = [
+            notice(3, Kind::Arrived, "x"),
+            notice(7, Kind::Arrived, "a1"),
+            notice(7, Kind::Waiting, "w"),
+            notice(3, Kind::Arrived, "y"),
+        ];
+        assert_eq!(body(&mixed).as_deref(), Some("w (and 1 more)"));
+    }
+
+    #[test]
+    fn a_train_waiting_twice_in_one_batch_shows_the_latest_wait() {
+        let batch = [
+            notice(
+                7,
+                Kind::Waiting,
+                "1423 SAFEASCENT: waiting on you (Question)",
+            ),
+            notice(7, Kind::Arrived, "1423 SAFEASCENT arrived: rehearse"),
+            notice(
+                7,
+                Kind::Waiting,
+                "1423 SAFEASCENT: waiting on you (Sign-off)",
+            ),
+        ];
+        assert_eq!(
+            body(&batch).as_deref(),
+            Some("1423 SAFEASCENT: waiting on you (Sign-off)")
         );
     }
 
@@ -630,19 +786,31 @@ mod tests {
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         assert_eq!(calls_reach(&log, 1).await, std::slice::from_ref(&want));
 
-        // Two more within the gap come as one notification once it has passed.
+        // Train 7 twice and another train once within the gap come as one notification
+        // once it has passed: one line each, folded.
+        let other = *base
+            .trains
+            .keys()
+            .find(|&&k| k != T)
+            .expect("a second train");
+        let mut both = waiting(base.clone());
+        both.trains.get_mut(&other).unwrap().state = TrainState::Waiting(AlertId("q:other".into()));
         tx.send(Arc::new(base.clone())).unwrap();
         settle().await;
         tx.send(Arc::new(waiting(base.clone()))).unwrap();
         settle().await;
         tx.send(Arc::new(base.clone())).unwrap();
         settle().await;
-        tx.send(Arc::new(waiting(base.clone()))).unwrap();
+        tx.send(Arc::new(both)).unwrap();
         settle().await;
         assert_eq!(calls(&log).len(), 1, "held back inside the gap");
         assert_eq!(
             calls_reach(&log, 2).await,
-            [want.clone(), format!("{want} (and 1 more)")]
+            [
+                want,
+                "1330 DISPATCH: waiting on you (Question) (and 1 more)".into()
+            ],
+            "board order: the other train comes first"
         );
         drop(tx);
         task.await.unwrap();
