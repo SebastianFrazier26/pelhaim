@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,9 @@ use pelhaim_board::scene::LABEL_ROW_H;
 use pelhaim_board::{
     DisplayList, PaletteKind, R, SceneInput, ViewState, board_layout, build_scene, fit,
 };
-use pelhaim_core::{Command, Engine, Event, Input, LineKey, Snapshot, Tool};
+use pelhaim_core::{
+    Command, Engine, Event, Input, LineKey, RestoredState, SessionKey, Snapshot, Tool,
+};
 use pelhaim_gpu::AppOptions;
 use pelhaim_store::Store;
 use pelhaim_store::decision_log::{LogProject, open_decisions};
@@ -20,11 +23,11 @@ use tokio::sync::mpsc;
 use crate::backend::Backend;
 use crate::cli::Cmd;
 use crate::config::{Config, Loaded, Motion, Palette};
-use crate::conversations::{ConvHandle, ConvInit, WriterCfg, command_channel};
+use crate::conversations::{ConvHandle, ConvInit, WriterCfg, command_channel, line_channel};
 use crate::engine_task::{EngineHandle, JobRunner, input_channel};
 use crate::env::Env;
 use crate::keep_awake::{Holder, Os, detect};
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{ConvFeed, Orchestrator};
 use crate::store_worker::{StoreJob, StoreWorker};
 
 pub const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -282,10 +285,16 @@ fn start(
         engine_cfg.launch = cfg.launch_engine_config();
     }
     let conv_init = match conversations {
-        true => Some(ConvInit::load(&store).context("loading the conversation index")?),
+        true => {
+            let mut init = ConvInit::load(&store).context("loading the conversation index")?;
+            init.launched = restored_launched_keys(&restored);
+            Some(init)
+        }
         false => None,
     };
     let engine = Engine::new(engine_cfg, restored);
+    let cmds = conv_init.as_ref().map(|_| command_channel());
+    let lines = conv_init.as_ref().map(|_| line_channel());
     let (tx, rx) = input_channel();
     let worker = StoreWorker::spawn(
         store,
@@ -296,18 +305,18 @@ fn start(
     let jobs: Option<Box<dyn JobRunner>> = if orchestrates {
         let exe = std::env::current_exe().context("finding pelhaim's own executable")?;
         tracing::info!("orchestrator started");
-        Some(Box::new(Orchestrator::new(
-            cfg,
-            env,
-            exe,
-            tx.clone(),
-            rt.clone(),
-        )))
+        let mut o = Orchestrator::new(cfg, env, exe, tx.clone(), rt.clone());
+        if let (Some((sink, _)), Some((c, _))) = (&lines, &cmds) {
+            o.set_conversations(ConvFeed {
+                sink: sink.clone(),
+                cmds: c.clone(),
+            });
+        }
+        Some(Box::new(o))
     } else {
         None
     };
     let store_tx = worker.sender();
-    let cmds = conv_init.as_ref().map(|_| command_channel());
     let handle = EngineHandle::spawn_full(
         rt,
         engine,
@@ -317,8 +326,8 @@ fn start(
         jobs,
         cmds.as_ref().map(|(c, _)| c.clone()),
     );
-    let conv = match (conv_init, cmds, store_tx) {
-        (Some(init), Some(cmds), Some(store_tx)) => {
+    let conv = match (conv_init, cmds, lines, store_tx) {
+        (Some(init), Some(cmds), Some(lines), Some(store_tx)) => {
             let (ev_tx, mut ev_rx) = mpsc::channel(16);
             let h = handle.clone();
             rt.spawn(async move {
@@ -331,13 +340,14 @@ fn start(
                     tracing::warn!("store stopped; conversation index batch dropped");
                 }
             });
-            Some(ConvHandle::spawn(
+            Some(ConvHandle::spawn_with(
                 writer_cfg(cfg, env),
                 init,
                 index,
                 ev_tx,
                 Some(handle.watch()),
                 cmds,
+                lines,
             ))
         }
         _ => None,
@@ -347,6 +357,19 @@ fn start(
         handle.send(Input::Command(c));
     }
     Ok((handle, conv))
+}
+
+/// Plan Task 6: every restored station's session is driven (or was) by pelhaim, so its
+/// transcript comes from the launch stream; one taken over in a terminal is saved from
+/// observe instead.
+pub fn restored_launched_keys(restored: &RestoredState) -> BTreeSet<SessionKey> {
+    restored
+        .plans
+        .iter()
+        .flat_map(|p| &p.stations)
+        .filter(|s| !s.taken_over)
+        .filter_map(|s| s.session.clone())
+        .collect()
 }
 
 pub fn adapters(cfg: &Config, env: &dyn Env, once: bool) -> Vec<Box<dyn SessionAdapter>> {
@@ -429,11 +452,18 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
         mode = mode.name(),
         "board started"
     );
-    let backend = Backend::new(
+    let mut backend = Backend::new(
         handle.clone(),
         rt.handle().clone(),
         crate::backend::ReviewSource::new(cfg, env),
     );
+    if let Some(c) = &conversations {
+        let today = chrono::Utc::now()
+            .with_timezone(&local_offset())
+            .date_naive();
+        let root = crate::conversations::root(&Config::data_dir(env));
+        backend = backend.with_console(c.sink(), root, today);
+    }
     if cfg.notify.enabled {
         rt.spawn(crate::notify::run(
             handle.watch(),

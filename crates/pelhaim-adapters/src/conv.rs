@@ -20,12 +20,18 @@ pub enum Origin {
         end: u64,
     },
     /// A launched train's (or the planner's) CLI stream. `train` lets the writer hold a Codex
-    /// train's lines until its thread id names the key; the planner has none.
+    /// train's lines until its thread id names the key; the planner has none. `project` names
+    /// the folder while the board has no train for the session (the planner's).
     Launch {
         kind: ConvKind,
         train: Option<TrainId>,
+        project: Option<String>,
     },
-    Owner,
+    /// What pelhaim wrote to a train: held by `train`, as launch lines are, until the key is
+    /// known.
+    Owner {
+        train: Option<TrainId>,
+    },
     Console,
 }
 
@@ -39,3 +45,18 @@ pub struct RawLine {
 }
 
 pub type ConvSink = mpsc::Sender<RawLine>;
+
+/// Sends `line`, awaiting room (the writer always drains). A gone writer turns the feed off.
+pub(crate) async fn feed(sink: &mut Option<ConvSink>, line: RawLine) {
+    if let Some(s) = sink
+        && s.send(line).await.is_err()
+    {
+        *sink = None;
+    }
+}
+
+/// A stdout line as the sink gets it: without its newline and one trailing `\r`.
+pub(crate) fn strip_newline(buf: &[u8]) -> Vec<u8> {
+    let line = buf.strip_suffix(b"\n").unwrap_or(buf);
+    line.strip_suffix(b"\r").unwrap_or(line).to_vec()
+}

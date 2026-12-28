@@ -201,6 +201,16 @@ pub fn open_rw(path: &Path) -> Result<File, PermError> {
     o.open(path).map_err(|e| nofollow_error(path, &e))
 }
 
+/// A checked file opened read-only, never through a symlink (the train view and the reply
+/// log's restore).
+pub fn open_read(path: &Path) -> Result<File, PermError> {
+    check(path)?;
+    let mut o = OpenOptions::new();
+    o.read(true);
+    no_follow(&mut o);
+    o.open(path).map_err(|e| nofollow_error(path, &e))
+}
+
 /// `O_NOFOLLOW` on a symlink fails with `ELOOP`: a symlink swapped in after the check.
 fn nofollow_error(path: &Path, e: &io::Error) -> PermError {
     #[cfg(unix)]

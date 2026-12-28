@@ -34,6 +34,9 @@ pub struct ViewState {
     pub radio_log: Vec<CardRow>,
     /// Rows scrolled back from the newest; 0 shows the newest.
     pub radio_log_back: usize,
+    /// Rows ever pushed to the reply log, so the app can hand each new one to the
+    /// conversation store once (M3c), even after old ones are dropped.
+    pub radio_log_pushed: u64,
     /// Planner requests already announced in the log, so each start and end shows once.
     pub planning_seen: Vec<pelhaim_core::Planning>,
     pub paused: bool,
@@ -161,6 +164,7 @@ impl Default for ViewState {
             radio_log_open: false,
             radio_log: Vec::new(),
             radio_log_back: 0,
+            radio_log_pushed: 0,
             planning_seen: Vec::new(),
             paused: false,
             frozen: None,
@@ -269,6 +273,7 @@ pub fn log_push(view: &mut ViewState, rows: impl IntoIterator<Item = CardRow>) {
     let before = view.radio_log.len();
     view.radio_log.extend(rows);
     let added = view.radio_log.len() - before;
+    view.radio_log_pushed += added as u64;
     if view.radio_log_back > 0 {
         view.radio_log_back += added;
     }
@@ -277,6 +282,15 @@ pub fn log_push(view: &mut ViewState, rows: impl IntoIterator<Item = CardRow>) {
     view.radio_log_back = view
         .radio_log_back
         .min(view.radio_log.len().saturating_sub(1));
+}
+
+/// The rows pushed since `seen` (a `radio_log_pushed` value) that are still in the log.
+pub fn log_since(view: &ViewState, seen: u64) -> &[CardRow] {
+    let new = view.radio_log_pushed.saturating_sub(seen);
+    let n = usize::try_from(new)
+        .unwrap_or(usize::MAX)
+        .min(view.radio_log.len());
+    &view.radio_log[view.radio_log.len() - n..]
 }
 
 fn log_scroll(view: &mut ViewState, rows: isize) {

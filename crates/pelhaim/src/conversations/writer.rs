@@ -102,6 +102,9 @@ pub struct ConvInit {
     pub index: Vec<ConvIndexRow>,
     pub sources: Vec<SourceRow>,
     pub forgotten: BTreeSet<SessionKey>,
+    /// Launched sessions known before the writer starts (restored stations), so observe's
+    /// start-up catch-up never saves their transcripts again.
+    pub launched: BTreeSet<SessionKey>,
 }
 
 impl ConvInit {
@@ -110,12 +113,19 @@ impl ConvInit {
             index: store.conversation_index()?,
             sources: store.sources()?,
             forgotten: store.forgotten()?,
+            launched: BTreeSet::new(),
         })
     }
 }
 
 pub fn command_channel() -> (mpsc::Sender<ConvCmd>, mpsc::Receiver<ConvCmd>) {
     mpsc::channel(CMD_CAPACITY)
+}
+
+/// The feed's channel, made before the writer when a feeder (the orchestrator) must hold a
+/// sink before the writer can start.
+pub fn line_channel() -> (ConvSink, mpsc::Receiver<RawLine>) {
+    mpsc::channel(LINE_CAPACITY)
 }
 
 pub struct ConvHandle {
@@ -137,7 +147,20 @@ impl ConvHandle {
         snap: Option<watch::Receiver<Arc<Snapshot>>>,
         cmds: (mpsc::Sender<ConvCmd>, mpsc::Receiver<ConvCmd>),
     ) -> ConvHandle {
-        let (sink, lines) = mpsc::channel(LINE_CAPACITY);
+        Self::spawn_with(cfg, init, index, events, snap, cmds, line_channel())
+    }
+
+    /// As `spawn`, on a feed channel from `line_channel`.
+    pub fn spawn_with(
+        cfg: WriterCfg,
+        init: ConvInit,
+        index: IndexSink,
+        events: mpsc::Sender<OrchEvent>,
+        snap: Option<watch::Receiver<Arc<Snapshot>>>,
+        cmds: (mpsc::Sender<ConvCmd>, mpsc::Receiver<ConvCmd>),
+        lines: (ConvSink, mpsc::Receiver<RawLine>),
+    ) -> ConvHandle {
+        let (sink, lines) = lines;
         let (cmds, cmd_rx) = cmds;
         let stop = Arc::new(AtomicBool::new(false));
         let writer = Writer::new(cfg, init, index, events, snap);
@@ -206,6 +229,8 @@ pub(super) struct Writer {
     state: State,
     forgotten: BTreeSet<SessionKey>,
     pub(super) launched: BTreeSet<SessionKey>,
+    /// The project a launch named for its session, used while the board shows no train for it.
+    hints: BTreeMap<SessionKey, String>,
     pub(super) sources: BTreeMap<String, SourceRow>,
     pub(super) index: BTreeMap<SessionKey, ConvIndexRow>,
     files: HashMap<SessionKey, File>,
@@ -238,7 +263,8 @@ impl Writer {
             snap,
             state: State::Running,
             forgotten: init.forgotten,
-            launched: BTreeSet::new(),
+            launched: init.launched,
+            hints: BTreeMap::new(),
             sources: init
                 .sources
                 .into_iter()
@@ -277,8 +303,11 @@ impl Writer {
             tokio::select! {
                 biased;
                 c = cmds.recv(), if cmds_open => {
-                    // A command applies after every line sent before it.
-                    while let Ok(l) = lines.try_recv() {
+                    // A command applies after every line sent before it. The drain can take
+                    // lines sent after it too, so the launched-set changes skip it: they apply
+                    // at once, to whatever is still queued.
+                    let at_once = matches!(c, Some(ConvCmd::Launched(_) | ConvCmd::TakenOver(_)));
+                    while !at_once && let Ok(l) = lines.try_recv() {
                         self.line(l).await;
                     }
                     match c {
@@ -457,7 +486,7 @@ impl Writer {
         let key = match (&l.origin, &l.key) {
             (Origin::Console, _) => self.console_key_now(),
             (_, Some(k)) => k.clone(),
-            (Origin::Launch { train: Some(t), .. }, None) => {
+            (Origin::Launch { train: Some(t), .. } | Origin::Owner { train: Some(t) }, None) => {
                 let (bytes, held) = self.held.entry(*t).or_default();
                 if *bytes + l.line.len() <= HELD_MAX_BYTES {
                     *bytes += l.line.len();
@@ -472,7 +501,7 @@ impl Writer {
                 return;
             }
         };
-        if let Origin::Launch { train: Some(t), .. } = &l.origin
+        if let Origin::Launch { train: Some(t), .. } | Origin::Owner { train: Some(t) } = &l.origin
             && let Some((_, held)) = self.held.remove(t)
         {
             for h in held {
@@ -485,6 +514,13 @@ impl Writer {
     async fn save(&mut self, l: RawLine, key: SessionKey) {
         if self.forgotten.contains(&key) {
             return;
+        }
+        if let Origin::Launch {
+            project: Some(p), ..
+        } = &l.origin
+            && !self.hints.contains_key(&key)
+        {
+            self.hints.insert(key.clone(), p.clone());
         }
         let observe = match &l.origin {
             Origin::Observe {
@@ -563,7 +599,7 @@ impl Writer {
                     ..
                 } => Src::Planner,
                 Origin::Launch { .. } => Src::Launch,
-                Origin::Owner => Src::Owner,
+                Origin::Owner { .. } => Src::Owner,
                 Origin::Console => Src::Console,
                 Origin::Observe { .. } => unreachable!("handled above"),
             },
@@ -616,19 +652,22 @@ impl Writer {
         self.snap.as_ref().map(|s| s.borrow().clone())
     }
 
-    /// The project folder a session's file belongs in, from the engine's latest snapshot.
+    /// The project folder a session's file belongs in: from the engine's latest snapshot,
+    /// else the project its launch named (the planner has no train).
     fn project_of(&self, key: &SessionKey) -> Option<String> {
         if is_console_key(key) {
             return Some(CONSOLE_PROJECT.into());
         }
-        let snap = self.snapshot()?;
-        let train = snap.trains.values().find(|t| &t.session == key)?;
-        let track = snap.tracks.get(&train.track)?;
-        Some(match &track.line {
-            LineKey::Project(slug) => slug.clone(),
-            LineKey::Dispatch => DISPATCH_SLUG.into(),
-            LineKey::Unsorted => UNSORTED_PROJECT.into(),
-        })
+        let on_board = self.snapshot().and_then(|snap| {
+            let train = snap.trains.values().find(|t| &t.session == key)?;
+            let track = snap.tracks.get(&train.track)?;
+            Some(match &track.line {
+                LineKey::Project(slug) => slug.clone(),
+                LineKey::Dispatch => DISPATCH_SLUG.into(),
+                LineKey::Unsorted => UNSORTED_PROJECT.into(),
+            })
+        });
+        on_board.or_else(|| self.hints.get(key).cloned())
     }
 
     /// The index row for `key`, created (with no file yet) when missing.
@@ -937,7 +976,7 @@ fn kind_and_tool(origin: &Origin, key: &SessionKey) -> (ConvKind, Option<Tool>) 
     match origin {
         Origin::Observe { tool, .. } => (ConvKind::Observed, Some(*tool)),
         Origin::Launch { kind, .. } => (*kind, tool_of_key(key)),
-        Origin::Owner => (ConvKind::Launched, tool_of_key(key)),
+        Origin::Owner { .. } => (ConvKind::Launched, tool_of_key(key)),
         Origin::Console => (ConvKind::Console, None),
     }
 }

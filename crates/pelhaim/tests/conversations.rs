@@ -174,7 +174,7 @@ fn observe_all(source: &Path, identity: (u64, u64), lines: &[&str]) -> Vec<RawLi
 
 fn owner(key: &str, text: &str) -> RawLine {
     RawLine {
-        origin: Origin::Owner,
+        origin: Origin::Owner { train: None },
         key: Some(SessionKey(key.into())),
         line: serde_json::json!({ "text": text, "how": "message" })
             .to_string()
@@ -187,6 +187,7 @@ fn launch(key: Option<&str>, line: &str) -> RawLine {
         origin: Origin::Launch {
             kind: ConvKind::Launched,
             train: Some(TrainId(1)),
+            project: None,
         },
         key: key.map(|k| SessionKey(k.into())),
         line: line.as_bytes().to_vec(),
@@ -839,4 +840,159 @@ fn session_moving_lines_moves_its_file() {
     let index = rig.store().conversation_index().unwrap();
     assert_eq!(index[0].file, "proj/claude%3AS1.jsonl");
     assert_eq!(index[0].conv.project, "proj");
+}
+
+// M3c Task 6: launched keys, take-over and the console.
+
+fn transcript_line(sid: &str, text: &str) -> String {
+    serde_json::json!({
+        "type": "user", "uuid": format!("u-{text}"), "sessionId": sid,
+        "timestamp": "2026-12-28T09:00:00.000Z", "cwd": "/w", "version": "2.1.331",
+        "message": {"role": "user", "content": text},
+    })
+    .to_string()
+}
+
+fn restored_with_session(key: &str, taken_over: bool) -> pelhaim_core::RestoredPlan {
+    use pelhaim_core::{Plan, PlanId, PlanStatus, RestoredPlan, RestoredStation, StationStatus};
+    RestoredPlan {
+        plan: Plan {
+            id: PlanId(1),
+            project: "proj".into(),
+            goal: "g".into(),
+            steps: pelhaim_core::testkit::plan4(),
+            status: PlanStatus::Approved,
+            revision: 1,
+        },
+        approved_at: None,
+        stations: vec![RestoredStation {
+            step: "a".into(),
+            status: StationStatus::Active,
+            branch: None,
+            base: None,
+            session: Some(SessionKey(key.into())),
+            worktree: None,
+            attempts: 1,
+            train_number: Some(1),
+            refs: None,
+            conflict: false,
+            taken_over,
+        }],
+        prs_opened: Default::default(),
+        prs_declined: Vec::new(),
+        pushed: Vec::new(),
+    }
+}
+
+#[test]
+fn restart_does_not_resave_launched_transcript() {
+    use pelhaim_adapters::SessionAdapter;
+    use pelhaim_adapters::observe::{ObserveClaude, ObserveOptions};
+    let rig = Rig::new();
+    let project = rig.p("home/.claude/projects/-w");
+    fs::create_dir_all(&project).unwrap();
+    for sid in ["L1", "O1", "T1"] {
+        let body = format!(
+            "{}\n{}\n",
+            transcript_line(sid, "one"),
+            transcript_line(sid, "two")
+        );
+        fs::write(project.join(format!("{sid}.jsonl")), body).unwrap();
+    }
+    let restored = pelhaim_core::RestoredState {
+        plans: vec![
+            restored_with_session("claude:L1", false),
+            restored_with_session("claude:T1", true),
+        ],
+        ..Default::default()
+    };
+    let mut init = ConvInit::load(&rig.store()).unwrap();
+    init.launched = pelhaim::run::restored_launched_keys(&restored);
+    let mut store = rig.store();
+    let w = rig.start_with(
+        init,
+        Box::new(move |ops| apply_ops(&mut store, &ops).unwrap()),
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let opts = ObserveOptions {
+        once: true,
+        ..ObserveOptions::new(rig.p("home/.claude"), Duration::from_secs(86_400))
+    };
+    let adapter = Box::new(ObserveClaude::with_sink(opts, w.handle.sink()));
+    rt.block_on(async {
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_cmds, crx) = mpsc::channel(1);
+        let run = tokio::spawn(adapter.run(tx, crx));
+        while rx.recv().await.is_some() {}
+        run.await.unwrap().unwrap();
+    });
+    w.flush();
+    assert!(
+        !rig.file("claude:L1").exists(),
+        "launched: from its stream only"
+    );
+    assert_eq!(line_texts(&rig.file("claude:O1")).len(), 2);
+    assert_eq!(
+        line_texts(&rig.file("claude:T1")).len(),
+        2,
+        "a taken-over station is saved from observe"
+    );
+}
+
+#[test]
+fn taken_over_session_saved_from_observe() {
+    let rig = Rig::new();
+    let w = rig.start();
+    let src = rig.p("src/S1.jsonl");
+    let lines = observe_all(&src, (1, 1), &["{\"a\":1}", "{\"a\":2}"]);
+    w.cmd(ConvCmd::Launched(SessionKey::claude("S1")));
+    w.send(lines[0].clone());
+    w.flush();
+    assert!(!rig.file("claude:S1").exists());
+    w.cmd(ConvCmd::TakenOver(SessionKey::claude("S1")));
+    w.send(lines[1].clone());
+    w.flush();
+    assert_eq!(line_texts(&rig.file("claude:S1")), ["{\"a\":2}"]);
+}
+
+#[test]
+fn console_log_restored_after_restart() {
+    use pelhaim::conversations::read::{ConsoleRow, console_history, console_record};
+    let rig = Rig::new();
+    let w = rig.start();
+    let row = |i: usize| {
+        let r = ConsoleRow {
+            text: format!("row {i}"),
+            owner: i.is_multiple_of(2),
+            mark: Some("plain".into()),
+        };
+        RawLine {
+            origin: Origin::Console,
+            key: None,
+            line: console_record(&r).to_string().into_bytes(),
+        }
+    };
+    rig.set_now("2026-11-30T12:00:00Z");
+    for i in 0..300 {
+        w.send(row(i));
+    }
+    w.flush();
+    rig.set_now("2026-12-28T12:00:00Z");
+    for i in 300..600 {
+        w.send(row(i));
+    }
+    w.flush();
+    drop(w);
+
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap();
+    let rows = console_history(&rig.root(), today, 500);
+    assert_eq!(rows.len(), 500);
+    assert_eq!(rows[0].text, "row 100");
+    assert_eq!(rows[499].text, "row 599");
+    assert!(rows[0].owner && !rows[1].owner);
+    assert_eq!(rows[0].mark.as_deref(), Some("plain"));
+    // Three months on, nothing from two months back is read.
+    let later = chrono::NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
+    assert!(console_history(&rig.root(), later, 500).is_empty());
 }

@@ -179,7 +179,7 @@ impl Rig {
 
     async fn spawn(&self) -> (TrainHandle, mpsc::Receiver<OrchEvent>) {
         let (tx, rx) = mpsc::channel(256);
-        let handle = spawn_claude(&self.launch(), &spec(&self.worktree), SID, PROMPT, tx)
+        let handle = spawn_claude(&self.launch(), &spec(&self.worktree), SID, PROMPT, tx, None)
             .await
             .unwrap();
         (handle, rx)
@@ -388,7 +388,7 @@ async fn claude_argv_never_bypasses_permissions() {
         let mut l = rig.launch();
         l.permission_args = args.clone();
         let (tx, _rx) = mpsc::channel(8);
-        let err = spawn_claude(&l, &spec(&rig.worktree), SID, PROMPT, tx)
+        let err = spawn_claude(&l, &spec(&rig.worktree), SID, PROMPT, tx, None)
             .await
             .err()
             .unwrap_or_else(|| panic!("{args:?} was spawned"));
@@ -398,14 +398,14 @@ async fn claude_argv_never_bypasses_permissions() {
     sp.step.model = Some("--dangerously-skip-permissions".into());
     let (tx, _rx) = mpsc::channel(8);
     assert!(
-        spawn_claude(&rig.launch(), &sp, SID, PROMPT, tx)
+        spawn_claude(&rig.launch(), &sp, SID, PROMPT, tx, None)
             .await
             .is_err()
     );
     sp.step.model = Some("-x".into());
     let (tx, _rx) = mpsc::channel(8);
     assert!(
-        spawn_claude(&rig.launch(), &sp, SID, PROMPT, tx)
+        spawn_claude(&rig.launch(), &sp, SID, PROMPT, tx, None)
             .await
             .is_err()
     );
@@ -1331,4 +1331,60 @@ fn parser_reports_a_blocked_push() {
             .iter()
             .any(|e| matches!(e, OrchEvent::PushBlocked { .. }))
     );
+}
+
+/// M3c: a launched train's `TodoWrite` is its checklist, as in an observed transcript.
+#[test]
+fn todowrite_in_stream_emits_checklist() {
+    let line = json!({"type":"assistant","parent_tool_use_id":null,"message":{"role":"assistant","content":[
+        {"type":"tool_use","id":"tu_1","name":"TodoWrite","input":{"todos":[
+            {"content":"Write it","status":"in_progress","activeForm":"Writing it"},
+            {"content":"Test it","status":"pending","activeForm":"Testing it"}]}}]}})
+    .to_string();
+    let (events, _) = parse(TrainId(3), "s1", &[line]);
+    let items = events
+        .iter()
+        .find_map(|e| match e {
+            OrchEvent::Train {
+                train: TrainId(3),
+                event: Event::Checklist { items, .. },
+            } => Some(items.clone()),
+            _ => None,
+        })
+        .expect("a checklist");
+    let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(texts, ["Write it", "Test it"]);
+}
+
+/// M3c Task 6: every stdout line goes to the conversation sink as received, with the key
+/// chosen before spawn and the step's project.
+#[tokio::test]
+async fn sink_gets_stream_lines() {
+    let rig = Rig::new();
+    let lines = vec![init(), text("hello"), result("done")];
+    let mut steps: Vec<Value> = lines.iter().map(|l| json!({"emit": l})).collect();
+    steps.push(json!({"exit": 0}));
+    rig.script(SCRIPT, Value::Array(steps));
+    let (sink, mut got) = mpsc::channel(64);
+    let (tx, mut rx) = mpsc::channel(256);
+    let sp = spec(&rig.worktree);
+    let handle = spawn_claude(&rig.launch(), &sp, SID, PROMPT, tx, Some(sink))
+        .await
+        .unwrap();
+    while let Ok(Some(e)) = tokio::time::timeout(LIMIT, rx.recv()).await {
+        if matches!(e, OrchEvent::Exited { .. }) {
+            break;
+        }
+    }
+    drop(handle);
+    let mut saved = Vec::new();
+    while let Ok(Some(l)) = tokio::time::timeout(LIMIT, got.recv()).await {
+        saved.push(l);
+    }
+    let bodies: Vec<Value> = saved
+        .iter()
+        .map(|l| serde_json::from_slice(&l.line).unwrap())
+        .collect();
+    assert_eq!(bodies, lines);
+    assert!(saved.iter().all(|l| l.key == Some(SessionKey::claude(SID))));
 }

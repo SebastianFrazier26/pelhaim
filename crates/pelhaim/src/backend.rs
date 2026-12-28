@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use pelhaim_board::UiAction;
+use pelhaim_adapters::conv::{ConvSink, Origin as ConvOrigin, RawLine};
+use pelhaim_board::input::LOG_KEEP;
+use pelhaim_board::{CardRow, Mark, UiAction};
 use pelhaim_core::review::{
     LoadedReview, ReviewKey, ReviewMissing, ReviewStatus, StationReview, observed_window,
 };
@@ -13,6 +15,7 @@ use pelhaim_remote::RemoteApi;
 use tokio::sync::oneshot;
 
 use crate::config::Config;
+use crate::conversations::read::{ConsoleRow, console_history, console_record};
 use crate::engine_task::EngineHandle;
 use crate::env::{Env, expand_tilde};
 use crate::git::GitLimits;
@@ -31,7 +34,18 @@ pub struct Backend {
     rt: tokio::runtime::Handle,
     attention: Arc<crate::notify::Attention>,
     reviews: Arc<Reviews>,
+    console: Option<Console>,
 }
+
+/// The reply log's side of the conversation store (M3c).
+struct Console {
+    sink: ConvSink,
+    root: PathBuf,
+    today: chrono::NaiveDate,
+}
+
+/// Proposal (plan Task 6): the row above the reply log's rows restored from earlier sessions.
+pub const EARLIER_SESSION: &str = "— earlier session —";
 
 /// What an observed lookup needs from the config, resolved once.
 pub struct ReviewSource {
@@ -215,7 +229,15 @@ impl Backend {
                 cache: Mutex::new(Cache::default()),
                 wake: Mutex::new(None),
             }),
+            console: None,
         }
+    }
+
+    /// Saves reply-log rows into the conversation store, and restores the newest
+    /// `LOG_KEEP` of the last two months' rows when the window opens. `today` is local.
+    pub fn with_console(mut self, sink: ConvSink, root: PathBuf, today: chrono::NaiveDate) -> Self {
+        self.console = Some(Console { sink, root, today });
+        self
     }
 
     /// Shared with the notifier, which posts unless the window is focused and visible.
@@ -298,6 +320,39 @@ async fn observed_review(
 impl UiBackend for Backend {
     fn snapshot(&self) -> Arc<Snapshot> {
         self.handle.snapshot()
+    }
+    fn console_history(&self) -> Vec<CardRow> {
+        let Some(c) = &self.console else {
+            return Vec::new();
+        };
+        let rows = console_history(&c.root, c.today, LOG_KEEP);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        std::iter::once(CardRow {
+            mark: Mark::Plain,
+            text: EARLIER_SESSION.into(),
+        })
+        .chain(rows.iter().map(card_of))
+        .collect()
+    }
+    /// `try_send`: the UI thread never waits on the writer; a row that finds the queue full
+    /// is not saved.
+    fn save_console(&self, rows: &[CardRow]) {
+        let Some(c) = &self.console else {
+            return;
+        };
+        for r in rows {
+            let line = console_record(&console_row(r)).to_string().into_bytes();
+            let raw = RawLine {
+                origin: ConvOrigin::Console,
+                key: None,
+                line,
+            };
+            if c.sink.try_send(raw).is_err() {
+                tracing::warn!("reply-log row not saved: the conversation queue is full");
+            }
+        }
     }
     fn perform(&self, a: UiAction) {
         let at = chrono::Utc::now();
@@ -534,6 +589,40 @@ fn reveal(dir: &Path) {
 pub fn reveal_target(cwd: &str) -> Option<PathBuf> {
     let p = std::fs::canonicalize(cwd).ok()?;
     p.is_dir().then_some(p)
+}
+
+/// Owner rows are the ones the console echoes as `▸ …` (a message, a redirect, a plan goal,
+/// a stop).
+fn console_row(r: &CardRow) -> ConsoleRow {
+    ConsoleRow {
+        text: r.text.clone(),
+        owner: r.mark == Mark::Plain && r.text.starts_with("▸ "),
+        mark: Some(mark_name(r.mark).into()),
+    }
+}
+
+fn card_of(r: &ConsoleRow) -> CardRow {
+    let mark = match r.mark.as_deref() {
+        Some("done") => Mark::Done,
+        Some("pending") => Mark::Pending,
+        Some("needs") => Mark::Needs,
+        Some("failed") => Mark::Failed,
+        _ => Mark::Plain,
+    };
+    CardRow {
+        mark,
+        text: r.text.clone(),
+    }
+}
+
+fn mark_name(m: Mark) -> &'static str {
+    match m {
+        Mark::Done => "done",
+        Mark::Pending => "pending",
+        Mark::Needs => "needs",
+        Mark::Failed => "failed",
+        Mark::Plain => "plain",
+    }
 }
 
 #[cfg(test)]

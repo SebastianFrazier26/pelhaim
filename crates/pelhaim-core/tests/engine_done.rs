@@ -259,7 +259,7 @@ fn sends(fx: &[Effect]) -> Vec<(TrainId, String)> {
     jobs(fx)
         .into_iter()
         .filter_map(|j| match j {
-            Job::Send { train, text } => Some((train, text)),
+            Job::Send { train, text, .. } => Some((train, text)),
             _ => None,
         })
         .collect()

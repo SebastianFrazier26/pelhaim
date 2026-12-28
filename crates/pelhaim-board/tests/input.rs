@@ -1917,3 +1917,25 @@ fn page_keys_scroll_a_long_popup_and_stop_at_the_end() {
     key(&mut view, &snap, UiKey::PageUp);
     assert_eq!(view.popup.as_ref().unwrap().scroll, last - 10);
 }
+
+/// M3c: the app hands each new reply-log row to the conversation store once, also after
+/// old rows were dropped past `LOG_KEEP`.
+#[test]
+fn log_since_returns_each_new_row_once() {
+    use pelhaim_board::input::LOG_KEEP;
+    use pelhaim_board::{CardRow, log_push, log_since};
+    let row = |i: usize| CardRow {
+        mark: Mark::Plain,
+        text: format!("row {i}"),
+    };
+    let mut view = ViewState::default();
+    log_push(&mut view, (0..3).map(row));
+    assert_eq!(log_since(&view, 0).len(), 3);
+    let seen = view.radio_log_pushed;
+    assert!(log_since(&view, seen).is_empty());
+    log_push(&mut view, (3..LOG_KEEP + 10).map(row));
+    let new = log_since(&view, seen);
+    assert_eq!(new.len(), LOG_KEEP);
+    assert_eq!(new.last().unwrap().text, format!("row {}", LOG_KEEP + 9));
+    assert_eq!(view.radio_log_pushed, (LOG_KEEP + 10) as u64);
+}

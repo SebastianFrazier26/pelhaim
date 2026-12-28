@@ -291,18 +291,18 @@ impl Engine {
         if !self.drives(train) || self.station_failed(train) {
             return false;
         }
-        let Some(text) = self
+        let Some((text, redirect)) = self
             .agents
             .get(&train)
             .filter(|a| !a.interrupting)
             .and_then(|a| a.outbox.front())
-            .map(|m| m.text.clone())
+            .map(|m| (m.text.clone(), m.redirect))
         else {
             return false;
         };
         // Popped only once sent: a message the train cannot take stays queued, visible
         // and cancellable, instead of vanishing.
-        let sent = self.send(train, text);
+        let sent = self.send_as(train, text, redirect);
         if sent {
             self.agent(train).outbox.pop_front();
             // Its turn's "stopped without declaring the step complete" is answered by this.
@@ -332,10 +332,18 @@ impl Engine {
 
     /// Sends to a train pelhaim drives; the train runs again.
     pub(super) fn send(&mut self, train: TrainId, text: String) -> bool {
+        self.send_as(train, text, false)
+    }
+
+    fn send_as(&mut self, train: TrainId, text: String, redirect: bool) -> bool {
         if self.agents.get(&train).is_some_and(|a| a.dormant) {
             return self.wake(train, text);
         }
-        self.effects.push(Effect::Job(Job::Send { train, text }));
+        self.effects.push(Effect::Job(Job::Send {
+            train,
+            text,
+            redirect,
+        }));
         let a = self.agent(train);
         a.in_turn = true;
         let label = a.paused.take();

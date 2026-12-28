@@ -58,6 +58,9 @@ pub enum Job {
     Send {
         train: TrainId,
         text: String,
+        /// The owner's redirect rather than a plain message; only the saved conversation
+        /// records the difference.
+        redirect: bool,
     },
     ReplyPermission {
         train: TrainId,

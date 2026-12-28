@@ -4,9 +4,11 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use pelhaim_adapters::conv::{ConvSink, Origin, RawLine};
 use pelhaim_adapters::launch::{
     ClaudeLaunch, CodexLaunch, Grace, TrainHandle, spawn_claude, spawn_codex,
 };
+use pelhaim_core::conversation::ConvKind;
 use pelhaim_core::review::Captured;
 use pelhaim_core::{
     AlertId, Input, Job, LaunchSpec, OrchEvent, Plan, PlanId, PlanRequest, PrSpec, SessionKey,
@@ -19,6 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::checks::run_checks;
 use crate::config::Config;
+use crate::conversations::ConvCmd;
 use crate::engine_task::JobRunner;
 use crate::env::{Env, expand_tilde};
 use crate::git::{ApprovedPush, Git, GitLimits, WorktreeOutcome};
@@ -69,6 +72,15 @@ struct Shared {
     git_limits: Mutex<GitLimits>,
     live: Mutex<HashMap<TrainId, Live>>,
     train_base: crate::train_env::Base,
+    conv: Mutex<Option<ConvFeed>>,
+}
+
+/// The conversation writer's feed and commands (M3c): trains', the planner's and the
+/// owner's lines go to `sink`; launched keys and take-overs go to `cmds`.
+#[derive(Clone)]
+pub struct ConvFeed {
+    pub sink: ConvSink,
+    pub cmds: mpsc::Sender<ConvCmd>,
 }
 
 struct Live {
@@ -142,11 +154,14 @@ impl Orchestrator {
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(0),
             },
+            conv: Mutex::new(None),
         });
         let (events, mut rx) = mpsc::channel::<OrchEvent>(EVENTS);
+        let sh = shared.clone();
         let forwarder = rt.spawn(async move {
             while let Some(e) = rx.recv().await {
                 log_event(&e);
+                sh.note_launched_key(&e).await;
                 if back.send(Input::Orch(e)).await.is_err() {
                     break;
                 }
@@ -199,6 +214,12 @@ impl Orchestrator {
         }));
         self.lanes.insert(train, tx.clone());
         tx
+    }
+
+    /// Feeds the conversation writer from now on: trains', the planner's and the owner's
+    /// lines, and the keys whose observe copy it drops.
+    pub fn set_conversations(&mut self, feed: ConvFeed) {
+        *lock(&self.shared.conv) = Some(feed);
     }
 
     /// Test hook: the stop and shutdown waits for every train launched from now on.
@@ -336,6 +357,69 @@ async fn job_failed(
 }
 
 impl Shared {
+    fn conv(&self) -> Option<ConvFeed> {
+        lock(&self.conv).clone()
+    }
+
+    /// A launched train's, a Codex thread's or the planner's key: the writer drops observe's
+    /// copy of that session (the launch stream is saved instead).
+    async fn note_launched_key(&self, e: &OrchEvent) {
+        let key = match e {
+            OrchEvent::Launched { key: Some(k), .. }
+            | OrchEvent::ThreadKnown { key: k, .. }
+            | OrchEvent::PlannerStarted { key: k, .. } => k,
+            _ => return,
+        };
+        if let Some(c) = self.conv() {
+            let _ = c.cmds.send(ConvCmd::Launched(key.clone())).await;
+        }
+    }
+
+    /// What pelhaim writes to a train, saved before it is sent, so the owner's side is kept
+    /// even where the CLI stream does not echo it. A Codex train's key may not be known yet:
+    /// the writer holds the line under the train.
+    async fn save_owner(
+        &self,
+        train: TrainId,
+        key: Option<SessionKey>,
+        number: u16,
+        text: &str,
+        how: &str,
+    ) {
+        let Some(c) = self.conv() else {
+            return;
+        };
+        let rec = serde_json::json!({
+            "text": text,
+            "to": format_train_number(number),
+            "how": how,
+        });
+        let line = RawLine {
+            origin: Origin::Owner { train: Some(train) },
+            key,
+            line: rec.to_string().into_bytes(),
+        };
+        let _ = c.sink.send(line).await;
+    }
+
+    /// The planner's conversation, under its project: the prompt pelhaim wrote to its stdin
+    /// (in the stream's user-message shape, so it reads as the asking side), then its output.
+    async fn save_planner(&self, key: &SessionKey, project: &str, line: Vec<u8>) {
+        let Some(c) = self.conv() else {
+            return;
+        };
+        let raw = RawLine {
+            origin: Origin::Launch {
+                kind: ConvKind::Planner,
+                train: None,
+                project: Some(project.to_string()),
+            },
+            key: Some(key.clone()),
+            line,
+        };
+        let _ = c.sink.send(raw).await;
+    }
+
     fn git(&self, slug: &str) -> Result<Git, String> {
         let p = self.cfg.launch_project(slug).map_err(|e| e.to_string())?;
         let root = self
@@ -377,9 +461,15 @@ impl Shared {
 async fn train_job(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, job: Job) {
     match job {
         Job::Launch(spec) => launch(sh, ev, spec).await,
-        Job::Send { train, text } => match sh.live(train) {
+        Job::Send {
+            train,
+            text,
+            redirect,
+        } => match sh.live(train) {
             None => job_failed(ev, "send", Some(train), NO_PROCESS).await,
-            Some((h, ..)) => {
+            Some((h, _, _, number)) => {
+                let how = if redirect { "redirect" } else { "message" };
+                sh.save_owner(train, h.session(), number, &text, how).await;
                 if let Err(e) = h.send(&text).await {
                     job_failed(ev, "send", Some(train), e.to_string()).await;
                 }
@@ -452,7 +542,7 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
                 ev,
                 OrchEvent::Launched {
                     train,
-                    key: Some(key),
+                    key: Some(key.clone()),
                 },
             )
             .await;
@@ -465,6 +555,8 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
                     .unwrap_or_else(|| CONTINUE.to_string()),
                 None => train_prompt(&spec),
             };
+            sh.save_owner(train, Some(key), spec.train_number, &prompt, "first_prompt")
+                .await;
             let l = ClaudeLaunch {
                 bin: sh.claude_bin.clone(),
                 exe: sh.exe.clone(),
@@ -473,17 +565,29 @@ async fn launch(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, spec: LaunchSpec
                 max_budget_usd: sh.cfg.launch.max_budget_usd,
                 env,
             };
-            spawn_claude(&l, &spec, &session_id, &prompt, ev.clone()).await
+            let sink = sh.conv().map(|c| c.sink);
+            spawn_claude(&l, &spec, &session_id, &prompt, ev.clone(), sink).await
         }
         Tool::Codex => {
             send(ev, OrchEvent::Launched { train, key: None }).await;
+            let prompt = match &spec.resume {
+                Some(_) => spec
+                    .feedback
+                    .clone()
+                    .unwrap_or_else(|| CONTINUE.to_string()),
+                None => train_prompt(&spec),
+            };
+            let key = spec.resume.clone();
+            sh.save_owner(train, key, spec.train_number, &prompt, "first_prompt")
+                .await;
             let l = CodexLaunch {
                 bin: sh.codex_bin.clone(),
                 schema_dir: dir,
                 permission_args: policy::codex_permission_args(&policy),
                 env,
             };
-            spawn_codex(&l, &spec, &train_prompt(&spec), ev.clone()).await
+            let sink = sh.conv().map(|c| c.sink);
+            spawn_codex(&l, &spec, &train_prompt(&spec), ev.clone(), sink).await
         }
     };
     match spawned {
@@ -540,6 +644,10 @@ async fn take_over(sh: &Arc<Shared>, ev: &mpsc::Sender<OrchEvent>, train: TrainI
     }
     lock(&sh.live).remove(&train);
     drop(handle);
+    // Observe follows the session in the owner's terminal, so it saves it from here on.
+    if let Some(c) = sh.conv() {
+        let _ = c.cmds.send(ConvCmd::TakenOver(session.clone())).await;
+    }
     let argv = match tool {
         Tool::Claude => vec![
             sh.cfg.launch.claude_bin.clone(),
@@ -827,12 +935,13 @@ async fn plan(sh: &Shared, ev: &mpsc::Sender<OrchEvent>, req: PlanRequest) {
         return send(ev, failed(format!("project {} has no path", req.project))).await;
     };
     let session_id = uuid::Uuid::new_v4().to_string();
+    let key = SessionKey::claude(&session_id);
     // F23: first, so the engine claims the planner's session before observe sees it.
     send(
         ev,
         OrchEvent::PlannerStarted {
             req: req.id,
-            key: SessionKey::claude(&session_id),
+            key: key.clone(),
         },
     )
     .await;
@@ -851,7 +960,20 @@ async fn plan(sh: &Shared, ev: &mpsc::Sender<OrchEvent>, req: PlanRequest) {
         &decisions,
         req.revise.as_ref().map(|(p, f)| (p, f.as_str())),
     );
-    let e = match run_planner(sh, &root, &session_id, &prompt).await {
+    let asked = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": prompt},
+    });
+    sh.save_planner(&key, &req.project, asked.to_string().into_bytes())
+        .await;
+    let (out, steps) = run_planner(sh, &root, &session_id, &prompt).await;
+    for line in out.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.trim_ascii().is_empty() {
+            sh.save_planner(&key, &req.project, line.to_vec()).await;
+        }
+    }
+    let e = match steps {
         Ok(steps) => OrchEvent::PlanDrafted { req: req.id, steps },
         Err(reason) => failed(reason),
     };
@@ -859,11 +981,24 @@ async fn plan(sh: &Shared, ev: &mpsc::Sender<OrchEvent>, req: PlanRequest) {
 }
 
 /// S8: plan mode, `--output-format json`; the plan is the result's `structured_output`.
+/// Also returns what the planner printed, for the saved conversation.
 async fn run_planner(
     sh: &Shared,
     root: &Path,
     session_id: &str,
     prompt: &str,
+) -> (Vec<u8>, Result<Vec<pelhaim_core::PlanStep>, String>) {
+    let mut out = Vec::new();
+    let steps = planner_steps(sh, root, session_id, prompt, &mut out).await;
+    (out, steps)
+}
+
+async fn planner_steps(
+    sh: &Shared,
+    root: &Path,
+    session_id: &str,
+    prompt: &str,
+    saved: &mut Vec<u8>,
 ) -> Result<Vec<pelhaim_core::PlanStep>, String> {
     let mut cmd = tokio::process::Command::new(&sh.claude_bin);
     cmd.args([
@@ -910,6 +1045,7 @@ async fn run_planner(
     let Ok((out, status)) = tokio::time::timeout(limit, run).await else {
         return Err(format!("timed out after {}", limit_text(limit)));
     };
+    saved.clone_from(&out);
     let status = status.map_err(|e| e.to_string())?;
     group.0 = None;
     let text = String::from_utf8_lossy(&out);
