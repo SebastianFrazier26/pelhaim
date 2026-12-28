@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use pelhaim_core::conversation::{
-    ConvKind, ConvStatus, ConvTarget, LoadedConversation, SavedConversation, rows_from_record,
+    ConvKind, ConvRow, ConvStatus, ConvTarget, LoadedConversation, SavedConversation,
+    rows_from_record,
 };
 use pelhaim_core::{Decision, DecisionId, PlanId, SessionKey, Snapshot};
 use pelhaim_store::ConvIndexRow;
@@ -63,6 +64,9 @@ struct Entry {
     next_off: u64,
     /// Rows kept: those read from the file plus `LIVE_RECORDS` live ones; older go first.
     cap: usize,
+    /// Rows per record of `data`, oldest first, so the cap drops whole records and counts
+    /// them as records.
+    record_rows: VecDeque<usize>,
 }
 
 enum Data {
@@ -102,6 +106,7 @@ pub fn steps_of(snap: &Snapshot, key: &SessionKey) -> Vec<(PlanId, String)> {
 struct Loaded {
     data: Data,
     next_off: u64,
+    record_rows: VecDeque<usize>,
 }
 
 impl Conversations {
@@ -192,6 +197,7 @@ impl Conversations {
                         data: Data::None,
                         next_off: 0,
                         cap: 0,
+                        record_rows: VecDeque::new(),
                     });
                     Some(id)
                 }
@@ -237,40 +243,48 @@ impl Conversations {
             return Loaded {
                 data: Data::Missing,
                 next_off: 0,
+                record_rows: VecDeque::new(),
             };
         };
         let path = self.root.join(&row.file);
         let read = tokio::task::spawn_blocking(move || read_tail_to(&path, TAIL_BYTES)).await;
         match read {
-            Ok(Ok(tail)) => Loaded {
-                data: Data::Ready(Arc::new(LoadedConversation {
-                    file: row.conv,
-                    rows: tail
-                        .records
-                        .iter()
-                        .flat_map(rows_from_record)
-                        .map(Arc::new)
-                        .collect(),
-                    earlier: tail.earlier,
-                    earlier_records: if tail.earlier {
-                        row.records.saturating_sub(tail.records.len() as u64)
-                    } else {
-                        0
-                    },
-                    decisions,
-                })),
-                next_off: tail.len,
-            },
+            Ok(Ok(tail)) => {
+                let per: Vec<Vec<Arc<ConvRow>>> = tail
+                    .records
+                    .iter()
+                    .map(|r| rows_from_record(r).into_iter().map(Arc::new).collect())
+                    .collect();
+                let record_rows = per.iter().map(Vec::len).collect();
+                Loaded {
+                    data: Data::Ready(Arc::new(LoadedConversation {
+                        file: row.conv,
+                        rows: per.into_iter().flatten().collect(),
+                        earlier: tail.earlier,
+                        earlier_records: if tail.earlier {
+                            row.records.saturating_sub(tail.records.len() as u64)
+                        } else {
+                            0
+                        },
+                        trimmed: 0,
+                        decisions,
+                    })),
+                    next_off: tail.len,
+                    record_rows,
+                }
+            }
             Ok(Err(e)) => {
                 tracing::debug!(kind = e.kind(), "a saved conversation could not be read");
                 Loaded {
                     data: Data::Missing,
                     next_off: 0,
+                    record_rows: VecDeque::new(),
                 }
             }
             Err(_) => Loaded {
                 data: Data::Missing,
                 next_off: 0,
+                record_rows: VecDeque::new(),
             },
         }
     }
@@ -292,6 +306,7 @@ impl Conversations {
             };
             e.data = loaded.data;
             e.next_off = loaded.next_off;
+            e.record_rows = loaded.record_rows;
         }
         self.wake();
     }
@@ -319,17 +334,25 @@ impl Conversations {
         if let Some(s) = fresh {
             // Rows are `Arc`s: this copies pointers, not the text, once per batch of appends.
             let mut next = (**l).clone();
-            next.rows.extend(
-                s.records
-                    .iter()
-                    .flat_map(|(_, r)| rows_from_record(r))
-                    .map(Arc::new),
-            );
-            let over = next.rows.len().saturating_sub(e.cap);
-            if over > 0 {
-                next.rows.drain(..over);
+            for (_, r) in &s.records {
+                let rows = rows_from_record(r);
+                e.record_rows.push_back(rows.len());
+                next.rows.extend(rows.into_iter().map(Arc::new));
+            }
+            // Whole records go, oldest first, so `earlier_records` stays a count of records.
+            let (mut rows, mut records) = (0usize, 0u64);
+            while next.rows.len() - rows > e.cap {
+                let Some(n) = e.record_rows.pop_front() else {
+                    break;
+                };
+                rows += n;
+                records += 1;
+            }
+            if records > 0 {
+                next.rows.drain(..rows.min(next.rows.len()));
                 next.earlier = true;
-                next.earlier_records += over as u64;
+                next.earlier_records += records;
+                next.trimmed += rows as u64;
             }
             if let Some(row) = s.row {
                 next.file = row.conv;

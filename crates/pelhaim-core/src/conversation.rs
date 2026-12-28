@@ -640,6 +640,9 @@ pub struct LoadedConversation {
     pub earlier: bool,
     /// How many saved records those are (from the index), for the `+N earlier` row.
     pub earlier_records: u64,
+    /// Rows dropped from the front since the load (the live cap); only goes up, so a view can
+    /// shift its row indices by the change.
+    pub trimmed: u64,
     /// Newest first.
     pub decisions: Vec<crate::model::Decision>,
 }

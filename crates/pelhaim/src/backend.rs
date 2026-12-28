@@ -1478,7 +1478,12 @@ mod tests {
                 2 + LIVE_RECORDS,
                 "read rows plus the live cap"
             );
-            assert!(l.earlier && l.earlier_records == 5);
+            assert!(l.earlier);
+            assert_eq!(
+                (l.earlier_records, l.trimmed),
+                (5, 5),
+                "whole records, counted as such"
+            );
             assert_eq!(l.rows.last().unwrap().text, format!("live {}", extra - 1));
         }
 

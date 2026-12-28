@@ -82,6 +82,7 @@ fn loaded(snap: &Snapshot) -> ConvStatus {
         ],
         earlier: false,
         earlier_records: 0,
+        trimmed: 0,
         decisions: vec![decision()],
     }))
 }
@@ -968,5 +969,86 @@ fn console_prompt_addresses_the_viewed_train() {
     assert_eq!(
         pelhaim_board::scene::console::prompt(&r.snap, &r.view),
         format!("TO {n} ▸ ")
+    );
+}
+
+/// Board re-check 2026-12-28: once the live cap drops rows from the front, the selection,
+/// the opened rows and a scrolled-up view stay on the same rows.
+#[test]
+fn trimmed_rows_keep_selection_opened_and_place() {
+    let mut r = Rig::opened();
+    let ConvStatus::Ready(base) = loaded(&r.snap) else {
+        unreachable!()
+    };
+    let build = |from: usize, to: usize, trimmed: u64| {
+        let mut l = (*base).clone();
+        l.rows = (from..to)
+            .map(|i| {
+                if i == 150 {
+                    row(RowKind::ToolResult, "result 150", Some("body of 150"))
+                } else {
+                    row(RowKind::Agent, &format!("row {i}"), None)
+                }
+            })
+            .collect();
+        l.earlier = trimmed > 0;
+        l.earlier_records = trimmed;
+        l.trimmed = trimmed;
+        ConvStatus::Ready(Arc::new(l))
+    };
+    r.status = build(0, 200, 0);
+    r.scene();
+    {
+        let tv = r.view.train_view.as_mut().unwrap();
+        tv.row = Some(150);
+        tv.opened = vec![150];
+    }
+    r.key(UiKey::PageUp);
+    r.key(UiKey::PageUp);
+    let rows_shown = |r: &mut Rig| -> Vec<String> {
+        r.texts()
+            .into_iter()
+            .filter(|s| s.starts_with("row ") || s.contains("150"))
+            .collect()
+    };
+    let before = rows_shown(&mut r);
+    assert!(
+        before.iter().any(|s| s.contains("result 150")),
+        "{before:?}"
+    );
+    r.status = build(7, 207, 7);
+    let after = rows_shown(&mut r);
+    assert_eq!(r.tv().row, Some(143), "the same row stays selected");
+    assert_eq!(r.tv().opened, [143], "and stays open");
+    assert!(after.iter().any(|s| s == "    body of 150"));
+    assert_eq!(before, after, "a scrolled-up view stays put");
+}
+
+#[test]
+fn alert_of_a_departed_train_waits_in_the_strip() {
+    let mut snap = board();
+    let mut gone = snap
+        .alerts
+        .iter()
+        .find(|a| a.id.0 == QUESTION)
+        .unwrap()
+        .clone();
+    gone.id = AlertId("q:gone".into());
+    gone.train = Some(TrainId(999));
+    snap.alerts = vec![gone];
+    let mut r = Rig::new(snap);
+    r.click(Hit::Train(T), true);
+    pelhaim_board::sync(&mut r.view, &r.snap);
+    assert!(r.view.popup.is_none());
+    assert!(
+        r.texts()
+            .iter()
+            .any(|s| s.ends_with("waiting on you · Tab"))
+    );
+    r.key(UiKey::Tab);
+    assert!(r.view.train_view.is_none());
+    assert_eq!(
+        r.view.popup.as_ref().map(|p| p.alert.0.as_str()),
+        Some("q:gone")
     );
 }

@@ -64,7 +64,7 @@ impl PartialEq for LinesCache {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct LinesKey {
-    status: (u8, usize),
+    status: StatusKey,
     width: usize,
     opened: Vec<usize>,
     all_open: bool,
@@ -72,12 +72,34 @@ struct LinesKey {
     focus: Panel,
 }
 
-/// The status by identity: a new load or a live append is a new `Arc`.
-fn status_key(s: &ConvStatus) -> (u8, usize) {
+/// The status by identity: a new load or a live append is a new `Arc`. The key keeps the
+/// `Arc` itself, so its address cannot be reused by a later one while the key lives.
+#[derive(Clone, Debug)]
+enum StatusKey {
+    Loading,
+    Missing,
+    Ready(Arc<pelhaim_core::conversation::LoadedConversation>),
+}
+
+impl PartialEq for StatusKey {
+    fn eq(&self, o: &Self) -> bool {
+        match (self, o) {
+            (StatusKey::Loading, StatusKey::Loading) | (StatusKey::Missing, StatusKey::Missing) => {
+                true
+            }
+            (StatusKey::Ready(a), StatusKey::Ready(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for StatusKey {}
+
+fn status_key(s: &ConvStatus) -> StatusKey {
     match s {
-        ConvStatus::Loading => (0, 0),
-        ConvStatus::Missing => (1, 0),
-        ConvStatus::Ready(l) => (2, Arc::as_ptr(l) as usize),
+        ConvStatus::Loading => StatusKey::Loading,
+        ConvStatus::Missing => StatusKey::Missing,
+        ConvStatus::Ready(l) => StatusKey::Ready(l.clone()),
     }
 }
 
@@ -138,6 +160,9 @@ pub struct TrainView {
     /// The conversation rows on screen at the last layout, `start..end`: the a11y tree
     /// lists only these.
     pub visible: (usize, usize),
+    /// `LoadedConversation::trimmed` as last seen: rows dropped from the front since then
+    /// shift `row` and `opened` down by as many.
+    pub trimmed_seen: u64,
 }
 
 /// By hand: the status compares by identity, so the per-input change check is cheap.
@@ -158,6 +183,7 @@ impl PartialEq for TrainView {
             && self.restore == o.restore
             && self.lines == o.lines
             && self.visible == o.visible
+            && self.trimmed_seen == o.trimmed_seen
     }
 }
 
@@ -219,6 +245,7 @@ pub fn open_train_view(view: &mut ViewState, snap: &Snapshot, target: ConvTarget
         restore,
         lines: LinesCache::default(),
         visible: (0, 0),
+        trimmed_seen: 0,
     });
 }
 
@@ -254,7 +281,7 @@ fn focus_talk(view: &mut ViewState, snap: &Snapshot, redirect: bool) {
 }
 
 /// The oldest open alert that is not this train's, for the strip and `Tab`: another
-/// train's, or one with no train (a Failure, such as saving stopped). A saved session has no
+/// train's, or one with no train on the board (a Failure, such as saving stopped). A saved session has no
 /// train, so every open alert counts.
 pub fn other_waiting(view: &ViewState, snap: &Snapshot) -> Option<(Option<TrainId>, AlertId)> {
     let tv = view.train_view.as_ref()?;
@@ -263,7 +290,9 @@ pub fn other_waiting(view: &ViewState, snap: &Snapshot) -> Option<(Option<TrainI
         .iter()
         .filter(|a| a.is_open())
         .find_map(|a| match a.train {
-            Some(t) if members.contains(&t) || !snap.trains.contains_key(&t) => None,
+            Some(t) if members.contains(&t) => None,
+            // A train that left the board: as an alert with no train.
+            Some(t) if !snap.trains.contains_key(&t) => Some((None, a.id.clone())),
             t => Some((t, a.id.clone())),
         })
 }
@@ -307,6 +336,9 @@ pub fn clamp_train_view(
         return;
     }
     if let Some(tv) = view.train_view.as_mut() {
+        if let ConvStatus::Ready(l) = &status {
+            shift_for_trim(tv, l.trimmed, l.earlier);
+        }
         tv.status = status;
         if let ConvStatus::Ready(l) = &tv.status {
             let n = l.rows.len();
@@ -315,6 +347,35 @@ pub fn clamp_train_view(
         }
     }
     relayout(view, snap, viewport, true);
+}
+
+/// The live cap dropped rows from the front: the selection and the opened rows keep pointing
+/// at the same rows, and the lines those rows had leave the count, so a scrolled-up view does
+/// not jump. A reload starts the count again.
+fn shift_for_trim(tv: &mut TrainView, trimmed: u64, earlier: bool) {
+    if trimmed < tv.trimmed_seen {
+        tv.trimmed_seen = trimmed;
+        return;
+    }
+    let delta = usize::try_from(trimmed - tv.trimmed_seen).unwrap_or(usize::MAX);
+    tv.trimmed_seen = trimmed;
+    if delta == 0 {
+        return;
+    }
+    let old = &tv.lines.lines;
+    let removed = old
+        .iter()
+        .filter(|l| l.row.is_some_and(|r| r < delta))
+        .count();
+    let had_header =
+        matches!(tv.status, ConvStatus::Ready(_)) && old.first().is_some_and(|l| l.row.is_none());
+    tv.seen_lines = tv.seen_lines.saturating_sub(removed) + usize::from(earlier && !had_header);
+    tv.row = tv.row.and_then(|r| r.checked_sub(delta));
+    tv.opened = tv
+        .opened
+        .iter()
+        .filter_map(|r| r.checked_sub(delta))
+        .collect();
 }
 
 /// Rebuilds the lines if needed, then clamps the scroll. `new_rows`: lines added since the
