@@ -155,12 +155,24 @@ impl Worker {
     /// Counts only in the log. The checkpoint runs at every start, so one that found the
     /// WAL held is retried next time even when no row is left to mask.
     fn mask_saved(&mut self, db: &Path) {
-        match self.store.mask_reviews(RULES_VERSION, |r| {
+        let rewritten = match self.store.mask_reviews(RULES_VERSION, |r| {
             redact_review(r);
         }) {
-            Ok(n) if n > 0 => tracing::info!(reviews = n, "saved reviews masked"),
-            Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "masking saved reviews failed"),
+            Ok(n) => {
+                if n > 0 {
+                    tracing::info!(reviews = n, "saved reviews masked");
+                }
+                Some(n)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "masking saved reviews failed");
+                None
+            }
+        };
+        if let Some(n) = rewritten
+            && let Err(e) = self.store.vacuum_after_masking(RULES_VERSION, n)
+        {
+            tracing::error!(error = %e, "vacuuming the database after masking failed");
         }
         match self.store.truncate_wal(WAL_RETRY_EVERY, WAL_RETRY_FOR) {
             Ok(true) => {}
@@ -947,5 +959,54 @@ mod tests {
         drop(w);
         assert!(std::fs::read_to_string(&f.log).unwrap().contains(FAKE_AWS));
         assert!(db_text(&f, "SELECT payload_json FROM events").contains(FAKE_AWS));
+    }
+
+    /// Review fix: M3b replaced reviews in place with `secure_delete` off, so a freed page can
+    /// hold an old body no row rewrite reaches. The start-up pass vacuums it away.
+    #[test]
+    fn startup_pass_scrubs_bodies_freed_before_masking() {
+        let f = fixture(Some(LOG));
+        let bytes_hold = |path: &Path| {
+            std::fs::read(path)
+                .map(|b| b.windows(FAKE_AWS.len()).any(|w| w == FAKE_AWS.as_bytes()))
+                .unwrap_or(false)
+        };
+        let wal = {
+            let mut p = f.db.as_os_str().to_owned();
+            p.push("-wal");
+            PathBuf::from(p)
+        };
+        {
+            let mut s = Store::open(&f.db).unwrap();
+            let mut old = secret_review("a");
+            old.notes = Some(format!("{FAKE_AWS} {}", "x".repeat(20_000)));
+            s.save_review(&old, chrono::Utc::now(), 0).unwrap();
+            let mut new = pelhaim_core::testkit::sample_review(pelhaim_core::PlanId(4), "a", 2);
+            new.notes = None;
+            s.save_review(&new, chrono::Utc::now(), 0).unwrap();
+            s.truncate_wal(Duration::from_millis(10), Duration::from_secs(1))
+                .unwrap();
+        }
+        assert!(
+            bytes_hold(&f.db),
+            "the replaced body is still in a freed page"
+        );
+        assert!(
+            !db_text(&f, "SELECT body_json FROM station_reviews").contains(FAKE_AWS),
+            "no row holds it, so no row rewrite can reach it"
+        );
+        drop(masked_worker(&f, true, true));
+        assert!(!bytes_hold(&f.db), "pelhaim.db still holds the old body");
+        assert!(!bytes_hold(&wal), "the WAL still holds the old body");
+    }
+
+    #[test]
+    fn vacuum_after_masking_runs_once_per_rules_version() {
+        let f = fixture(Some(LOG));
+        let mut s = Store::open(&f.db).unwrap();
+        assert!(s.vacuum_after_masking(1, 0).unwrap(), "the first M3c start");
+        assert!(!s.vacuum_after_masking(1, 0).unwrap(), "not every start");
+        assert!(s.vacuum_after_masking(1, 3).unwrap(), "rows were rewritten");
+        assert!(s.vacuum_after_masking(2, 0).unwrap(), "a new rules version");
     }
 }

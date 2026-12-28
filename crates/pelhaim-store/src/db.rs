@@ -382,6 +382,43 @@ impl Store {
         n
     }
 
+    /// Review fix (2026-12-28): pages freed before masking began (M3b replaced reviews in
+    /// place, with `secure_delete` off) can still hold old unmasked bodies, which no row
+    /// rewrite reaches. `VACUUM` rebuilds the file without them. It runs when a pass
+    /// rewrote rows, and once per rules version otherwise (recorded in `store_meta`, so it
+    /// does not repeat every start). Returns whether it ran.
+    pub fn vacuum_after_masking(
+        &mut self,
+        version: u32,
+        rewritten: usize,
+    ) -> Result<bool, StoreError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS store_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        )?;
+        let done: Option<u32> = self
+            .conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'vacuumed_for_rules'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v.parse().ok())
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?;
+        if rewritten == 0 && done.is_some_and(|d| d >= version) {
+            return Ok(false);
+        }
+        self.conn.execute_batch("VACUUM")?;
+        self.conn.execute(
+            "INSERT INTO store_meta(key, value) VALUES ('vacuumed_for_rules', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![version.to_string()],
+        )?;
+        Ok(true)
+    }
+
     /// `PRAGMA wal_checkpoint(TRUNCATE)`, so the WAL no longer holds old pages. While a
     /// reader holds the WAL the checkpoint reports busy; it is retried every `every` until
     /// `within` has passed. `false` when it never got through.
@@ -716,9 +753,9 @@ pub fn schema5_backups(db: &Path) -> Vec<std::path::PathBuf> {
 
 /// Open question 3 (a): masks the reviews in a schema 5 upgrade backup. A plain connection,
 /// never `Store::open`, which would migrate the backup and write another one. Each row `f`
-/// changes is rewritten with `secure_delete` on, then the file is vacuumed; it stays at
-/// `user_version = 5` and 0600, with no journal left beside it. Returns the rows changed;
-/// rows already masked count none, so a second run (or a re-run after a crash) is cheap.
+/// changes is rewritten with `secure_delete` on, then the file is always vacuumed (freed
+/// pages from before can hold old bodies); it stays at `user_version = 5` and 0600, with no
+/// journal left beside it. Returns the rows changed.
 pub fn mask_backup(
     path: &Path,
     f: impl Fn(&mut StationReview) -> u32,
@@ -758,9 +795,8 @@ pub fn mask_backup(
         )?;
         n += 1;
     }
-    if n > 0 {
-        conn.execute_batch("VACUUM")?;
-    }
+    // Always: pages M3b freed before this pass can still hold unmasked bodies.
+    conn.execute_batch("VACUUM")?;
     drop(conn);
     restrict(path)?;
     Ok(n)
