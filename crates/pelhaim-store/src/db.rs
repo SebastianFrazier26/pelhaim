@@ -644,6 +644,23 @@ impl Store {
         Ok(out)
     }
 
+    /// Oldest first: decisions made on alerts of `session`'s train.
+    pub fn decisions_for_session(&self, session: &SessionKey) -> Result<Vec<Decision>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT json, written_to_md FROM decisions
+             WHERE json_extract(json, '$.session') = ?1
+             ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![session.0])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let mut d: Decision = serde_json::from_str(&r.get::<_, String>(0)?)?;
+            d.written_to_md = r.get::<_, i64>(1)? != 0;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
     pub fn rebuild_projections(&mut self) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         tx.execute_batch(

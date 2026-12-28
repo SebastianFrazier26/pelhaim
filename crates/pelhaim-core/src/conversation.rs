@@ -614,3 +614,39 @@ pub struct ChecklistItem {
 pub struct Checklist {
     pub items: Vec<ChecklistItem>,
 }
+
+/// What the train view shows a conversation for: a train on the board, or a past session
+/// picked from the saved list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ConvTarget {
+    Train(crate::ids::TrainId),
+    Saved(SessionKey),
+}
+
+/// A conversation loaded for the window: the tail of its file, and its train's decisions.
+#[derive(Clone, PartialEq, Debug)]
+pub struct LoadedConversation {
+    pub file: ConvFile,
+    /// Oldest first.
+    pub rows: Vec<ConvRow>,
+    /// The read started past the file's beginning: older rows are not loaded.
+    pub earlier: bool,
+    /// Newest first.
+    pub decisions: Vec<crate::model::Decision>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum ConvStatus {
+    Loading,
+    /// Nothing saved for it.
+    Missing,
+    Ready(std::sync::Arc<LoadedConversation>),
+}
+
+/// One entry of the saved-conversations picker.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SavedConversation {
+    pub file: ConvFile,
+    /// The first owner or agent text in the file, if one is near its start.
+    pub first: Option<String>,
+}

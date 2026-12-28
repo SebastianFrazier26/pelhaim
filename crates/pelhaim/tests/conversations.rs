@@ -1096,3 +1096,61 @@ fn writer_forget_all_keeps_console_and_tombstones_sessions() {
     assert!(forgotten.contains(&SessionKey::claude("S9")));
     assert!(!forgotten.iter().any(|k| k.0.starts_with("console:")));
 }
+
+// M3c Task 9: the live ring.
+
+#[test]
+fn live_ring_keeps_watched_appends_at_file_offsets() {
+    let rig = Rig::new();
+    let w = rig.start();
+    let live = w.handle.live();
+    let (k1, k2) = (SessionKey::claude("S1"), SessionKey::claude("S2"));
+    w.send(owner("claude:S1", "before watching"));
+    w.flush();
+    live.watch(&k1);
+    w.send(owner("claude:S1", "one"));
+    w.send(owner("claude:S2", "unwatched"));
+    w.send(owner("claude:S1", "two"));
+    w.flush();
+    let got = live.since(&k1, 0).unwrap();
+    let texts: Vec<&str> = got
+        .records
+        .iter()
+        .map(|(_, r)| r.rec["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["one", "two"]);
+    let bytes = fs::read(rig.file("claude:S1")).unwrap();
+    for (off, rec) in &got.records {
+        let line = bytes[*off as usize..]
+            .split(|b| *b == b'\n')
+            .next()
+            .unwrap();
+        assert_eq!(&serde_json::from_slice::<Record>(line).unwrap(), rec);
+    }
+    assert_eq!(got.row.unwrap().conv.key, k1);
+    assert!(
+        live.since(&k2, 0).is_none(),
+        "an unwatched key keeps nothing"
+    );
+}
+
+#[test]
+fn writer_forget_clears_live_ring() {
+    let rig = Rig::new();
+    let w = rig.start();
+    let live = w.handle.live();
+    let k = SessionKey::claude("S1");
+    let epoch = live.watch(&k);
+    w.send(owner("claude:S1", "one"));
+    w.flush();
+    assert_eq!(live.since(&k, 0).unwrap().records.len(), 1);
+    w.cmd(ConvCmd::Forget(Selector::Session(k.clone())));
+    w.send(owner("claude:S1", "after"));
+    w.flush();
+    let after = live.since(&k, 0).unwrap();
+    assert!(after.records.is_empty() && after.row.is_none());
+    assert_ne!(
+        after.epoch, epoch,
+        "a reader can tell its copy predates the forget"
+    );
+}

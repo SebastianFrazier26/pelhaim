@@ -1,9 +1,11 @@
 //! M3c saved conversations (spec §5): everything under `<data_dir>/conversations`, 0700/0600.
 
 pub mod forget;
+pub mod live;
 pub mod perms;
 pub mod read;
 mod retention;
+pub mod window;
 pub mod writer;
 
 pub use writer::{

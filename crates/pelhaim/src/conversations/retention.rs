@@ -30,6 +30,7 @@ impl Writer {
                 continue;
             };
             self.close(&key);
+            self.live.clear(&key);
             let path = self.cfg.root.join(&row.file);
             match std::fs::remove_file(&path) {
                 Ok(()) => {}

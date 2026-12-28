@@ -35,6 +35,8 @@ enum Request {
     Answer(Answer, oneshot::Sender<AnswerOutcome>),
     Dismiss(AlertId, oneshot::Sender<Result<(), RemoteError>>),
     LoadReview(ReviewKey, oneshot::Sender<Option<LoadedReview>>),
+    /// A read-only store job with its own reply channel (M3c's decisions and index loads).
+    Store(StoreJob),
 }
 
 #[derive(Clone)]
@@ -143,6 +145,13 @@ impl EngineHandle {
             .is_err()
         {
             tracing::warn!("engine request queue full or stopped; review load dropped");
+        }
+    }
+
+    /// As `load_review`, for a read-only store job carrying its own reply channel.
+    pub fn query_store(&self, job: StoreJob) {
+        if self.requests.try_send(Request::Store(job)).is_err() {
+            tracing::warn!("engine request queue full or stopped; store query dropped");
         }
     }
 
@@ -261,6 +270,7 @@ impl EngineTask {
                 let _ = reply.send(result);
             }
             Request::LoadReview(key, reply) => self.store.send(StoreJob::LoadReview(key, reply)),
+            Request::Store(job) => self.store.send(job),
         }
     }
 

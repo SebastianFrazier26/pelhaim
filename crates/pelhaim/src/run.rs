@@ -467,7 +467,9 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
             .with_timezone(&local_offset())
             .date_naive();
         let root = crate::conversations::root(&Config::data_dir(env));
-        backend = backend.with_console(c.sink(), root, today);
+        backend = backend
+            .with_console(c.sink(), root.clone(), today)
+            .with_conversations(root, Some(c.live()), Some(c.commands()));
     }
     if cfg.notify.enabled {
         rt.spawn(crate::notify::run(

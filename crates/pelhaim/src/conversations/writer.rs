@@ -24,6 +24,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::forget::{Selector, remove_file, tombstones};
+use super::live::Live;
 use super::perms::{self, PermError};
 
 /// Proposal (plan Task 4): lines the feed may queue before observe waits for room.
@@ -137,6 +138,7 @@ pub fn line_channel() -> (ConvSink, mpsc::Receiver<RawLine>) {
 pub struct ConvHandle {
     sink: ConvSink,
     cmds: mpsc::Sender<ConvCmd>,
+    live: Arc<Live>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -170,6 +172,7 @@ impl ConvHandle {
         let (cmds, cmd_rx) = cmds;
         let stop = Arc::new(AtomicBool::new(false));
         let writer = Writer::new(cfg, init, index, events, snap);
+        let live = writer.live.clone();
         let flag = stop.clone();
         // The thread keeps the caller's log subscriber, so a test's scoped one sees it too.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -187,6 +190,7 @@ impl ConvHandle {
         ConvHandle {
             sink,
             cmds,
+            live,
             stop,
             thread: Some(thread),
         }
@@ -198,6 +202,11 @@ impl ConvHandle {
 
     pub fn commands(&self) -> mpsc::Sender<ConvCmd> {
         self.cmds.clone()
+    }
+
+    /// The live ring the window reads appended records from.
+    pub fn live(&self) -> Arc<Live> {
+        self.live.clone()
     }
 
     /// For tests and shutdown: waits until everything sent so far is on disk and indexed.
@@ -252,6 +261,7 @@ pub(super) struct Writer {
     /// before the first index batch): a source first seen with that hash starts there.
     recovered: BTreeMap<String, u64>,
     dropped: u64,
+    pub(super) live: Arc<Live>,
 }
 
 impl Writer {
@@ -291,6 +301,7 @@ impl Writer {
             lost: BTreeSet::new(),
             recovered: BTreeMap::new(),
             dropped: 0,
+            live: Arc::new(Live::default()),
         }
     }
 
@@ -765,6 +776,15 @@ impl Writer {
         buf.extend_from_slice(line);
         buf.push(b'\n');
         f.write_all(&buf).map_err(|e| PermError::io(&path, &e))?;
+        // The file's own end, not the index's byte count: the window dedupes the ring
+        // against what it read from the file by these offsets.
+        let offset = if self.live.watching(key) {
+            f.stream_position()
+                .ok()
+                .and_then(|end| end.checked_sub(buf.len() as u64))
+        } else {
+            None
+        };
         let row = self.index.get_mut(key).expect("indexed above");
         row.conv.bytes += buf.len() as u64;
         row.conv.last_at = at;
@@ -772,6 +792,11 @@ impl Writer {
             row.conv.first_at = at;
         }
         row.records += 1;
+        if let Some(offset) = offset
+            && let Ok(rec) = serde_json::from_slice::<Record>(line)
+        {
+            self.live.push(key, row, offset, rec);
+        }
         self.dirty_keys.insert(key.clone());
         self.unsynced.insert(key.clone());
         self.pending_lines += 1;
@@ -865,6 +890,7 @@ impl Writer {
         let mut removed = 0u64;
         for key in keys {
             self.close(&key);
+            self.live.clear(&key);
             if let Some(row) = self.index.get(&key) {
                 if let Err(e) = remove_file(&self.cfg.root.join(&row.file)) {
                     tracing::warn!(session = key.0.as_str(), kind = %e.kind(), "forget could not delete a file");

@@ -8,6 +8,7 @@ use pelhaim_board::{
     UiInput, ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
     log_push, log_since, next_arrival_expiry, on_input, palette, sync, sync_arrivals,
 };
+use pelhaim_core::conversation::{ConvStatus, ConvTarget, SavedConversation};
 use pelhaim_core::review::{LoadedReview, ReviewStatus};
 use pelhaim_core::{Snapshot, StationId};
 use winit::application::ApplicationHandler;
@@ -45,6 +46,19 @@ pub trait UiBackend: Send + 'static {
     }
     /// M3c: reply-log rows added since the last call, to be saved. Never blocks.
     fn save_console(&self, _rows: &[CardRow]) {}
+    /// M3c: starts loading a train's (or a saved session's) conversation, if it is not cached
+    /// or loading. Never blocks; the waker fires when it arrives.
+    fn request_conversation(&self, _who: ConvTarget) {}
+    /// The cached conversation, with the rows appended since it was read.
+    fn conversation(&self, _who: ConvTarget) -> ConvStatus {
+        ConvStatus::Loading
+    }
+    /// `[Forget]` in the train view: deletes its saved conversation and never saves it again.
+    fn forget(&self, _who: ConvTarget) {}
+    /// The saved sessions for the palette's picker, newest first.
+    fn saved_conversations(&self) -> Arc<Vec<SavedConversation>> {
+        Arc::default()
+    }
 }
 
 #[derive(Clone, Debug)]

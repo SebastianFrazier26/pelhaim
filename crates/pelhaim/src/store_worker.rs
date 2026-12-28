@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use pelhaim_core::redact::{RULES_VERSION, redact_review, redact_text};
 use pelhaim_core::review::{LoadedReview, ReviewKey, StationReview};
-use pelhaim_core::{Choice, Decision, Event, Input, OwnerEvent, Ts};
+use pelhaim_core::{Choice, Decision, Event, Input, OwnerEvent, PlanId, SessionKey, Ts};
 use pelhaim_store::decision_log::{LogProject, open_decisions, write_decision};
-use pelhaim_store::{Store, mask_backup, schema5_backups};
+use pelhaim_store::{ConvIndexRow, Store, mask_backup, schema5_backups};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::conversations::{ConvIndexOp, apply_ops};
@@ -23,6 +23,15 @@ pub enum StoreJob {
     LoadReview(ReviewKey, oneshot::Sender<Option<LoadedReview>>),
     /// An index batch from the conversation writer, applied in order.
     Conversations(Vec<ConvIndexOp>),
+    /// M3c: the decisions of a train (its plan steps, and its session's alerts), and of an
+    /// observed stop's session for the review's Decisions tab. Each once, oldest first.
+    Decisions {
+        session: Option<SessionKey>,
+        steps: Vec<(PlanId, String)>,
+        reply: oneshot::Sender<Vec<Decision>>,
+    },
+    /// M3c: the conversation index, for the window's loads and the saved-conversations list.
+    ConversationIndex(oneshot::Sender<Vec<ConvIndexRow>>),
 }
 
 /// SQLite and the decision log are blocking IO, so they run on their own
@@ -210,6 +219,20 @@ impl Worker {
             StoreJob::LoadReview(key, reply) => {
                 let _ = reply.send(self.load_review(&key));
             }
+            StoreJob::Decisions {
+                session,
+                steps,
+                reply,
+            } => {
+                let _ = reply.send(self.decisions(session.as_ref(), &steps));
+            }
+            StoreJob::ConversationIndex(reply) => {
+                let rows = self.store.conversation_index().unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "reading the conversation index failed");
+                    Vec::new()
+                });
+                let _ = reply.send(rows);
+            }
             // Counts only: rows name session keys and file names, never text.
             StoreJob::Conversations(ops) => {
                 if let Err(e) = apply_ops(&mut self.store, &ops) {
@@ -217,6 +240,28 @@ impl Worker {
                 }
             }
         }
+    }
+
+    fn decisions(&self, session: Option<&SessionKey>, steps: &[(PlanId, String)]) -> Vec<Decision> {
+        let mut out: Vec<Decision> = Vec::new();
+        let mut add = |found: Result<Vec<Decision>, pelhaim_store::StoreError>| match found {
+            Ok(ds) => {
+                for d in ds {
+                    if !out.iter().any(|o| o.id == d.id) {
+                        out.push(d);
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "loading decisions failed"),
+        };
+        for (plan, step) in steps {
+            add(self.store.decisions_for(*plan, step));
+        }
+        if let Some(k) = session {
+            add(self.store.decisions_for_session(k));
+        }
+        out.sort_by_key(|d| d.id);
+        out
     }
 
     fn load_review(&self, key: &ReviewKey) -> Option<LoadedReview> {
@@ -639,6 +684,56 @@ mod tests {
             branch_scope: pelhaim_core::review::BranchScope::Head,
         };
         assert_eq!(ask(observed), None);
+    }
+
+    /// Spec §3: an observed stop's Decisions tab lists the decisions made on its session's
+    /// alerts; a train's view adds its plan steps' decisions, each once.
+    #[test]
+    fn observed_review_lists_session_decisions() {
+        let f = fixture(Some(LOG));
+        let (plan, step) = (pelhaim_core::PlanId(4), "b");
+        let k = pelhaim_core::SessionKey::claude("S1");
+        let mut on_session = decision("ethica");
+        on_session.session = Some(k.clone());
+        let mut on_step = decision("ethica");
+        on_step.id = DecisionId(2);
+        on_step.plan_step = Some((plan, step.into()));
+        let mut both = decision("ethica");
+        both.id = DecisionId(3);
+        both.plan_step = Some((plan, step.into()));
+        both.session = Some(k.clone());
+        let mut other = decision("ethica");
+        other.id = DecisionId(4);
+        other.session = Some(pelhaim_core::SessionKey::claude("S2"));
+        let (w, _rx) = worker(&f);
+        for d in [&on_session, &on_step, &both, &other] {
+            let mut d = d.clone();
+            d.source_alert = Some(AlertId(format!("q:{}", d.id.0)));
+            w.send(StoreJob::Persist(
+                OwnerEvent::DecisionLogged(d),
+                chrono::Utc::now(),
+            ));
+        }
+        let ask = |session: Option<pelhaim_core::SessionKey>, steps: Vec<(PlanId, String)>| {
+            let (tx, rx) = oneshot::channel();
+            w.send(StoreJob::Decisions {
+                session,
+                steps,
+                reply: tx,
+            });
+            rx.blocking_recv()
+                .unwrap()
+                .into_iter()
+                .map(|d| d.id.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ask(Some(k.clone()), Vec::new()), [1, 3], "an observed stop");
+        assert_eq!(
+            ask(Some(k), vec![(plan, step.into())]),
+            [1, 2, 3],
+            "a launched train: its steps and its session, each once"
+        );
+        assert_eq!(ask(None, Vec::new()), Vec::<i64>::new());
     }
 
     // M3c Task 7: masking in the store worker.
