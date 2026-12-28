@@ -4,7 +4,7 @@ use pelhaim_core::{Event, SessionKey, Tool, Ts, parse_tag, title_from_prompt};
 use serde_json::Value;
 
 use super::version::{CODEX_TESTED, is_untested};
-use super::{milestones, str_at, transcript_tail};
+use super::{checklist, milestones, str_at, transcript_tail};
 
 /// Records held before `session_meta`; past this a file without one is not a rollout.
 const PENDING_MAX: usize = 4096;
@@ -194,15 +194,24 @@ impl CodexFileParser {
                     _ => Vec::new(),
                 }
             }
-            (Some("response_item"), Some("function_call" | "custom_tool_call")) => call_id()
-                .map(|call_id| Event::ToolOpened {
-                    key,
-                    call_id,
-                    name: str_at(payload, &["name"]).unwrap_or("").to_string(),
-                    at,
-                })
-                .into_iter()
-                .collect(),
+            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
+                let name = str_at(payload, &["name"]).unwrap_or("");
+                let plan = (name == "update_plan")
+                    .then(|| str_at(payload, &["arguments"]))
+                    .flatten()
+                    .and_then(|a| serde_json::from_str::<Value>(a).ok());
+                let mut out: Vec<Event> = call_id()
+                    .map(|call_id| Event::ToolOpened {
+                        key: key.clone(),
+                        call_id,
+                        name: name.to_string(),
+                        at,
+                    })
+                    .into_iter()
+                    .collect();
+                out.extend(plan.and_then(|p| checklist(&key, p.get("plan"), "step", at)));
+                out
+            }
             (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
                 call_id()
                     .map(|call_id| Event::ToolClosed {

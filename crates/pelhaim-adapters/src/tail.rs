@@ -21,6 +21,7 @@ pub struct Tailer {
     offset: u64,
     identity: Option<(u64, u64)>,
     read_cap: u64,
+    spans: Vec<(u64, u64)>,
 }
 
 impl Tailer {
@@ -30,6 +31,7 @@ impl Tailer {
             offset: 0,
             identity: None,
             read_cap: READ_CAP,
+            spans: Vec::new(),
         }
     }
 
@@ -41,7 +43,19 @@ impl Tailer {
         }
     }
 
+    /// `(start, end)` in the file of each line the last `Lines` read returned: `end` is the
+    /// byte just past its newline.
+    pub fn offsets(&self) -> &[(u64, u64)] {
+        &self.spans
+    }
+
+    /// `(dev, ino)` of the file as last opened.
+    pub fn identity(&self) -> Option<(u64, u64)> {
+        self.identity
+    }
+
     pub fn read_new(&mut self) -> io::Result<TailRead> {
+        self.spans.clear();
         let mut file = match File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(TailRead::Gone),
@@ -67,6 +81,8 @@ impl Tailer {
             if line.pop() != Some(b'\n') || (!lines.is_empty() && consumed + n > self.read_cap) {
                 break;
             }
+            self.spans
+                .push((self.offset + consumed, self.offset + consumed + n));
             consumed += n;
             if line.last() == Some(&b'\r') {
                 line.pop();

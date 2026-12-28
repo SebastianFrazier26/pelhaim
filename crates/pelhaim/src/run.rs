@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use pelhaim_adapters::observe::{ObserveClaude, ObserveCodex, ObserveOptions};
-use pelhaim_adapters::{AdapterCommand, SessionAdapter};
+use pelhaim_adapters::{AdapterCommand, ConvSink, SessionAdapter};
 use pelhaim_board::scene::LABEL_ROW_H;
 use pelhaim_board::{
     DisplayList, PaletteKind, R, SceneInput, ViewState, board_layout, build_scene, fit,
@@ -350,14 +350,31 @@ fn start(
 }
 
 pub fn adapters(cfg: &Config, env: &dyn Env, once: bool) -> Vec<Box<dyn SessionAdapter>> {
+    adapters_with_sink(cfg, env, once, None)
+}
+
+/// As `adapters`, feeding every line read to the conversation writer when `sink` is given.
+pub fn adapters_with_sink(
+    cfg: &Config,
+    env: &dyn Env,
+    once: bool,
+    sink: Option<ConvSink>,
+) -> Vec<Box<dyn SessionAdapter>> {
     let opts = |home| ObserveOptions {
         once,
         ..ObserveOptions::new(home, cfg.observe.active_window.0)
     };
-    vec![
-        Box::new(ObserveClaude::new(opts(cfg.claude_home(env)))),
-        Box::new(ObserveCodex::new(opts(cfg.codex_home(env)))),
-    ]
+    let (claude, codex) = (opts(cfg.claude_home(env)), opts(cfg.codex_home(env)));
+    match sink {
+        Some(sink) => vec![
+            Box::new(ObserveClaude::with_sink(claude, sink.clone())),
+            Box::new(ObserveCodex::with_sink(codex, sink)),
+        ],
+        None => vec![
+            Box::new(ObserveClaude::new(claude)),
+            Box::new(ObserveCodex::new(codex)),
+        ],
+    }
 }
 
 /// Each adapter forwards through the awaited `send_event` (F44), so a large catch-up waits
@@ -400,7 +417,12 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
     let _lock = pelhaim_store::lock_data_dir(&Config::data_dir(env))?;
     let rt = runtime()?;
     let (handle, conversations) = start_board(rt.handle(), cfg, env, holder(cfg, env), mode)?;
-    let commands = spawn_observers(rt.handle(), adapters(cfg, env, false), &handle);
+    let sink = conversations.as_ref().map(ConvHandle::sink);
+    let commands = spawn_observers(
+        rt.handle(),
+        adapters_with_sink(cfg, env, false, sink),
+        &handle,
+    );
     // The mode's name only: a goal or prompt is owner text and never goes to the log.
     tracing::info!(
         projects = cfg.project.len(),

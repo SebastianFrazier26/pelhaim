@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::{ClaudeLaunch, Grace, Inner, Sig, TrainHandle, parse_signal, send_signal};
-use crate::observe::{milestones, transcript_tail};
+use crate::observe::{checklist, milestones, transcript_tail};
 
 const STEP_COMPLETE: &str = "mcp__pelhaim__step_complete";
 const PARK_DECISION: &str = "mcp__pelhaim__park_decision";
@@ -272,6 +272,16 @@ impl ClaudeStreamParser {
                         name: name.to_string(),
                         at: now,
                     }));
+                    if name == "TodoWrite"
+                        && let Some(e) = checklist(
+                            &self.key,
+                            block.get("input").and_then(|i| i.get("todos")),
+                            "content",
+                            now,
+                        )
+                    {
+                        out.push(self.train_event(e));
+                    }
                     let input = block.get("input").and_then(Value::as_object);
                     if let Some(signal) = input.and_then(|i| self.tool_signal(name, i)) {
                         out.push(OrchEvent::Signal {

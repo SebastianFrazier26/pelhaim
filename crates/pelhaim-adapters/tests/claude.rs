@@ -1258,3 +1258,38 @@ fn subagent_prompt_milestone_is_read() {
     );
     assert_eq!(marks(&events), [("judge".to_string(), Some(1200))]);
 }
+
+/// Synthetic, in the layout of Claude Code 2.1.358's `TodoWriteInput` (`content`, `status`,
+/// `activeForm`).
+#[test]
+fn claude_todowrite_emits_checklist() {
+    let key = SessionKey::claude("T1");
+    let mut p = ClaudeFileParser::new(key.clone(), PathBuf::from("T1.jsonl"), None, fallback());
+    let line = r#"{"type":"assistant","uuid":"a1","sessionId":"T1","timestamp":"2026-12-28T10:00:00.000Z","version":"2.1.358","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"TodoWrite","input":{"todos":[{"content":"Read the plan","status":"completed","activeForm":"Reading the plan"},{"content":"Write the parser","status":"in_progress","activeForm":"Writing the parser"},{"content":"Run the gate","status":"pending","activeForm":"Running the gate"},{"content":"","status":"pending","activeForm":""}]}}]}}"#;
+    let events = p.feed(line.as_bytes());
+    let items = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Checklist { key: k, items, at } if k == &key => {
+                assert_eq!(*at, ts("2026-12-28T10:00:00Z"));
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("a checklist event");
+    use pelhaim_core::conversation::ChecklistState::{Active, Done, Pending};
+    let got: Vec<_> = items.iter().map(|i| (i.text.as_str(), i.state)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("Read the plan", Done),
+            ("Write the parser", Active),
+            ("Run the gate", Pending)
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ToolOpened { name, .. } if name == "TodoWrite"))
+    );
+}

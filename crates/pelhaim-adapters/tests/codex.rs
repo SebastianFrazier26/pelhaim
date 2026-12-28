@@ -742,3 +742,50 @@ fn milestones_from_assistant_text_and_owner_prompts_only() {
         ]
     );
 }
+
+/// Synthetic, in the layout of Codex rollouts: a `function_call` named `update_plan` whose
+/// `arguments` string holds `explanation` and `plan` items (`step`, `status`).
+#[test]
+fn codex_update_plan_emits_checklist() {
+    let mut p = parser();
+    let args = serde_json::json!({
+        "explanation": "first pass",
+        "plan": [
+            {"step": "Read the code", "status": "completed"},
+            {"step": "Write the test", "status": "in_progress"},
+            {"step": "Ship it", "status": "pending"}
+        ]
+    })
+    .to_string();
+    let call = serde_json::json!({
+        "timestamp": "2026-12-28T10:00:05Z",
+        "type": "response_item",
+        "payload": {"type": "function_call", "name": "update_plan", "arguments": args, "call_id": "call_1"}
+    })
+    .to_string();
+    let events = feed_all(&mut p, &[&meta("P1", "2026-12-28T10:00:00Z"), &call]);
+    let items = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Checklist { key, items, .. } if key == &SessionKey::codex("P1") => {
+                Some(items.clone())
+            }
+            _ => None,
+        })
+        .expect("a checklist event");
+    use pelhaim_core::conversation::ChecklistState::{Active, Done, Pending};
+    let got: Vec<_> = items.iter().map(|i| (i.text.as_str(), i.state)).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("Read the code", Done),
+            ("Write the test", Active),
+            ("Ship it", Pending)
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ToolOpened { name, .. } if name == "update_plan"))
+    );
+}
