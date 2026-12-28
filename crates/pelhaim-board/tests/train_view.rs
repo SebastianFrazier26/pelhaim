@@ -83,6 +83,7 @@ fn loaded(snap: &Snapshot) -> ConvStatus {
         earlier: false,
         earlier_records: 0,
         trimmed: 0,
+        load: 1,
         decisions: vec![decision()],
     }))
 }
@@ -1051,4 +1052,39 @@ fn alert_of_a_departed_train_waits_in_the_strip() {
         r.view.popup.as_ref().map(|p| p.alert.0.as_str()),
         Some("q:gone")
     );
+}
+
+/// A fresh read numbers its rows anew (the file grew past the tail window): the selection
+/// and the opened rows are dropped rather than landing on other rows; the scroll stays.
+#[test]
+fn reload_clears_selection_and_opened_rows() {
+    let mut r = Rig::opened();
+    let ConvStatus::Ready(base) = loaded(&r.snap) else {
+        unreachable!()
+    };
+    let read = |load: u64, from: usize| {
+        let mut l = (*base).clone();
+        l.rows = (from..from + 200)
+            .map(|i| row(RowKind::ToolResult, &format!("row {i}"), Some("body")))
+            .collect();
+        l.load = load;
+        ConvStatus::Ready(Arc::new(l))
+    };
+    r.status = read(1, 0);
+    r.scene();
+    {
+        let tv = r.view.train_view.as_mut().unwrap();
+        tv.row = Some(150);
+        tv.opened = vec![150, 151];
+    }
+    r.key(UiKey::PageUp);
+    let back = r.tv().back;
+    r.status = read(1, 0);
+    r.clamp();
+    assert_eq!(r.tv().row, Some(150), "the same read keeps them");
+    r.status = read(2, 40);
+    r.clamp();
+    assert_eq!(r.tv().row, None);
+    assert!(r.tv().opened.is_empty());
+    assert_eq!(r.tv().back, back, "the scroll stays bottom-relative");
 }

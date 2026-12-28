@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,9 @@ const SAVED_EVERY: Duration = Duration::from_secs(5);
 pub const SAVED_MAX: usize = 500;
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Numbers each read of a file, across sessions, for `LoadedConversation::load`.
+static NEXT_LOAD: AtomicU64 = AtomicU64::new(1);
 
 pub struct Conversations {
     root: PathBuf,
@@ -267,6 +271,7 @@ impl Conversations {
                             0
                         },
                         trimmed: 0,
+                        load: NEXT_LOAD.fetch_add(1, Ordering::Relaxed),
                         decisions,
                     })),
                     next_off: tail.len,

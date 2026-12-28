@@ -1426,7 +1426,8 @@ mod tests {
             let body = format!("{}\n{}\n", line("one"), line("two"));
             let r = rig(empty_engine(), &[(&k, &body)], &[]);
             let who = ConvTarget::Saved(k.clone());
-            assert_eq!(texts(&ready(settle(&r.b, &who))), ["one", "two"]);
+            let first = ready(settle(&r.b, &who));
+            assert_eq!(texts(&first), ["one", "two"]);
             assert!(r.live.watching(&k), "an open view watches its session");
             let row = ConvIndexRow {
                 conv: conv_file(&k, body.len() as u64),
@@ -1440,6 +1441,10 @@ mod tests {
             r.live.push(&k, &row, body.len() as u64 + 40, rec("four"));
             let got = ready(r.b.conversation(who.clone()));
             assert_eq!(texts(&got), ["one", "two", "three", "four"]);
+            assert_eq!(
+                got.load, first.load,
+                "live appends keep the read's numbering"
+            );
             assert_eq!(
                 texts(&ready(r.b.conversation(who))),
                 ["one", "two", "three", "four"]

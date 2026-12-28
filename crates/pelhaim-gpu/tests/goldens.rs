@@ -688,6 +688,7 @@ fn conversation(snap: &Snapshot) -> pelhaim_core::conversation::ConvStatus {
         earlier: true,
         earlier_records: 212,
         trimmed: 0,
+        load: 1,
         decisions: vec![pelhaim_core::Decision {
             id: pelhaim_core::DecisionId(1),
             project: "ethica".into(),

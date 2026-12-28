@@ -643,6 +643,9 @@ pub struct LoadedConversation {
     /// Rows dropped from the front since the load (the live cap); only goes up, so a view can
     /// shift its row indices by the change.
     pub trimmed: u64,
+    /// Which read of the file this is. A new one numbers its rows afresh, so a view's row
+    /// indices from an earlier read mean nothing in it.
+    pub load: u64,
     /// Newest first.
     pub decisions: Vec<crate::model::Decision>,
 }

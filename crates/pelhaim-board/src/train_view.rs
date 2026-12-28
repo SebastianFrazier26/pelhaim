@@ -163,6 +163,8 @@ pub struct TrainView {
     /// `LoadedConversation::trimmed` as last seen: rows dropped from the front since then
     /// shift `row` and `opened` down by as many.
     pub trimmed_seen: u64,
+    /// `LoadedConversation::load` as last seen: a new read renumbers the rows.
+    pub load_seen: Option<u64>,
 }
 
 /// By hand: the status compares by identity, so the per-input change check is cheap.
@@ -184,6 +186,7 @@ impl PartialEq for TrainView {
             && self.lines == o.lines
             && self.visible == o.visible
             && self.trimmed_seen == o.trimmed_seen
+            && self.load_seen == o.load_seen
     }
 }
 
@@ -246,6 +249,7 @@ pub fn open_train_view(view: &mut ViewState, snap: &Snapshot, target: ConvTarget
         lines: LinesCache::default(),
         visible: (0, 0),
         trimmed_seen: 0,
+        load_seen: None,
     });
 }
 
@@ -335,8 +339,19 @@ pub fn clamp_train_view(
     if train_view_target(view, snap).is_none() {
         return;
     }
+    let mut reloaded = false;
     if let Some(tv) = view.train_view.as_mut() {
         if let ConvStatus::Ready(l) = &status {
+            if tv.load_seen.is_some_and(|seen| seen != l.load) {
+                // A fresh read (the file grew past the tail window, or a decisions or
+                // forget reload): its rows are numbered anew, so the selection and the
+                // opened rows cannot be carried over. The scroll stays bottom-relative.
+                reloaded = true;
+                tv.row = None;
+                tv.opened.clear();
+                tv.trimmed_seen = l.trimmed;
+            }
+            tv.load_seen = Some(l.load);
             shift_for_trim(tv, l.trimmed, l.earlier);
         }
         tv.status = status;
@@ -346,7 +361,7 @@ pub fn clamp_train_view(
             tv.opened.retain(|r| *r < n);
         }
     }
-    relayout(view, snap, viewport, true);
+    relayout(view, snap, viewport, !reloaded);
 }
 
 /// The live cap dropped rows from the front: the selection and the opened rows keep pointing
