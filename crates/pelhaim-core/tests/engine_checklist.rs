@@ -274,3 +274,26 @@ fn conversations_failed_raises_one_failure_and_resumed_clears() {
     let fx = orch(&mut e, OrchEvent::ConversationsResumed);
     assert!(fx.is_empty());
 }
+
+#[test]
+fn conversations_retry_runs_the_writer_retry() {
+    let mut e = engine(&["proj"]);
+    orch(
+        &mut e,
+        OrchEvent::ConversationsFailed {
+            reason: "saving conversations stopped: x".into(),
+        },
+    );
+    let alert = pelhaim_core::AlertId(pelhaim_core::orch::CONVERSATIONS_ALERT.into());
+    assert_eq!(
+        pelhaim_core::RetryableJob::from_alert(&alert),
+        Some(pelhaim_core::RetryableJob::Conversations)
+    );
+    let fx = e.apply(Input::Command(Command::RetryJob {
+        alert: alert.clone(),
+    }));
+    assert!(fx.contains(&Effect::Job(Job::RetryConversations)), "{fx:?}");
+    assert!(failures(&e.snapshot()).is_empty());
+    let fx = e.apply(Input::Command(Command::RetryJob { alert }));
+    assert!(!fx.contains(&Effect::Job(Job::RetryConversations)));
+}

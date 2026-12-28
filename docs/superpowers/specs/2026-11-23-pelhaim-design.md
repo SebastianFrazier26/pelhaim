@@ -372,15 +372,15 @@ pub trait Tool: Send + Sync {                              // direct mode tools
   - Projected tables `projects, tracks, stations, trains, alerts, decisions` exist for fast startup.
   - `station_timings(sample_key, project, estimate_secs, actual_secs, at)` holds the learned arrival-time correction (§7.10, **[Owner], 2026-11-24**). It holds numbers only: the key is `<session key>#<station ordinal>`, never a station name, and `INSERT OR IGNORE` on it makes a catch-up replay record nothing twice. Schema version 2 adds it.
   - On start, load the projections and replay events newer than the last snapshot.
-- *Reversed 2026-12-21 (owner, "save everything, full conversations included"): from M3c, conversations are saved under `<data_dir>/conversations`. See `2026-12-21-pelhaim-m3.md` §1 R2 and §5. Until M3c lands, the rules below still describe the code.*
-- **Observe mode stores no transcript text.** It stores only:
+- *Reversed 2026-12-21 (owner, "save everything, full conversations included"). M3c built (2026-12-28): conversations are saved under `<data_dir>/conversations` (0700/0600, masked by default, retention and `forget`); see `2026-12-21-pelhaim-m3.md` §1 R2 and §5, and the repo `CLAUDE.md` privacy rule. The two bullets below are superseded and kept for the record.*
+- *(Superseded by M3c.)* **Observe mode stores no transcript text.** It stores only:
   - the path,
   - the byte offset it has read to,
   - the derived train and station metadata,
   - alert text: the question itself, so the tray survives a restart.
 
   On restart pelhaim re-reads the files from disk. It doesn't keep a second copy of private transcripts.
-- **Launch and Direct transcripts:**
+- *(Superseded by M3c for Launch mode.)* **Launch and Direct transcripts:**
   - Launch mode: the CLIs persist their own sessions, so pelhaim stores only ids.
   - Direct mode: pelhaim owns the conversation, so it stores messages in `direct_messages`. They stay local and are never logged to stdout.
 - **Data dir:** `~/.local/share/pelhaim/`, overridable with `PELHAIM_DATA_DIR`.

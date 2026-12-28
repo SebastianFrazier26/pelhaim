@@ -865,6 +865,12 @@ impl Engine {
                     before,
                 }
             }
+            Some(RetryableJob::Conversations) => {
+                if !self.alerts.iter().any(|a| &a.id == alert && a.is_open()) {
+                    return false;
+                }
+                Job::RetryConversations
+            }
             None => return false,
         };
         self.expire_where(|a| &a.id == alert);

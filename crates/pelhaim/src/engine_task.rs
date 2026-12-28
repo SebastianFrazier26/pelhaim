@@ -9,6 +9,7 @@ use pelhaim_core::{
 use pelhaim_remote::{CompactBoard, RemoteApi, RemoteError, compact};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::conversations::ConvCmd;
 use crate::keep_awake::{Holder, parse_pmset_ps};
 use crate::store_worker::{StoreJob, StoreWorker};
 
@@ -68,12 +69,26 @@ impl EngineHandle {
         input: (mpsc::Sender<Input>, mpsc::Receiver<Input>),
         jobs: Option<Box<dyn JobRunner>>,
     ) -> EngineHandle {
+        Self::spawn_full(rt, engine, store, holder, input, jobs, None)
+    }
+
+    /// As `spawn_with_jobs`, with the conversation writer's commands for `[R] Retry`.
+    pub fn spawn_full(
+        rt: &tokio::runtime::Handle,
+        engine: Engine,
+        store: StoreWorker,
+        holder: Holder,
+        input: (mpsc::Sender<Input>, mpsc::Receiver<Input>),
+        jobs: Option<Box<dyn JobRunner>>,
+        conversations: Option<mpsc::Sender<ConvCmd>>,
+    ) -> EngineHandle {
         let (input_tx, input_rx) = input;
         let (req_tx, req_rx) = mpsc::channel(REQUEST_CAPACITY);
         let (alert_tx, _) = broadcast::channel(ALERT_CAPACITY);
         let (snap_tx, snap_rx) = watch::channel(Arc::new(engine.snapshot()));
         let (power_tx, power_rx) = mpsc::channel(1);
         let task = EngineTask {
+            conversations,
             published: engine.version(),
             engine,
             store,
@@ -169,6 +184,7 @@ impl RemoteApi for EngineHandle {
 }
 
 struct EngineTask {
+    conversations: Option<mpsc::Sender<ConvCmd>>,
     engine: Engine,
     store: StoreWorker,
     holder: Holder,
@@ -276,6 +292,10 @@ impl EngineTask {
                 Effect::SaveReview(r) => {
                     self.store.send(StoreJob::SaveReview(r, chrono::Utc::now()))
                 }
+                Effect::Job(Job::RetryConversations) => match &self.conversations {
+                    Some(c) if c.try_send(ConvCmd::Retry).is_ok() => {}
+                    _ => tracing::warn!("conversation retry dropped: no writer"),
+                },
                 Effect::Job(job) => match &mut self.jobs {
                     Some(jobs) => jobs.run(job),
                     // Observe only: with `launch: None` the engine emits none. Never log

@@ -9,6 +9,8 @@ use pelhaim_store::Store;
 use pelhaim_store::decision_log::{LogProject, open_decisions, write_decision};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::conversations::{ConvIndexOp, apply_ops};
+
 pub enum StoreJob {
     Persist(OwnerEvent, Ts),
     Export(Decision),
@@ -17,13 +19,30 @@ pub enum StoreJob {
     /// A planned station's saved review and its step's decisions; `None` for an observed key
     /// (computed by the backend, never saved) or a step with no saved review.
     LoadReview(ReviewKey, oneshot::Sender<Option<LoadedReview>>),
+    /// An index batch from the conversation writer, applied in order.
+    Conversations(Vec<ConvIndexOp>),
 }
 
 /// SQLite and the decision log are blocking IO, so they run on their own
 /// thread rather than in the engine task. Jobs run in the order sent.
+/// `None` is sent by `Drop`: the thread stops there even while another sender (the
+/// conversation writer's) is still alive, so shutdown never waits on it.
+type Msg = Option<StoreJob>;
+
 pub struct StoreWorker {
-    jobs: Option<std_mpsc::Sender<StoreJob>>,
+    jobs: Option<std_mpsc::Sender<Msg>>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// A second way into the store worker's queue (the conversation writer's).
+#[derive(Clone)]
+pub struct StoreSender(std_mpsc::Sender<Msg>);
+
+impl StoreSender {
+    /// After the worker has stopped, the job is dropped.
+    pub fn send(&self, job: StoreJob) -> bool {
+        self.0.send(Some(job)).is_ok()
+    }
 }
 
 impl StoreWorker {
@@ -45,7 +64,7 @@ impl StoreWorker {
         let thread = std::thread::Builder::new()
             .name("pelhaim-store".into())
             .spawn(move || {
-                for job in rx {
+                for job in rx.iter().map_while(|m| m) {
                     w.run(job);
                 }
             })
@@ -58,10 +77,14 @@ impl StoreWorker {
 
     pub fn send(&self, job: StoreJob) {
         if let Some(tx) = &self.jobs
-            && tx.send(job).is_err()
+            && tx.send(Some(job)).is_err()
         {
             tracing::error!("store worker has stopped; job dropped");
         }
+    }
+
+    pub fn sender(&self) -> Option<StoreSender> {
+        self.jobs.clone().map(StoreSender)
     }
 }
 
@@ -69,7 +92,9 @@ impl StoreWorker {
 /// shutdown reach the database.
 impl Drop for StoreWorker {
     fn drop(&mut self) {
-        drop(self.jobs.take());
+        if let Some(tx) = self.jobs.take() {
+            let _ = tx.send(None);
+        }
         if let Some(t) = self.thread.take()
             && t.join().is_err()
         {
@@ -114,6 +139,12 @@ impl Worker {
             }
             StoreJob::LoadReview(key, reply) => {
                 let _ = reply.send(self.load_review(&key));
+            }
+            // Counts only: rows name session keys and file names, never text.
+            StoreJob::Conversations(ops) => {
+                if let Err(e) = apply_ops(&mut self.store, &ops) {
+                    tracing::error!(ops = ops.len(), error = %e, "saving the conversation index failed");
+                }
             }
         }
     }

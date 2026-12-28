@@ -121,6 +121,9 @@ pub enum Job {
         attempt: u32,
         capture_seq: u64,
     },
+    /// `[R] Retry` on the conversation writer's Failure: run by the engine task, which owns
+    /// the writer's command channel, never by the orchestrator.
+    RetryConversations,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -287,6 +290,7 @@ pub enum OrchEvent {
 pub enum RetryableJob {
     FillPrs { alert_key: String },
     VerifyRefs { station: StationId },
+    Conversations,
 }
 
 impl RetryableJob {
@@ -297,10 +301,14 @@ impl RetryableJob {
         AlertId(match self {
             RetryableJob::FillPrs { alert_key } => format!("{}{alert_key}", Self::FILL),
             RetryableJob::VerifyRefs { station } => format!("{}{}", Self::VERIFY, station.0),
+            RetryableJob::Conversations => CONVERSATIONS_ALERT.to_string(),
         })
     }
 
     pub fn from_alert(id: &AlertId) -> Option<RetryableJob> {
+        if id.0 == CONVERSATIONS_ALERT {
+            return Some(RetryableJob::Conversations);
+        }
         if let Some(key) = id.0.strip_prefix(Self::FILL) {
             return Some(RetryableJob::FillPrs {
                 alert_key: key.to_string(),
@@ -390,6 +398,7 @@ mod tests {
             RetryableJob::VerifyRefs {
                 station: StationId(7),
             },
+            RetryableJob::Conversations,
         ] {
             assert_eq!(RetryableJob::from_alert(&job.alert_id()), Some(job));
         }

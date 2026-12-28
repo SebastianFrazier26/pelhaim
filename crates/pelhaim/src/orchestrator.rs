@@ -269,7 +269,8 @@ fn train_of(job: &Job) -> Option<TrainId> {
         | Job::PushAndOpenPrs { .. }
         | Job::RemoveWorktree { .. }
         | Job::CaptureReview { .. }
-        | Job::OpenTerminal { .. } => None,
+        | Job::OpenTerminal { .. }
+        | Job::RetryConversations => None,
     }
 }
 
@@ -756,6 +757,7 @@ async fn other_job(sh: Arc<Shared>, ev: mpsc::Sender<OrchEvent>, job: Job) {
             }
         }
         Job::EditPlan(plan) => edit_plan(sh, ev, plan).await,
+        Job::RetryConversations => {}
         Job::Launch(_)
         | Job::Send { .. }
         | Job::ReplyPermission { .. }

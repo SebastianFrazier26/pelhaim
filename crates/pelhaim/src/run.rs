@@ -20,11 +20,12 @@ use tokio::sync::mpsc;
 use crate::backend::Backend;
 use crate::cli::Cmd;
 use crate::config::{Config, Loaded, Motion, Palette};
+use crate::conversations::{ConvHandle, ConvInit, WriterCfg, command_channel};
 use crate::engine_task::{EngineHandle, JobRunner, input_channel};
 use crate::env::Env;
 use crate::keep_awake::{Holder, Os, detect};
 use crate::orchestrator::Orchestrator;
-use crate::store_worker::StoreWorker;
+use crate::store_worker::{StoreJob, StoreWorker};
 
 pub const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DUMP_VIEWPORT: (f32, f32) = (1600.0, 900.0);
@@ -227,6 +228,43 @@ pub fn start_board_engine(
     holder: Holder,
     mode: &BoardMode,
 ) -> anyhow::Result<EngineHandle> {
+    start(rt, cfg, env, holder, mode, false).map(|(h, _)| h)
+}
+
+/// The board's engine, plus the conversation writer when `[conversations] save` is on. Only
+/// board modes save conversations: not `decisions`, `--headless`, `doctor` or `forget`.
+pub fn start_board(
+    rt: &tokio::runtime::Handle,
+    cfg: &Config,
+    env: &dyn Env,
+    holder: Holder,
+    mode: &BoardMode,
+) -> anyhow::Result<(EngineHandle, Option<ConvHandle>)> {
+    start(rt, cfg, env, holder, mode, cfg.conversations.save)
+}
+
+pub fn writer_cfg(cfg: &Config, env: &dyn Env) -> WriterCfg {
+    let c = &cfg.conversations;
+    WriterCfg {
+        root: crate::conversations::root(&Config::data_dir(env)),
+        homes: vec![cfg.claude_home(env), cfg.codex_home(env)],
+        save: c.save,
+        redact: c.redact,
+        keep_days: c.keep_days,
+        max_total: c.max_total.0 as u64,
+        local_offset: local_offset(),
+        now: std::sync::Arc::new(chrono::Utc::now),
+    }
+}
+
+fn start(
+    rt: &tokio::runtime::Handle,
+    cfg: &Config,
+    env: &dyn Env,
+    holder: Holder,
+    mode: &BoardMode,
+    conversations: bool,
+) -> anyhow::Result<(EngineHandle, Option<ConvHandle>)> {
     let orchestrates = mode.orchestrates(cfg);
     if let Some(project) = mode.project() {
         preflight(cfg, project).map_err(anyhow::Error::msg)?;
@@ -243,6 +281,10 @@ pub fn start_board_engine(
     if orchestrates {
         engine_cfg.launch = cfg.launch_engine_config();
     }
+    let conv_init = match conversations {
+        true => Some(ConvInit::load(&store).context("loading the conversation index")?),
+        false => None,
+    };
     let engine = Engine::new(engine_cfg, restored);
     let (tx, rx) = input_channel();
     let worker = StoreWorker::spawn(
@@ -264,12 +306,47 @@ pub fn start_board_engine(
     } else {
         None
     };
-    let handle = EngineHandle::spawn_with_jobs(rt, engine, worker, holder, (tx, rx), jobs);
+    let store_tx = worker.sender();
+    let cmds = conv_init.as_ref().map(|_| command_channel());
+    let handle = EngineHandle::spawn_full(
+        rt,
+        engine,
+        worker,
+        holder,
+        (tx, rx),
+        jobs,
+        cmds.as_ref().map(|(c, _)| c.clone()),
+    );
+    let conv = match (conv_init, cmds, store_tx) {
+        (Some(init), Some(cmds), Some(store_tx)) => {
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            let h = handle.clone();
+            rt.spawn(async move {
+                while let Some(e) = ev_rx.recv().await {
+                    h.send_event(Input::Orch(e)).await;
+                }
+            });
+            let index: crate::conversations::IndexSink = Box::new(move |ops| {
+                if !store_tx.send(StoreJob::Conversations(ops)) {
+                    tracing::warn!("store stopped; conversation index batch dropped");
+                }
+            });
+            Some(ConvHandle::spawn(
+                writer_cfg(cfg, env),
+                init,
+                index,
+                ev_tx,
+                Some(handle.watch()),
+                cmds,
+            ))
+        }
+        _ => None,
+    };
     handle.send(Input::Command(Command::ExportPending));
     if let Some(c) = mode.first_command(chrono::Utc::now()) {
         handle.send(Input::Command(c));
     }
-    Ok(handle)
+    Ok((handle, conv))
 }
 
 pub fn adapters(cfg: &Config, env: &dyn Env, once: bool) -> Vec<Box<dyn SessionAdapter>> {
@@ -322,7 +399,7 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
     let cfg = &loaded.config;
     let _lock = pelhaim_store::lock_data_dir(&Config::data_dir(env))?;
     let rt = runtime()?;
-    let handle = start_board_engine(rt.handle(), cfg, env, holder(cfg, env), mode)?;
+    let (handle, conversations) = start_board(rt.handle(), cfg, env, holder(cfg, env), mode)?;
     let commands = spawn_observers(rt.handle(), adapters(cfg, env, false), &handle);
     // The mode's name only: a goal or prompt is owner text and never goes to the log.
     tracing::info!(
@@ -345,6 +422,8 @@ pub fn board(loaded: &Loaded, env: &dyn Env, mode: &BoardMode) -> anyhow::Result
     }
     let result = pelhaim_gpu::run_app(Box::new(backend), app_options(cfg));
     drop(commands);
+    // Before the runtime stops: its last index batch must reach the store worker's queue.
+    drop(conversations);
     rt.shutdown_timeout(Duration::from_secs(5));
     result
 }
