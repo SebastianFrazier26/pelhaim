@@ -151,6 +151,7 @@ impl Conversations {
         let now = Instant::now();
         let newest = snap.decisions_recent.first().map(|d| d.id);
         let ring = self.live.as_ref().and_then(|l| l.since(&key, u64::MAX));
+        let mut decisions_for: Option<u64> = None;
         let load = {
             let mut st = lock(&self.state);
             let mut dropped = Vec::new();
@@ -165,10 +166,19 @@ impl Conversations {
             let start = match st.entries.iter_mut().find(|e| e.key == key) {
                 Some(e) => {
                     e.wanted = now;
-                    let stale = ring.as_ref().is_some_and(|r| {
+                    // Only a forget, a retention delete or a first file re-reads it; a new
+                    // decision anywhere on the board reloads the decisions alone, so the
+                    // rows (and a view's selection in them) stay as they are.
+                    let reread = ring.as_ref().is_some_and(|r| {
                         r.epoch != e.epoch || (matches!(e.data, Data::Missing) && r.row.is_some())
-                    }) || e.newest != newest;
-                    if !stale || e.load.is_some() {
+                    });
+                    if !reread && e.newest != newest && e.load.is_none() {
+                        e.newest = newest;
+                        if let Data::Ready(l) = &e.data {
+                            decisions_for = Some(l.load);
+                        }
+                    }
+                    if !reread || e.load.is_some() {
                         None
                     } else {
                         if let Some(r) = &ring {
@@ -216,6 +226,19 @@ impl Conversations {
             }
             start
         };
+        if let Some(read) = decisions_for {
+            let (me, handle, steps, key) = (
+                self.clone(),
+                handle.clone(),
+                steps_of(snap, &key),
+                key.clone(),
+            );
+            rt.spawn(async move {
+                let mut found = decisions(&handle, Some(key.clone()), steps).await;
+                found.reverse();
+                me.finish_decisions(&key, read, found);
+            });
+        }
         let Some(id) = load else {
             return;
         };
@@ -312,6 +335,27 @@ impl Conversations {
             e.data = loaded.data;
             e.next_off = loaded.next_off;
             e.record_rows = loaded.record_rows;
+        }
+        self.wake();
+    }
+
+    /// Swaps in fresh decisions, keeping the rows and their `load`, unless the conversation
+    /// was read again meanwhile.
+    fn finish_decisions(&self, key: &SessionKey, read: u64, found: Vec<Decision>) {
+        {
+            let mut st = lock(&self.state);
+            let Some(e) = st.entries.iter_mut().find(|e| &e.key == key) else {
+                return;
+            };
+            let Data::Ready(l) = &e.data else {
+                return;
+            };
+            if l.load != read || l.decisions == found {
+                return;
+            }
+            let mut next = (**l).clone();
+            next.decisions = found;
+            e.data = Data::Ready(Arc::new(next));
         }
         self.wake();
     }

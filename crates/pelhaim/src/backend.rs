@@ -1516,6 +1516,44 @@ mod tests {
             assert_eq!(saved[0].first.as_deref(), Some("hello"));
         }
 
+        /// A decision landing anywhere on the board reloads the decisions only: the rows,
+        /// their read (`load`) and so a view's selection stay.
+        #[test]
+        fn new_decision_reloads_decisions_only() {
+            let k = SessionKey::claude("S1");
+            let mut first = decision(1);
+            first.session = Some(k.clone());
+            let r = rig(empty_engine(), &[(&k, &(line("hi") + "\n"))], &[first]);
+            let who = ConvTarget::Saved(k.clone());
+            let before = ready(settle(&r.b, &who));
+            assert_eq!(before.decisions.len(), 1);
+            let mut second = decision(2);
+            second.session = Some(k.clone());
+            Store::open(&r.dir.path().canonicalize().unwrap().join("data/pelhaim.db"))
+                .unwrap()
+                .append(&OwnerEvent::DecisionLogged(second.clone()), at())
+                .unwrap();
+            let mut snap = (*r.b.snapshot()).clone();
+            snap.decisions_recent = vec![second];
+            let convs = r.b.conversations.clone().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let after = loop {
+                convs.request(r.rt.handle(), &r.b.handle, &snap, &who);
+                let l = ready(convs.status(&snap, &who));
+                if l.decisions.len() == 2 {
+                    break l;
+                }
+                assert!(Instant::now() < deadline, "decisions never reloaded");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(after.load, before.load, "no fresh read of the file");
+            assert!(
+                Arc::ptr_eq(&after.rows[0], &before.rows[0]),
+                "the rows are the same"
+            );
+            assert_eq!(after.decisions[0].id.0, 2, "newest first");
+        }
+
         #[test]
         fn decisions_by_plan_step_and_session() {
             let k = SessionKey::claude("S1");

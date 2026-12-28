@@ -1088,3 +1088,25 @@ fn reload_clears_selection_and_opened_rows() {
     assert!(r.tv().opened.is_empty());
     assert_eq!(r.tv().back, back, "the scroll stays bottom-relative");
 }
+
+/// New decisions arrive in the same read (`load`): the selection and opened rows stay.
+#[test]
+fn new_decision_keeps_the_selection() {
+    let mut r = Rig::opened();
+    r.key(UiKey::Up);
+    r.key(UiKey::Up);
+    r.key(UiKey::Enter);
+    assert_eq!((r.tv().row, r.tv().opened.clone()), (Some(3), vec![3]));
+    let ConvStatus::Ready(l) = r.status.clone() else {
+        unreachable!()
+    };
+    let mut next = (*l).clone();
+    let mut d = decision();
+    d.id = DecisionId(10);
+    d.title = "Seeds: six".into();
+    next.decisions.insert(0, d);
+    r.status = ConvStatus::Ready(Arc::new(next));
+    let t = r.texts();
+    assert!(t.iter().any(|s| s == "2026-11-23 Seeds: six"), "{t:?}");
+    assert_eq!((r.tv().row, r.tv().opened.clone()), (Some(3), vec![3]));
+}
