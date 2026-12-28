@@ -426,6 +426,7 @@ impl UiBackend for Backend {
                 Some(dir) => reveal(&dir),
                 None => tracing::debug!("reveal skipped: not an existing directory"),
             },
+            UiAction::Forget(who) => UiBackend::forget(self, who),
             UiAction::Redraw => {}
         }
     }

@@ -495,3 +495,85 @@ fn compact_has_no_review_text() {
     }
     assert!(!compact.contains("review"), "{compact}");
 }
+
+/// M3c: a train view open on a loaded conversation adds nothing to the remote seam. The
+/// struct-level check in `compact.rs` cannot see the window's loaded rows; this runs the
+/// real backend with them loaded.
+#[cfg(unix)]
+#[test]
+fn compact_has_no_conversation_text() {
+    use pelhaim::backend::{Backend, ReviewSource};
+    use pelhaim::config::Config;
+    use pelhaim::env::MapEnv;
+    use pelhaim_core::conversation::{
+        ConvFile, ConvKind, ConvStatus, ConvTarget, Src, envelope, key_file_name,
+    };
+    use pelhaim_gpu::UiBackend;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SENTINEL: &str = "conversation-sentinel-91c2";
+    let rig = Rig::new();
+    working(rig.h(), "W1");
+    let s = rig.wait_for("the train", |s| s.trains.len() == 1);
+    let (&id, train) = s.trains.iter().next().unwrap();
+    let key = train.session.clone();
+
+    let root = rig.dir.path().join("data/conversations");
+    let proj = root.join("ethica");
+    std::fs::create_dir_all(&proj).unwrap();
+    for d in [&root, &proj] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let name = key_file_name(&key).unwrap();
+    let body = format!(
+        "{}\n",
+        envelope(
+            now(),
+            &Src::Owner,
+            &serde_json::json!({ "text": format!("{SENTINEL} owner") }).to_string()
+        )
+    );
+    let path = proj.join(&name);
+    std::fs::write(&path, &body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    Store::open(&rig.db())
+        .unwrap()
+        .conversation_upsert(
+            &ConvFile {
+                key: key.clone(),
+                project: "ethica".into(),
+                kind: ConvKind::Observed,
+                tool: Some(Tool::Claude),
+                bytes: body.len() as u64,
+                first_at: now(),
+                last_at: now(),
+            },
+            &format!("ethica/{name}"),
+            1,
+        )
+        .unwrap();
+
+    let home = rig.dir.path().join("home");
+    let env = MapEnv::new(&home);
+    let backend = Backend::new(
+        rig.h().clone(),
+        rig.rt.as_ref().unwrap().handle().clone(),
+        ReviewSource::new(&Config::default(), &env),
+    )
+    .with_conversations(root, None, None);
+    let who = ConvTarget::Train(id);
+    let deadline = Instant::now() + WAIT;
+    let loaded = loop {
+        backend.request_conversation(who.clone());
+        if let ConvStatus::Ready(l) = backend.conversation(who.clone()) {
+            break l;
+        }
+        assert!(Instant::now() < deadline, "the conversation never loaded");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(loaded.rows.iter().any(|r| r.text.contains(SENTINEL)));
+    let compact = serde_json::to_string(&rig.h().compact_snapshot()).unwrap();
+    assert!(!compact.contains(SENTINEL));
+    let snap = serde_json::to_string(&*rig.h().snapshot()).unwrap();
+    assert!(!snap.contains(SENTINEL), "nor the serialized snapshot");
+}

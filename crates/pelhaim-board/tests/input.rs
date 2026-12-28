@@ -334,7 +334,7 @@ fn jk_next_prev_in_layout_order() {
 }
 
 #[test]
-fn click_yellow_tag_opens_alert_double_click_opens_inset() {
+fn click_yellow_tag_opens_alert_double_click_opens_train_view() {
     let mut snap = sample_board();
     let mut view = ViewState::default();
     click_hit(&mut view, &snap, Hit::Train(TrainId(2)), false);
@@ -359,18 +359,17 @@ fn click_yellow_tag_opens_alert_double_click_opens_inset() {
         "stalled is yellow too, and opens the stalled member's alert"
     );
 
+    // M3c answer 1(a): a double-click opens the train view now; `Enter` the inset.
     view.popup = None;
     click_hit(&mut view, &snap, Hit::Train(TrainId(2)), true);
     assert_eq!(
-        view.inset,
-        Some(InsetState {
-            train: TrainId(2),
-            opened_s: 5.0
-        })
+        view.train_view.as_ref().map(|tv| tv.target.clone()),
+        Some(pelhaim_core::conversation::ConvTarget::Train(TrainId(2)))
     );
-    assert!(view.popup.is_none());
+    assert!(view.inset.is_none() && view.popup.is_none());
+    pelhaim_board::close_train_view(&mut view);
 
-    // Enter with a selection and no popup opens the inset too.
+    // Enter with a selection and no popup opens the inset.
     view.inset = None;
     view.selected = Some(TrainId(3));
     key(&mut view, &snap, UiKey::Enter);

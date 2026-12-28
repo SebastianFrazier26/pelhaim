@@ -8,6 +8,7 @@ pub mod lines;
 pub mod popup;
 pub mod review;
 mod tags;
+pub mod train_view;
 pub mod tray;
 
 use pelhaim_core::{AlertId, AlertKind, LineKey, Snapshot, StationId, Train, TrainId, TrainState};
@@ -92,6 +93,10 @@ pub enum Hit {
     ReviewClose,
     /// An arrival card, by its stop.
     Arrival(StationId),
+    /// M3c train view: a conversation row, by index.
+    TrainViewRow(usize),
+    TrainViewPanel(crate::train_view::Panel),
+    TrainViewAct(crate::train_view::TvAct),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -129,6 +134,8 @@ pub enum InsetAction {
     Redirect,
     /// Cancels one queued message: `(train, message id)`.
     CancelQueued(TrainId, u64),
+    /// M3c: `[V] Train view` (proposal).
+    TrainView,
 }
 
 pub fn build_scene(inp: &SceneInput) -> Scene {
@@ -157,6 +164,9 @@ pub fn build_overlays(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
     console::draw(out, inp);
     inset::draw(out, inp, layout);
     arrival::draw(out, inp, layout);
+    if let Some(tv) = &inp.view.train_view {
+        train_view::build_train_view(out, inp, tv);
+    }
     popup::draw(out, inp, layout);
     if let Some(rv) = &inp.view.review {
         review::build_review(out, inp, rv, inp.review);

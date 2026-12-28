@@ -151,7 +151,9 @@ pub fn a11y_tree_with(
     )];
     let mut top = Vec::new();
     let trains = line_trains(snap);
-    for (li, line) in snap.lines.iter().enumerate() {
+    // The train view covers the board, so the board's lines leave the tree while it is open.
+    let board = view.train_view.is_none();
+    for (li, line) in snap.lines.iter().enumerate().filter(|_| board) {
         let id = format!("line:{li}");
         let mut kids = Vec::new();
         for lt in trains.iter().filter(|lt| lt.line == line.key) {
@@ -332,6 +334,10 @@ pub fn a11y_tree_with(
 
     if let Some(st) = &view.inset {
         inset_nodes(snap, st.train, view, &mut top, &mut out);
+    }
+
+    if let Some(tv) = &view.train_view {
+        train_view_nodes(snap, view, tv, &mut top, &mut out);
     }
 
     if let Some(rv) = &view.review {
@@ -574,6 +580,185 @@ fn review_nodes(
         id,
         role: A11yRole::Dialog,
         name: title(snap, rv.station),
+        children: kids,
+    });
+}
+
+/// A conversation row's accessible name: its kind, then its first line.
+pub fn row_name(r: &pelhaim_core::conversation::ConvRow) -> String {
+    use pelhaim_core::conversation::RowKind;
+    let kind = match r.kind {
+        RowKind::Owner => "you",
+        RowKind::Agent => "agent",
+        RowKind::ToolCall => "tool call",
+        RowKind::ToolResult => "tool output",
+        RowKind::System => "note",
+        RowKind::Marker => "pelhaim",
+    };
+    format!("{kind}: {}", bounded(r.text.lines().next().unwrap_or("")))
+}
+
+/// M3c: the train view as a dialog with its three regions and the talk field.
+fn train_view_nodes(
+    snap: &Snapshot,
+    view: &ViewState,
+    tv: &crate::train_view::TrainView,
+    top: &mut Vec<String>,
+    out: &mut Vec<A11yNode>,
+) {
+    use crate::scene::train_view::{FORGET, OBSERVED, PANELS, SAVED_READ_ONLY, title};
+    use pelhaim_core::conversation::ConvStatus;
+    let id = "train-view".to_string();
+    let leaf = |out: &mut Vec<A11yNode>, id: String, role, name: String| {
+        out.push(A11yNode {
+            id,
+            role,
+            name,
+            children: vec![],
+        });
+    };
+    let mut kids = Vec::new();
+    let forget = format!("{id}:forget");
+    leaf(
+        out,
+        forget.clone(),
+        A11yRole::Button,
+        FORGET.trim_matches(['[', ']']).into(),
+    );
+    kids.push(forget);
+
+    let mut progress = Vec::new();
+    for (i, st) in crate::scene::train_view::progress_stops(snap, tv)
+        .iter()
+        .filter_map(|s| snap.stations.get(s))
+        .enumerate()
+    {
+        let nid = format!("{id}:progress:{i}");
+        leaf(
+            out,
+            nid.clone(),
+            A11yRole::Text,
+            station_name(snap, st, false),
+        );
+        progress.push(nid);
+    }
+    let checklist = tv
+        .train()
+        .and_then(|t| snap.trains.get(&t))
+        .and_then(|t| t.checklist.as_ref());
+    for (i, item) in checklist
+        .map(|c| c.items.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        use pelhaim_core::conversation::ChecklistState;
+        let state = match item.state {
+            ChecklistState::Pending => "to do",
+            ChecklistState::Active => "doing",
+            ChecklistState::Done => "done",
+        };
+        let nid = format!("{id}:checklist:{i}");
+        leaf(
+            out,
+            nid.clone(),
+            A11yRole::Text,
+            format!("{}, {state}", bounded(&item.text)),
+        );
+        progress.push(nid);
+    }
+    let mut conversation = Vec::new();
+    match &tv.status {
+        ConvStatus::Ready(l) => {
+            for (i, r) in l.rows.iter().enumerate() {
+                let nid = format!("{id}:row:{i}");
+                leaf(out, nid.clone(), A11yRole::Text, row_name(r));
+                conversation.push(nid);
+            }
+        }
+        ConvStatus::Loading => {
+            let nid = format!("{id}:loading");
+            leaf(
+                out,
+                nid.clone(),
+                A11yRole::Text,
+                crate::scene::review::LOADING.into(),
+            );
+            conversation.push(nid);
+        }
+        ConvStatus::Missing => {
+            let nid = format!("{id}:missing");
+            leaf(
+                out,
+                nid.clone(),
+                A11yRole::Text,
+                crate::scene::train_view::NOTHING_SAVED.into(),
+            );
+            conversation.push(nid);
+        }
+    }
+    let mut decisions = Vec::new();
+    for (i, item) in crate::scene::train_view::decision_items(snap, tv)
+        .iter()
+        .enumerate()
+    {
+        use crate::scene::train_view::DecisionItem;
+        let name = match item {
+            DecisionItem::Alert(a) => snap
+                .alerts
+                .iter()
+                .find(|x| &x.id == a)
+                .map(|x| format!("open alert: {}", x.kind.tab())),
+            DecisionItem::Decision(j) => match &tv.status {
+                ConvStatus::Ready(l) => l
+                    .decisions
+                    .get(*j)
+                    .map(|d| format!("{} {}", d.date, bounded(&d.title))),
+                _ => None,
+            },
+        };
+        if let Some(name) = name {
+            let nid = format!("{id}:decision:{i}");
+            leaf(out, nid.clone(), A11yRole::Text, name);
+            decisions.push(nid);
+        }
+    }
+    for (name, children) in [
+        (PANELS[0], progress),
+        (PANELS[1], conversation),
+        (PANELS[2], decisions),
+    ] {
+        let nid = format!("{id}:{name}");
+        out.push(A11yNode {
+            id: nid.clone(),
+            role: A11yRole::Group,
+            name: name.into(),
+            children,
+        });
+        kids.push(nid);
+    }
+    let driven = tv
+        .train()
+        .and_then(|t| snap.trains.get(&t))
+        .filter(|t| inset::drives(t));
+    let talk = format!("{id}:talk");
+    match (tv.train(), driven) {
+        (_, Some(t)) => {
+            let mut name = format!("{}, to {}", PANELS[3], format_train_number(t.number));
+            if view.console_focused {
+                name.push_str(", focused");
+            }
+            leaf(out, talk.clone(), A11yRole::TextInput, name);
+        }
+        (Some(_), None) => leaf(out, talk.clone(), A11yRole::Text, OBSERVED.into()),
+        (None, None) => leaf(out, talk.clone(), A11yRole::Text, SAVED_READ_ONLY.into()),
+    }
+    kids.push(talk);
+    top.push(id.clone());
+    out.push(A11yNode {
+        id,
+        role: A11yRole::Dialog,
+        name: title(snap, tv),
         children: kids,
     });
 }

@@ -63,4 +63,10 @@ expression: "(cr, lines, hits)"
     w: 159.0,
     h: 16.5,
   ), "InsetAction(CopySessionId)"),
+  (R(
+    x: 1178.72,
+    y: 642.0,
+    w: 132.0,
+    h: 16.5,
+  ), "InsetAction(TrainView)"),
 ])

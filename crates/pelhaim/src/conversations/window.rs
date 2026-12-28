@@ -244,6 +244,11 @@ impl Conversations {
                     file: row.conv,
                     rows: tail.records.iter().flat_map(rows_from_record).collect(),
                     earlier: tail.earlier,
+                    earlier_records: if tail.earlier {
+                        row.records.saturating_sub(tail.records.len() as u64)
+                    } else {
+                        0
+                    },
                     decisions,
                 })),
                 next_off: tail.len,

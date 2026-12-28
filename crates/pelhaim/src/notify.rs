@@ -369,6 +369,39 @@ mod tests {
         assert!(w.iter().all(|s| !s.text.contains(&q)), "{w:?}");
     }
 
+    /// M3c: what a train's conversation holds (its tail, checklist and current tool, the
+    /// view's rows) never becomes notice text, whether or not a train view is open.
+    #[test]
+    fn notices_never_carry_conversation_text() {
+        const SENTINEL: &str = "conversation-sentinel-7f3a";
+        let mut prev = sample_board();
+        for t in prev.trains.values_mut() {
+            t.tail = vec![format!("{SENTINEL} tail")];
+            t.checklist = Some(pelhaim_core::conversation::Checklist {
+                items: vec![pelhaim_core::conversation::ChecklistItem {
+                    text: format!("{SENTINEL} item"),
+                    state: pelhaim_core::conversation::ChecklistState::Active,
+                }],
+            });
+            t.current_tool = Some(format!("{SENTINEL} tool"));
+        }
+        prev.trains.get_mut(&T).unwrap().state = TrainState::Working;
+        let mut next = waiting(prev.clone());
+        let track = next.trains[&T].track;
+        if let Some(st) = next
+            .stations
+            .values_mut()
+            .find(|s| s.track == track && s.status == StationStatus::Active)
+        {
+            st.status = StationStatus::Done;
+        }
+        let n = notices(&prev, &next);
+        assert!(!n.is_empty());
+        for s in n.iter().map(|n| n.text.as_str()).chain(body(&n).as_deref()) {
+            assert!(!s.contains(SENTINEL), "{s}");
+        }
+    }
+
     /// M3b: the notice and the board's arrival card share `review::is_arrival`.
     #[test]
     fn notify_uses_shared_predicate() {

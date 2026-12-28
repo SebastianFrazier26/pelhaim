@@ -9,6 +9,7 @@ pub mod input;
 pub mod palette;
 pub mod scene;
 pub mod textinput;
+pub mod train_view;
 pub mod view;
 
 pub use a11y::{A11yNode, A11yRole, a11y_tree, a11y_tree_with};
@@ -31,4 +32,7 @@ pub use scene::{
     line_trains, state_rank, state_words, tag_rect, tag_text,
 };
 pub use textinput::TextInput;
+pub use train_view::{
+    Panel, TrainView, TvAct, clamp_train_view, close_train_view, open_train_view,
+};
 pub use view::{View, fit};

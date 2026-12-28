@@ -631,6 +631,8 @@ pub struct LoadedConversation {
     pub rows: Vec<ConvRow>,
     /// The read started past the file's beginning: older rows are not loaded.
     pub earlier: bool,
+    /// How many saved records those are (from the index), for the `+N earlier` row.
+    pub earlier_records: u64,
     /// Newest first.
     pub decisions: Vec<crate::model::Decision>,
 }

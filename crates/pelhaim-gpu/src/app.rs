@@ -2,11 +2,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use pelhaim_board::cmdpal::Stage;
 use pelhaim_board::scene::{TRACK_PITCH, block_state, inset};
 use pelhaim_board::{
     A11yNode, BlockState, CardRow, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction,
     UiInput, ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
-    log_push, log_since, next_arrival_expiry, on_input, palette, sync, sync_arrivals,
+    clamp_train_view, log_push, log_since, next_arrival_expiry, on_input, palette, sync,
+    sync_arrivals,
 };
 use pelhaim_core::conversation::{ConvStatus, ConvTarget, SavedConversation};
 use pelhaim_core::review::{LoadedReview, ReviewStatus};
@@ -311,6 +313,16 @@ impl App {
             missing,
             viewport.0,
         );
+        if let Some(target) = self.view.train_view.as_ref().map(|tv| tv.target.clone()) {
+            self.backend.request_conversation(target.clone());
+            let status = self.backend.conversation(target);
+            clamp_train_view(&mut self.view, &live, status, viewport);
+        }
+        if let Some(st) = self.view.cmd_palette.as_mut()
+            && matches!(st.stage, Stage::SavedProject | Stage::Saved(_))
+        {
+            st.saved = self.backend.saved_conversations();
+        }
         let (scene, layout) = frame_scene(
             &live,
             &self.view,

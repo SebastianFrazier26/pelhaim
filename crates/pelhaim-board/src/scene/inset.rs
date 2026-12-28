@@ -450,7 +450,19 @@ pub fn draw(out: &mut Scene, inp: &SceneInput, layout: &Layout) {
         p.idle,
     );
     ov.hit(out, b2, Hit::InsetAction(InsetAction::CopySessionId));
+    let b3 = ov.button(
+        &mut out.list,
+        TRAIN_VIEW,
+        b2.x + b2.w + 6.0,
+        buttons_y,
+        Cut::C5x7,
+        p.idle,
+    );
+    ov.hit(out, b3, Hit::InsetAction(InsetAction::TrainView));
 }
+
+/// Proposal (plan Task 10).
+pub const TRAIN_VIEW: &str = "[V] Train view";
 
 /// Buttons laid left to right, wrapping to a new row past `wc` chars.
 fn flow_buttons(

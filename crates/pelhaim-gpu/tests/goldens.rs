@@ -300,6 +300,7 @@ fn palette_golden() {
             stage: Stage::Train(TrainAct::Message),
             filter: "14".into(),
             highlighted: 0,
+            ..PaletteState::default()
         }),
         ..ViewState::default()
     };

@@ -1,0 +1,446 @@
+---
+source: crates/pelhaim-board/tests/train_view.rs
+expression: "&s.list.prims[from..]"
+---
+[
+  Rect(
+    r: R(
+      x: 0.0,
+      y: 0.0,
+      w: 1600.0,
+      h: 867.0,
+    ),
+    color: Rgba((13, 11, 33, 255)),
+    aa: false,
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 16.0,
+      w: 1468.0,
+      h: 18.2,
+    ),
+    text: "TRAIN 1331 ETHICA · corpus pass",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 1484.0,
+      y: 16.0,
+      w: 67.2,
+      h: 18.2,
+    ),
+    text: "[Forget]",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((153, 181, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 1571.4,
+      y: 16.0,
+      w: 8.4,
+      h: 18.2,
+    ),
+    text: "×",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 34.2,
+      w: 285.6,
+      h: 18.2,
+    ),
+    text: "1410 UNSORTED waiting on you · Tab",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((204, 201, 132, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 62.4,
+      w: 67.2,
+      h: 18.2,
+    ),
+    text: "progress",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 62.4,
+      w: 100.8,
+      h: 18.2,
+    ),
+    text: "conversation",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Rect(
+    r: R(
+      x: 471.0,
+      y: 80.6,
+      w: 100.8,
+      h: 2.0,
+    ),
+    color: Rgba((118, 169, 111, 255)),
+    aa: false,
+  ),
+  Text(
+    r: R(
+      x: 1208.0,
+      y: 62.4,
+      w: 75.6,
+      h: 18.2,
+    ),
+    text: "decisions",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 754.0,
+      w: 33.6,
+      h: 18.2,
+    ),
+    text: "talk",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Clip(R(
+    x: 16.0,
+    y: 86.6,
+    w: 439.0,
+    h: 651.4,
+  )),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 86.6,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "✓ scenarios",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((133, 136, 154, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 104.8,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "  13:31–13:50",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 123.0,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "▸ corpus pass",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((118, 169, 111, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 141.2,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "  13:50–  ARR 14:10",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 177.6,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "✓ read the corpus",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((133, 136, 154, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 195.8,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "▸ score it",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((118, 169, 111, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 214.0,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "□ write up",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 16.0,
+      y: 250.4,
+      w: 439.0,
+      h: 18.2,
+    ),
+    text: "now: Read src/main.rs",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((118, 169, 111, 255)),
+      mono: true,
+    ),
+  ),
+  Unclip,
+  Clip(R(
+    x: 471.0,
+    y: 86.6,
+    w: 721.0,
+    h: 651.4,
+  )),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 86.6,
+      w: 721.0,
+      h: 18.2,
+    ),
+    text: "▸ fix the parser",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((118, 169, 111, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 104.8,
+      w: 721.0,
+      h: 18.2,
+    ),
+    text: "Looking at it.",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 123.0,
+      w: 721.0,
+      h: 18.2,
+    ),
+    text: "Second line.",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 141.2,
+      w: 721.0,
+      h: 18.2,
+    ),
+    text: "· Read src/main.rs",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 159.4,
+      w: 721.0,
+      h: 18.2,
+    ),
+    text: "  42 lines ▸",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 471.0,
+      y: 177.6,
+      w: 721.0,
+      h: 18.2,
+    ),
+    text: "Done.",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Unclip,
+  Clip(R(
+    x: 1208.0,
+    y: 86.6,
+    w: 376.0,
+    h: 651.4,
+  )),
+  Text(
+    r: R(
+      x: 1208.0,
+      y: 86.6,
+      w: 376.0,
+      h: 18.2,
+    ),
+    text: "▲ Stalled",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((204, 201, 132, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 1208.0,
+      y: 123.0,
+      w: 376.0,
+      h: 18.2,
+    ),
+    text: "2026-11-23 Corpus: synthetic",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((180, 180, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 1208.0,
+      y: 141.2,
+      w: 376.0,
+      h: 18.2,
+    ),
+    text: "  Which corpus?",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((109, 137, 138, 255)),
+      mono: true,
+    ),
+  ),
+  Unclip,
+  Clip(R(
+    x: 16.0,
+    y: 778.2,
+    w: 1568.0,
+    h: 72.8,
+  )),
+  Unclip,
+  Text(
+    r: R(
+      x: 16.0,
+      y: 832.8,
+      w: 92.4,
+      h: 18.2,
+    ),
+    text: "[M] message",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((153, 181, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 125.2,
+      y: 832.8,
+      w: 100.8,
+      h: 18.2,
+    ),
+    text: "[D] redirect",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((153, 181, 183, 255)),
+      mono: true,
+    ),
+  ),
+  Text(
+    r: R(
+      x: 242.8,
+      y: 832.8,
+      w: 67.2,
+      h: 18.2,
+    ),
+    text: "[S] stop",
+    style: TextStyle(
+      size: 14.0,
+      color: Rgba((153, 181, 183, 255)),
+      mono: true,
+    ),
+  ),
+]

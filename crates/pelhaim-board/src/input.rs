@@ -57,6 +57,8 @@ pub struct ViewState {
     pub review: Option<ReviewView>,
     /// M3b: arrival cards, oldest first.
     pub arrivals: Vec<ArrivalCard>,
+    /// M3c: the full-screen train view.
+    pub train_view: Option<crate::train_view::TrainView>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -176,6 +178,7 @@ impl Default for ViewState {
             cmd_palette: None,
             review: None,
             arrivals: Vec::new(),
+            train_view: None,
         }
     }
 }
@@ -259,6 +262,8 @@ pub enum UiAction {
     PauseKeepAwake,
     CopyToClipboard(String),
     Reveal(PathBuf),
+    /// M3c `[Forget]`: deletes the saved conversation and never saves that session again.
+    Forget(pelhaim_core::conversation::ConvTarget),
     Redraw,
 }
 
@@ -359,11 +364,20 @@ pub fn sync(view: &mut ViewState, snap: &Snapshot) {
     if view.selected.is_some_and(|t| !snap.trains.contains_key(&t)) {
         view.selected = None;
     }
+    // While a train view is open, another train's new alert shows in its strip instead,
+    // and pops up once the view closes.
+    let viewing = view
+        .train_view
+        .as_ref()
+        .map(|tv| crate::train_view::members(snap, tv));
     if view.popup.is_none()
-        && let Some(a) = snap
-            .alerts
-            .iter()
-            .find(|a| a.state == AlertState::Open && !view.shown.contains(&a.id))
+        && let Some(a) = snap.alerts.iter().find(|a| {
+            a.state == AlertState::Open
+                && !view.shown.contains(&a.id)
+                && viewing
+                    .as_ref()
+                    .is_none_or(|m| a.train.is_some_and(|t| m.contains(&t)))
+        })
     {
         view.popup = Some(PopupState::new(a.id.clone()));
         view.shown.insert(a.id.clone());
@@ -385,6 +399,9 @@ pub fn on_input(
             open_palette(view);
             vec![]
         }
+        UiInput::Key(k, m) if view.train_view.is_some() => {
+            crate::train_view::train_view_key(view, snap, layout, viewport, k, m)
+        }
         UiInput::Key(k, m) if view.console_focused => console_key(view, snap, layout, k, m),
         UiInput::Key(k, m) if view.review.is_some() => review_key(view, snap, k, m),
         UiInput::Key(k, m) => board_key(view, snap, layout, viewport, now_s, k, m),
@@ -402,7 +419,12 @@ pub fn on_input(
             vec![]
         }
         UiInput::Click { x, y, double } => match scene.hit_at(x, y).cloned() {
-            Some(h) => click(view, snap, layout, now_s, h, double),
+            Some(h) => {
+                if let Some(out) = crate::train_view::train_view_click(view, snap, viewport, &h) {
+                    return out;
+                }
+                click(view, snap, layout, h, double)
+            }
             None => vec![],
         },
         UiInput::Move { x, y } => {
@@ -422,6 +444,11 @@ pub fn on_input(
             vec![]
         }
         UiInput::Drag { .. } | UiInput::Zoom { .. } if view.review.is_some() => vec![],
+        UiInput::Scroll { dy, .. } if view.train_view.is_some() => {
+            crate::train_view::train_view_scroll(view, dy);
+            vec![]
+        }
+        UiInput::Drag { .. } | UiInput::Zoom { .. } if view.train_view.is_some() => vec![],
         UiInput::Scroll { dy, .. } if view.radio_log_open && view.hover == Some(Hit::RadioLog) => {
             log_scroll(view, (dy / 11.0).round() as isize);
             vec![]
@@ -442,6 +469,26 @@ fn console_key(
     view: &mut ViewState,
     snap: &Snapshot,
     layout: &Layout,
+    k: UiKey,
+    m: Mods,
+) -> Vec<UiAction> {
+    console_key_in(view, snap, Some(layout), k, m)
+}
+
+/// The train view's talk box: compose and field keys only, so no layout (`/goto`) is needed.
+pub(crate) fn console_key_talk(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    k: UiKey,
+    m: Mods,
+) -> Vec<UiAction> {
+    console_key_in(view, snap, None, k, m)
+}
+
+fn console_key_in(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    layout: Option<&Layout>,
     k: UiKey,
     m: Mods,
 ) -> Vec<UiAction> {
@@ -496,7 +543,10 @@ fn console_key(
                 })];
             }
             view.field = None;
-            return run_command(view, snap, layout, parse_console(&s));
+            return match layout {
+                Some(layout) => run_command(view, snap, layout, parse_console(&s)),
+                None => vec![],
+            };
         }
         UiKey::Backspace => c.backspace(),
         UiKey::Left => c.left(),
@@ -795,6 +845,22 @@ fn palette_pick(view: &mut ViewState, snap: &Snapshot, layout: &Layout, i: usize
             *st = next(Stage::Line);
             return vec![];
         }
+        Pick::Action(Action::SavedConversations) => {
+            let saved = st.saved.clone();
+            *st = crate::cmdpal::PaletteState {
+                saved,
+                ..next(Stage::SavedProject)
+            };
+            return vec![];
+        }
+        Pick::SavedProject(ref p) => {
+            let saved = st.saved.clone();
+            *st = crate::cmdpal::PaletteState {
+                saved,
+                ..next(Stage::Saved(p.clone()))
+            };
+            return vec![];
+        }
         Pick::Action(Action::Decisions) => Some(ConsoleCmd::Decisions),
         Pick::Action(Action::ExportDecisions) => Some(ConsoleCmd::DecisionsExport),
         Pick::Action(Action::Mode) => Some(ConsoleCmd::Mode),
@@ -844,7 +910,15 @@ fn palette_pick(view: &mut ViewState, snap: &Snapshot, layout: &Layout, i: usize
             }
             vec![]
         }
-        Pick::Action(_) => vec![],
+        Pick::Saved(key) => {
+            crate::train_view::open_train_view(
+                view,
+                snap,
+                pelhaim_core::conversation::ConvTarget::Saved(key),
+            );
+            vec![]
+        }
+        Pick::Action(_) | Pick::SavedProject(_) => vec![],
     }
 }
 
@@ -893,6 +967,10 @@ fn board_key(
                         return vec![];
                     }
                     'x' => return cancel_newest(view, snap),
+                    'v' => {
+                        open_inset_train_view(view, snap);
+                        return vec![];
+                    }
                     _ => {}
                 }
                 let act = match c.to_ascii_lowercase() {
@@ -969,6 +1047,7 @@ fn board_key(
         UiKey::PageUp if view.radio_log_open => log_scroll(view, LOG_PAGE as isize),
         UiKey::PageDown if view.radio_log_open => log_scroll(view, -(LOG_PAGE as isize)),
         UiKey::Enter if view.popup.is_some() => return send_popup(view, snap),
+        UiKey::Enter if view.inset.is_some() => open_inset_train_view(view, snap),
         UiKey::Enter => {
             if let Some(t) = view.selected.filter(|t| snap.trains.contains_key(t)) {
                 view.inset = Some(InsetState {
@@ -990,6 +1069,20 @@ fn board_key(
         _ => {}
     }
     vec![]
+}
+
+/// Answer 1(a): `Enter` (or `[V]`) with the inset open opens the train view on the inset's
+/// selected agent.
+fn open_inset_train_view(view: &mut ViewState, snap: &Snapshot) {
+    let Some(i) = &view.inset else {
+        return;
+    };
+    let t = inset::selected_agent(snap, i.train, view.inset_agent).unwrap_or(i.train);
+    crate::train_view::open_train_view(
+        view,
+        snap,
+        pelhaim_core::conversation::ConvTarget::Train(t),
+    );
 }
 
 fn find<'a>(snap: &'a Snapshot, id: &AlertId) -> Option<&'a Alert> {
@@ -1044,6 +1137,41 @@ fn popup_letter(view: &ViewState, snap: &Snapshot, c: char) -> Option<(AlertId, 
         .map(|b| (a.id.clone(), b.button))
 }
 
+/// An alert popup opened over the train view: its letters, digits, `Enter` and page keys;
+/// nothing reaches the board under the view.
+pub(crate) fn popup_key(view: &mut ViewState, snap: &Snapshot, k: UiKey, m: Mods) -> Vec<UiAction> {
+    if m.cmd {
+        return vec![];
+    }
+    if let UiKey::Char(c) = k
+        && let Some(b) = popup_letter(view, snap, c)
+    {
+        return press(view, snap, b);
+    }
+    let Some(ps) = view.popup.as_mut() else {
+        return vec![];
+    };
+    match k {
+        UiKey::Char(c @ '1'..='9') => {
+            let i = c as usize - '1' as usize;
+            if option_enabled(snap, ps, i) {
+                ps.highlighted = Some(i);
+            }
+        }
+        UiKey::Enter => return send_popup(view, snap),
+        UiKey::PageDown | UiKey::PageUp => {
+            let last = popup::paged_len(snap, ps).saturating_sub(1);
+            ps.scroll = if k == UiKey::PageDown {
+                (ps.scroll + POPUP_PAGE).min(last)
+            } else {
+                ps.scroll.saturating_sub(POPUP_PAGE)
+            };
+        }
+        _ => {}
+    }
+    vec![]
+}
+
 fn press(view: &mut ViewState, snap: &Snapshot, (id, b): (AlertId, AlertButton)) -> Vec<UiAction> {
     alert_click(view, snap, id, b)
 }
@@ -1089,7 +1217,7 @@ fn pick_project(ps: &mut PopupState, snap: &Snapshot, i: usize) -> Vec<UiAction>
 }
 
 /// ✕ and Esc park an open alert in the tray; anything else just closes.
-fn close_popup(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
+pub(crate) fn close_popup(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
     let Some(ps) = view.popup.take() else {
         return vec![];
     };
@@ -1100,7 +1228,7 @@ fn close_popup(view: &mut ViewState, snap: &Snapshot) -> Vec<UiAction> {
     }
 }
 
-fn open_alert(view: &mut ViewState, snap: &Snapshot, id: &AlertId) -> Vec<UiAction> {
+pub(crate) fn open_alert(view: &mut ViewState, snap: &Snapshot, id: &AlertId) -> Vec<UiAction> {
     view.popup = Some(PopupState::new(id.clone()));
     view.shown.insert(id.clone());
     match find(snap, id) {
@@ -1110,7 +1238,7 @@ fn open_alert(view: &mut ViewState, snap: &Snapshot, id: &AlertId) -> Vec<UiActi
 }
 
 /// Trains with an open alert, each once, ordered by their oldest open alert.
-fn trains_with_open_alerts(snap: &Snapshot) -> Vec<(TrainId, AlertId)> {
+pub(crate) fn trains_with_open_alerts(snap: &Snapshot) -> Vec<(TrainId, AlertId)> {
     let mut out: Vec<(TrainId, AlertId)> = Vec::new();
     for a in snap.alerts.iter().filter(|a| a.is_open()) {
         if let Some(t) = a.train
@@ -1221,7 +1349,6 @@ fn click(
     view: &mut ViewState,
     snap: &Snapshot,
     layout: &Layout,
-    now_s: f64,
     h: Hit,
     double: bool,
 ) -> Vec<UiAction> {
@@ -1229,11 +1356,12 @@ fn click(
         Hit::Train(t) => {
             view.selected = Some(t);
             if double {
-                view.inset = Some(InsetState {
-                    train: t,
-                    opened_s: now_s,
-                });
-                view.inset_agent = None;
+                // Answer 1(a): a double-click opens the train view; `Enter` the inset.
+                crate::train_view::open_train_view(
+                    view,
+                    snap,
+                    pelhaim_core::conversation::ConvTarget::Train(t),
+                );
             } else if line_train_of(snap, t)
                 .map(|lt| lt.state(snap).clone())
                 .or_else(|| snap.trains.get(&t).map(|tr| tr.state.clone()))
@@ -1282,6 +1410,10 @@ fn click(
                 InsetAction::CancelQueued(train, id) => {
                     vec![UiAction::Command(Command::CancelQueued { train, id })]
                 }
+                InsetAction::TrainView => {
+                    open_inset_train_view(view, snap);
+                    vec![]
+                }
                 InsetAction::TakeOver
                 | InsetAction::Stop
                 | InsetAction::Retry
@@ -1316,7 +1448,9 @@ fn click(
             open_stop_review(view, snap, st);
             vec![]
         }
-        Hit::Blocker => vec![],
+        Hit::Blocker | Hit::TrainViewRow(_) | Hit::TrainViewPanel(_) | Hit::TrainViewAct(_) => {
+            vec![]
+        }
     }
 }
 
@@ -1555,7 +1689,12 @@ pub fn review_signoff(snap: &Snapshot, station: StationId) -> Option<&Alert> {
     })
 }
 
-fn review_key(view: &mut ViewState, snap: &Snapshot, k: UiKey, m: Mods) -> Vec<UiAction> {
+pub(crate) fn review_key(
+    view: &mut ViewState,
+    snap: &Snapshot,
+    k: UiKey,
+    m: Mods,
+) -> Vec<UiAction> {
     let Some(rv) = view.review.as_mut() else {
         return vec![];
     };

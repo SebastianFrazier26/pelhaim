@@ -1,8 +1,11 @@
 //! M3a command palette: quick actions with project, train, line and queued-message pickers,
 //! so nothing is typed as a slug or a number.
 
+use std::sync::Arc;
+
+use pelhaim_core::conversation::SavedConversation;
 use pelhaim_core::{
-    LineKey, Snapshot, TrainId, format_train_number, sanitize_line, truncate_chars,
+    LineKey, SessionKey, Snapshot, TrainId, format_train_number, sanitize_line, truncate_chars,
 };
 
 use crate::scene::inset;
@@ -21,6 +24,8 @@ pub enum Action {
     Train(TrainAct),
     CancelQueued,
     GotoLine,
+    /// M3c: a past session's conversation in the train view.
+    SavedConversations,
     Decisions,
     ExportDecisions,
     Mode,
@@ -34,6 +39,7 @@ const ACTIONS: &[(Action, &str)] = &[
     (Action::Train(TrainAct::Stop), "Stop a train…"),
     (Action::CancelQueued, "Cancel a queued message…"),
     (Action::GotoLine, "Go to a line…"),
+    (Action::SavedConversations, "Saved conversations…"),
     (Action::Decisions, "Recent decisions"),
     (Action::ExportDecisions, "Export decisions"),
     (Action::Mode, "Mode"),
@@ -47,6 +53,9 @@ pub enum Stage {
     Train(TrainAct),
     Queued,
     Line,
+    SavedProject,
+    /// The saved sessions of one project folder.
+    Saved(String),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -54,6 +63,8 @@ pub struct PaletteState {
     pub stage: Stage,
     pub filter: String,
     pub highlighted: usize,
+    /// The saved sessions, newest first, refreshed by the window while the palette is open.
+    pub saved: Arc<Vec<SavedConversation>>,
 }
 
 impl Default for PaletteState {
@@ -62,6 +73,7 @@ impl Default for PaletteState {
             stage: Stage::Actions,
             filter: String::new(),
             highlighted: 0,
+            saved: Arc::default(),
         }
     }
 }
@@ -74,6 +86,8 @@ pub enum Pick {
     Train(TrainAct, TrainId),
     Queued(TrainId, u64),
     Line(LineKey),
+    SavedProject(String),
+    Saved(SessionKey),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -91,6 +105,8 @@ pub fn title(stage: &Stage) -> &'static str {
         Stage::Train(TrainAct::Stop) => "Stop which train?",
         Stage::Queued => "Cancel which message?",
         Stage::Line => "Go to which line?",
+        Stage::SavedProject => "Saved conversations",
+        Stage::Saved(_) => "Open which conversation?",
     }
 }
 
@@ -109,8 +125,28 @@ fn train_label(snap: &Snapshot, id: TrainId) -> Option<String> {
     Some(s)
 }
 
+/// Proposal (plan Task 10): `<date> <tool> <first 40 chars of the first owner or agent text>`.
+pub fn saved_label(snap: &Snapshot, s: &SavedConversation) -> String {
+    let date = chrono::FixedOffset::east_opt(snap.utc_offset_secs).map_or_else(
+        || s.file.last_at.format("%Y-%m-%d").to_string(),
+        |o| {
+            s.file
+                .last_at
+                .with_timezone(&o)
+                .format("%Y-%m-%d")
+                .to_string()
+        },
+    );
+    let tool = crate::scene::train_view::tool_name(s.file.tool);
+    match &s.first {
+        Some(t) => format!("{date} {tool} {}", truncate_chars(&sanitize_line(t), 40)),
+        None => format!("{date} {tool}"),
+    }
+}
+
 /// Every entry of the stage, before filtering.
-fn all_entries(snap: &Snapshot, stage: &Stage) -> Vec<Entry> {
+fn all_entries(snap: &Snapshot, st: &PaletteState) -> Vec<Entry> {
+    let stage = &st.stage;
     match stage {
         Stage::Actions => ACTIONS
             .iter()
@@ -161,13 +197,35 @@ fn all_entries(snap: &Snapshot, stage: &Stage) -> Vec<Entry> {
                 pick: Pick::Line(l.key.clone()),
             })
             .collect(),
+        Stage::SavedProject => {
+            let mut out: Vec<Entry> = Vec::new();
+            for s in st.saved.iter() {
+                let p = &s.file.project;
+                if !out.iter().any(|e| e.pick == Pick::SavedProject(p.clone())) {
+                    out.push(Entry {
+                        label: crate::scene::train_view::project_name(snap, p),
+                        pick: Pick::SavedProject(p.clone()),
+                    });
+                }
+            }
+            out
+        }
+        Stage::Saved(project) => st
+            .saved
+            .iter()
+            .filter(|s| &s.file.project == project)
+            .map(|s| Entry {
+                label: saved_label(snap, s),
+                pick: Pick::Saved(s.file.key.clone()),
+            })
+            .collect(),
     }
 }
 
 /// The stage's entries whose label contains the filter, case-blind.
 pub fn entries(snap: &Snapshot, st: &PaletteState) -> Vec<Entry> {
     let f = st.filter.to_lowercase();
-    all_entries(snap, &st.stage)
+    all_entries(snap, st)
         .into_iter()
         .filter(|e| e.label.to_lowercase().contains(&f))
         .collect()
@@ -181,5 +239,6 @@ pub fn empty_text(stage: &Stage) -> &'static str {
         Stage::Train(_) => "no train pelhaim drives",
         Stage::Queued => "no queued messages",
         Stage::Line => "no line matches",
+        Stage::SavedProject | Stage::Saved(_) => "no saved conversations",
     }
 }
