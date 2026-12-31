@@ -59,6 +59,7 @@ pub struct Config {
     pub git: GitCfg,
     pub notify: NotifyCfg,
     pub review: ReviewCfg,
+    pub conversations: ConversationsCfg,
 }
 
 impl Default for Config {
@@ -78,6 +79,7 @@ impl Default for Config {
             git: GitCfg::default(),
             notify: NotifyCfg::default(),
             review: ReviewCfg::default(),
+            conversations: ConversationsCfg::default(),
         }
     }
 }
@@ -339,6 +341,31 @@ impl Default for ReviewCfg {
     fn default() -> Self {
         Self {
             max_diff: ByteSize(2 * 1024 * 1024),
+        }
+    }
+}
+
+pub const KEEP_DAYS_MAX: u32 = 36_500;
+
+/// M3c saved conversations (spec §5; answers Q3 and Q4): kept 90 days and 2 GiB at most,
+/// masked by default. `save = false` stops all writing; saved files stay until retention or
+/// `forget`.
+#[derive(Clone, PartialEq, Deserialize, Debug)]
+#[serde(deny_unknown_fields, default)]
+pub struct ConversationsCfg {
+    pub save: bool,
+    pub keep_days: u32,
+    pub max_total: ByteSize,
+    pub redact: bool,
+}
+
+impl Default for ConversationsCfg {
+    fn default() -> Self {
+        Self {
+            save: true,
+            keep_days: 90,
+            max_total: ByteSize(2 << 30),
+            redact: true,
         }
     }
 }
@@ -676,6 +703,19 @@ impl Config {
                 "must be a positive number",
             ));
         }
+        if self.conversations.keep_days < 1 {
+            return Err(invalid(
+                "conversations.keep_days",
+                "must be at least 1 (to stop saving, set save = false)",
+            ));
+        }
+        // Past this the retention cutoff overflows `chrono::Duration` and panics.
+        if self.conversations.keep_days > KEEP_DAYS_MAX {
+            return Err(invalid(
+                "conversations.keep_days",
+                "must be at most 36500 (100 years)",
+            ));
+        }
         if !is_branch_prefix(&self.git.branch_prefix) {
             return Err(invalid(
                 "git.branch_prefix",
@@ -888,7 +928,7 @@ fn project_path(p: &str, env: &dyn Env) -> PathBuf {
 
 /// Compares lexically normalised paths, and canonical ones too when both exist,
 /// so `..` segments and symlinks cannot smuggle a write path into an agent home.
-fn is_inside(path: &Path, home: &Path) -> bool {
+pub(crate) fn is_inside(path: &Path, home: &Path) -> bool {
     if normalize(path).starts_with(normalize(home)) {
         return true;
     }
@@ -982,6 +1022,27 @@ mod tests {
         }
         assert!(load_str("[review]\nmax_diff = 2048\n", MapEnv::new("/tmp/h")).is_err());
         assert!(load_str("[review]\nmax_lines = \"1KiB\"\n", MapEnv::new("/tmp/h")).is_err());
+    }
+
+    #[test]
+    fn conversations_default_to_saved_masked_90_days_2gib() {
+        let c = Config::default().conversations;
+        assert!(c.save && c.redact);
+        assert_eq!(c.keep_days, 90);
+        assert_eq!(c.max_total, ByteSize(2 << 30));
+        let l = load_str("[conversations]\nsave = false\n", MapEnv::new("/tmp/h")).unwrap();
+        assert!(!l.config.conversations.save);
+        let msg = err_text("[conversations]\nkeep_days = 0\n");
+        assert!(msg.contains("conversations.keep_days"), "{msg}");
+        let msg = err_text("[conversations]\nkeep_days = 4000000000\n");
+        assert!(msg.contains("at most 36500"), "{msg}");
+        assert!(
+            load_str(
+                "[conversations]\nkeep_days = 36500\n",
+                MapEnv::new("/tmp/h")
+            )
+            .is_ok()
+        );
     }
 
     #[test]

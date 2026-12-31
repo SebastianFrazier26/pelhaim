@@ -300,6 +300,7 @@ fn palette_golden() {
             stage: Stage::Train(TrainAct::Message),
             filter: "14".into(),
             highlighted: 0,
+            ..PaletteState::default()
         }),
         ..ViewState::default()
     };
@@ -592,4 +593,200 @@ fn arrival_card_golden() {
     };
     let px = render_scene(&snap, &view, 1.0);
     check_golden("arrival_card", &px);
+}
+
+// M3c: the train view, full screen in normal lettering, and the saved-conversations picker.
+
+/// Ethica's working agent, launched, with a checklist, a current tool and a queued message.
+fn train_view_board(launched: bool) -> Snapshot {
+    use pelhaim_core::conversation::{Checklist, ChecklistItem, ChecklistState};
+    let mut snap = sample_board();
+    let t = snap.trains.get_mut(&TrainId(2)).expect("ethica's agent");
+    if launched {
+        t.runtime = RuntimeRef::LaunchedClaude {
+            session_id: "a1".into(),
+        };
+        t.state = TrainState::Working;
+    }
+    t.checklist = Some(Checklist {
+        items: [
+            ("read the corpus", ChecklistState::Done),
+            ("score each scenario", ChecklistState::Active),
+            ("write up the pilot", ChecklistState::Pending),
+        ]
+        .into_iter()
+        .map(|(text, state)| ChecklistItem {
+            text: text.into(),
+            state,
+        })
+        .collect(),
+    });
+    t.current_tool = Some("Read scenarios/pilot.toml".into());
+    if launched {
+        snap.queued.push(QueuedMessage {
+            id: 1,
+            train: TrainId(2),
+            text: "also note the seed".into(),
+            at: pelhaim_core::testkit::ts("2026-11-23T14:29:00Z"),
+            redirect: false,
+        });
+    }
+    snap
+}
+
+fn conversation(snap: &Snapshot) -> pelhaim_core::conversation::ConvStatus {
+    use pelhaim_core::conversation::{
+        ConvFile, ConvKind, ConvRow, ConvStatus, LoadedConversation, RowKind,
+    };
+    let at = pelhaim_core::testkit::ts("2026-11-23T14:00:00Z");
+    let row = |kind, text: &str, fold: Option<&str>| {
+        std::sync::Arc::new(ConvRow {
+            at,
+            kind,
+            text: text.into(),
+            fold: fold.map(str::to_owned),
+        })
+    };
+    ConvStatus::Ready(std::sync::Arc::new(LoadedConversation {
+        file: ConvFile {
+            key: snap.trains[&TrainId(2)].session.clone(),
+            project: "ethica".into(),
+            kind: ConvKind::Launched,
+            tool: Some(pelhaim_core::Tool::Claude),
+            bytes: 4096,
+            first_at: at,
+            last_at: at,
+        },
+        rows: vec![
+            row(
+                RowKind::Owner,
+                "Score the pilot scenarios, six seeds.",
+                None,
+            ),
+            row(
+                RowKind::Agent,
+                "I'll read the corpus first, then score each scenario against the rubric and write the results up.",
+                None,
+            ),
+            row(RowKind::ToolCall, "Read scenarios/pilot.toml", None),
+            row(
+                RowKind::ToolResult,
+                "48 lines",
+                Some("[[scenario]]\nid = \"s1\"\nseeds = 6\n[[scenario]]\nid = \"s2\""),
+            ),
+            row(
+                RowKind::Agent,
+                "Two scenarios, six seeds each. Scoring now.",
+                None,
+            ),
+            row(
+                RowKind::Marker,
+                "(session file replaced; saved again from its start)",
+                None,
+            ),
+        ],
+        earlier: true,
+        earlier_records: 212,
+        trimmed: 0,
+        load: 1,
+        decisions: vec![pelhaim_core::Decision {
+            id: pelhaim_core::DecisionId(1),
+            project: "ethica".into(),
+            date: at.date_naive(),
+            title: "Corpus: synthetic".into(),
+            why: "Real transcripts stay out of the pilot.".into(),
+            who: pelhaim_core::Who::Owner,
+            origin: pelhaim_core::Origin::Local,
+            source_alert: None,
+            written_to_md: true,
+            project_name: None,
+            plan_step: None,
+            session: None,
+        }],
+    }))
+}
+
+fn train_view_state(snap: &Snapshot, open_rows: bool) -> ViewState {
+    let mut view = ViewState::default();
+    pelhaim_board::open_train_view(
+        &mut view,
+        snap,
+        pelhaim_core::conversation::ConvTarget::Train(TrainId(2)),
+    );
+    if open_rows {
+        let tv = view.train_view.as_mut().unwrap();
+        tv.row = Some(3);
+        tv.opened = vec![3];
+    }
+    pelhaim_board::clamp_train_view(&mut view, snap, conversation(snap), (W as f32, H as f32));
+    view
+}
+
+#[test]
+fn train_view_launched_golden() {
+    let _gpu = gpu();
+    let snap = train_view_board(true);
+    let px = render_scene(&snap, &train_view_state(&snap, false), 0.0);
+    check_golden("train_view_launched", &px);
+}
+
+#[test]
+fn train_view_observed_golden() {
+    let _gpu = gpu();
+    let snap = train_view_board(false);
+    let px = render_scene(&snap, &train_view_state(&snap, false), 0.0);
+    check_golden("train_view_observed", &px);
+}
+
+#[test]
+fn train_view_folded_open_golden() {
+    let _gpu = gpu();
+    let snap = train_view_board(true);
+    let px = render_scene(&snap, &train_view_state(&snap, true), 0.0);
+    check_golden("train_view_folded_open", &px);
+}
+
+#[test]
+fn saved_conversations_picker_golden() {
+    use pelhaim_core::conversation::{ConvFile, ConvKind, SavedConversation};
+    let _gpu = gpu();
+    let snap = sample_board();
+    let at = |d: &str| pelhaim_core::testkit::ts(&format!("2026-11-{d}T12:00:00Z"));
+    let saved: Vec<SavedConversation> = [
+        (
+            "claude:P1",
+            "22",
+            Some("Score the pilot scenarios, six seeds, and write it up"),
+        ),
+        ("codex:P2", "20", Some("Draft the rubric")),
+        ("claude:P3", "18", None),
+    ]
+    .into_iter()
+    .map(|(k, d, first)| SavedConversation {
+        file: ConvFile {
+            key: pelhaim_core::SessionKey(k.into()),
+            project: "ethica".into(),
+            kind: ConvKind::Observed,
+            tool: Some(if k.starts_with("codex") {
+                pelhaim_core::Tool::Codex
+            } else {
+                pelhaim_core::Tool::Claude
+            }),
+            bytes: 1000,
+            first_at: at(d),
+            last_at: at(d),
+        },
+        first: first.map(str::to_owned),
+    })
+    .collect();
+    let view = ViewState {
+        cmd_palette: Some(PaletteState {
+            stage: Stage::Saved("ethica".into()),
+            saved: std::sync::Arc::new(saved),
+            ..PaletteState::default()
+        }),
+        ..ViewState::default()
+    };
+    let px = render_scene(&snap, &view, 0.0);
+    check_golden("saved_conversations_picker", &px);
 }

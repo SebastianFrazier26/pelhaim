@@ -185,7 +185,7 @@ fn sends(fx: &[Effect]) -> Vec<(TrainId, String)> {
     jobs(fx)
         .into_iter()
         .filter_map(|j| match j {
-            Job::Send { train, text } => Some((train, text)),
+            Job::Send { train, text, .. } => Some((train, text)),
             _ => None,
         })
         .collect()
@@ -1494,11 +1494,21 @@ fn redirect_interrupts_and_sends_when_stopped() {
         },
     );
     assert_eq!(sends(&fx), [(train, "do this instead".to_string())]);
-    assert_eq!(e.snapshot().trains[&train].state, TrainState::Working);
-    assert_eq!(
-        sends(&end_turn(&mut e, train)),
-        [(train, "later".to_string())]
+    assert!(
+        jobs(&fx)
+            .iter()
+            .any(|j| matches!(j, Job::Send { redirect: true, .. }))
     );
+    assert_eq!(e.snapshot().trains[&train].state, TrainState::Working);
+    let fx = end_turn(&mut e, train);
+    assert_eq!(sends(&fx), [(train, "later".to_string())]);
+    assert!(jobs(&fx).iter().any(|j| matches!(
+        j,
+        Job::Send {
+            redirect: false,
+            ..
+        }
+    )));
 }
 
 /// Review H: the turn ends on its own just before the redirect's interrupt lands. The

@@ -10,11 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use pelhaim_core::conversation::{ChecklistItem, ChecklistState};
 use pelhaim_core::{Event, SessionKey, Tool, Ts, parse_milestones, sanitize_line, truncate_chars};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use crate::conv::{ConvSink, Origin, RawLine};
 use crate::{
     AdapterCommand, AdapterKind, Capabilities, HomeWatcher, SessionAdapter, TailRead, Tailer,
     WatchSignal,
@@ -27,6 +29,9 @@ pub use repo::{RepoResolver, find_repo};
 pub use version::{CLAUDE_TESTED, CODEX_TESTED, is_untested};
 
 const TAIL_MAX: usize = 120;
+/// Proposal (plan Task 5): bytes of a file's lines held for the conversation store until its
+/// session key is known; past this they are dropped (the writer counts them).
+const HELD_MAX_BYTES: usize = 1 << 20;
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     path.iter().try_fold(v, |v, k| v.get(k))?.as_str()
@@ -43,6 +48,39 @@ pub(crate) fn milestones(key: &SessionKey, text: &str, at: Ts) -> impl Iterator<
             estimate_secs: m.estimate_secs,
             at,
         })
+}
+
+/// The agent's checklist (spec §9 row): Claude's `TodoWrite` `todos` (`content`, `status`) and
+/// Codex's `update_plan` `plan` (`step`, `status`); both use `pending`, `in_progress` and
+/// `completed`. Layouts checked 2026-12-28 against Claude Code 2.1.358's own tool types and
+/// Codex rollouts. An unknown status reads as pending; an item with no text is left out.
+pub(crate) fn checklist(
+    key: &SessionKey,
+    items: Option<&Value>,
+    text_field: &str,
+    at: Ts,
+) -> Option<Event> {
+    let items = items?.as_array()?;
+    let items = items
+        .iter()
+        .filter_map(|i| {
+            let text = sanitize_line(i.get(text_field)?.as_str()?);
+            if text.is_empty() {
+                return None;
+            }
+            let state = match i.get("status").and_then(Value::as_str) {
+                Some("in_progress") => ChecklistState::Active,
+                Some("completed") => ChecklistState::Done,
+                _ => ChecklistState::Pending,
+            };
+            Some(ChecklistItem { text, state })
+        })
+        .collect();
+    Some(Event::Checklist {
+        key: key.clone(),
+        items,
+        at,
+    })
 }
 
 pub(crate) fn transcript_tail(key: &SessionKey, text: &str) -> Vec<Event> {
@@ -88,11 +126,21 @@ const OBSERVE: Capabilities = Capabilities {
 
 pub struct ObserveClaude {
     opts: ObserveOptions,
+    sink: Option<ConvSink>,
 }
 
 impl ObserveClaude {
     pub fn new(opts: ObserveOptions) -> Self {
-        Self { opts }
+        Self { opts, sink: None }
+    }
+
+    /// Also hands every line read to the conversation store's channel. The sink is not a
+    /// field of `ObserveOptions`, which derives `PartialEq`.
+    pub fn with_sink(opts: ObserveOptions, sink: ConvSink) -> Self {
+        Self {
+            opts,
+            sink: Some(sink),
+        }
     }
 }
 
@@ -111,17 +159,27 @@ impl SessionAdapter for ObserveClaude {
         tx: mpsc::Sender<Event>,
         rx: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
-        Observer::<ClaudeSource>::run(self.opts, tx, rx).await
+        Observer::<ClaudeSource>::run(self.opts, self.sink, tx, rx).await
     }
 }
 
 pub struct ObserveCodex {
     opts: ObserveOptions,
+    sink: Option<ConvSink>,
 }
 
 impl ObserveCodex {
     pub fn new(opts: ObserveOptions) -> Self {
-        Self { opts }
+        Self { opts, sink: None }
+    }
+
+    /// Also hands every line read to the conversation store's channel. The sink is not a
+    /// field of `ObserveOptions`, which derives `PartialEq`.
+    pub fn with_sink(opts: ObserveOptions, sink: ConvSink) -> Self {
+        Self {
+            opts,
+            sink: Some(sink),
+        }
     }
 }
 
@@ -140,7 +198,7 @@ impl SessionAdapter for ObserveCodex {
         tx: mpsc::Sender<Event>,
         rx: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
-        Observer::<CodexSource>::run(self.opts, tx, rx).await
+        Observer::<CodexSource>::run(self.opts, self.sink, tx, rx).await
     }
 }
 
@@ -253,6 +311,9 @@ struct Tracked<S: SessionSource> {
     /// This parser has announced its session, so a meta link has a train to attach to.
     announced: bool,
     meta_seen: Option<Vec<u8>>,
+    /// Lines for the sink read before `known`, with their byte total.
+    held: Vec<RawLine>,
+    held_bytes: usize,
 }
 
 impl<S: SessionSource> Tracked<S> {
@@ -265,6 +326,8 @@ impl<S: SessionSource> Tracked<S> {
             known: None,
             announced: false,
             meta_seen: None,
+            held: Vec::new(),
+            held_bytes: 0,
         }
     }
 
@@ -294,6 +357,76 @@ impl<S: SessionSource> Tracked<S> {
             .collect()
     }
 
+    /// The lines just read, as the sink gets them: keyed once the file's session is known,
+    /// held until then (`HELD_MAX_BYTES`), sent keyless past that so the writer counts them.
+    fn sink_lines(&mut self, path: &Path, lines: Vec<Vec<u8>>) -> Vec<RawLine> {
+        let identity = self.tailer.identity();
+        let spans = self.tailer.offsets().to_vec();
+        let mut out = Vec::new();
+        if let Some(key) = &self.known {
+            out.extend(self.held.drain(..).map(|l| RawLine {
+                key: Some(key.clone()),
+                ..l
+            }));
+            self.held_bytes = 0;
+        }
+        for (line, (offset, end)) in lines.into_iter().zip(spans) {
+            // An empty line at offset 0 is the reset signal; blank lines carry nothing.
+            if line.is_empty() {
+                continue;
+            }
+            let origin = Origin::Observe {
+                tool: S::TOOL,
+                source: path.to_path_buf(),
+                identity,
+                offset,
+                end,
+            };
+            match &self.known {
+                Some(key) => out.push(RawLine {
+                    origin,
+                    key: Some(key.clone()),
+                    line,
+                }),
+                None if self.held_bytes + line.len() <= HELD_MAX_BYTES => {
+                    self.held_bytes += line.len();
+                    self.held.push(RawLine {
+                        origin,
+                        key: None,
+                        line,
+                    });
+                }
+                None => out.push(dropped_line(&origin)),
+            }
+        }
+        out
+    }
+
+    /// The file was replaced or truncated: lines held for the old one go, and the writer gets
+    /// the reset signal (an empty line at offset 0) for the known session.
+    fn sink_reset(&mut self, path: &Path) -> Vec<RawLine> {
+        let mut out: Vec<RawLine> = self
+            .held
+            .drain(..)
+            .map(|l| dropped_line(&l.origin))
+            .collect();
+        self.held_bytes = 0;
+        if let Some(key) = &self.known {
+            out.push(RawLine {
+                origin: Origin::Observe {
+                    tool: S::TOOL,
+                    source: path.to_path_buf(),
+                    identity: self.tailer.identity(),
+                    offset: 0,
+                    end: 0,
+                },
+                key: Some(key.clone()),
+                line: Vec::new(),
+            });
+        }
+        out
+    }
+
     /// Re-read whenever its bytes change: `finished: true` there is the subagent's Done signal.
     fn meta_events(&mut self) -> Vec<Event> {
         if !self.announced {
@@ -311,6 +444,15 @@ impl<S: SessionSource> Tracked<S> {
     }
 }
 
+/// A line the writer only counts: no key and no text.
+fn dropped_line(origin: &Origin) -> RawLine {
+    RawLine {
+        origin: origin.clone(),
+        key: None,
+        line: Vec::new(),
+    }
+}
+
 fn fallback_ts(path: &Path) -> Ts {
     let mtime = fs::metadata(path).and_then(|m| m.modified());
     Ts::from(mtime.unwrap_or_else(|_| SystemTime::now()))
@@ -325,11 +467,13 @@ struct Observer<S: SessionSource> {
     // Ordered by path, so a main transcript drains before its own `<sid>/subagents/` files.
     files: BTreeMap<PathBuf, Tracked<S>>,
     repos: RepoResolver,
+    sink: Option<ConvSink>,
 }
 
 impl<S: SessionSource> Observer<S> {
     async fn run(
         opts: ObserveOptions,
+        sink: Option<ConvSink>,
         tx: mpsc::Sender<Event>,
         mut rx: mpsc::Receiver<AdapterCommand>,
     ) -> anyhow::Result<()> {
@@ -338,6 +482,7 @@ impl<S: SessionSource> Observer<S> {
             tx,
             files: BTreeMap::new(),
             repos: RepoResolver::new(),
+            sink,
         };
         let caught_up = match obs.sweep().await {
             Ok(()) => obs.emit(vec![Event::CatchUpDone { tool: S::TOOL }]).await,
@@ -433,16 +578,30 @@ impl<S: SessionSource> Observer<S> {
             let Some(t) = self.files.get_mut(path) else {
                 return Ok(());
             };
-            let mut events = match t.tailer.read_new() {
+            let (mut events, out) = match t.tailer.read_new() {
                 Ok(TailRead::Lines(lines)) if lines.is_empty() => break,
-                Ok(TailRead::Lines(lines)) => t.feed(&lines),
-                Ok(TailRead::Reset) => t.reset(),
+                Ok(TailRead::Lines(lines)) => {
+                    let events = t.feed(&lines);
+                    let out = match self.sink.is_some() {
+                        true => t.sink_lines(path, lines),
+                        false => Vec::new(),
+                    };
+                    (events, out)
+                }
+                Ok(TailRead::Reset) => {
+                    let out = match self.sink.is_some() {
+                        true => t.sink_reset(path),
+                        false => Vec::new(),
+                    };
+                    (t.reset(), out)
+                }
                 Ok(TailRead::Gone) => return self.untrack(path).await,
                 // Unreadable for now (permissions, a racing rename); the next poll retries.
                 Err(_) => break,
             };
             self.repos.fill(&mut events);
             self.emit(events).await?;
+            self.feed_sink(out).await;
         }
         let events = self
             .files
@@ -452,8 +611,28 @@ impl<S: SessionSource> Observer<S> {
         self.emit(events).await
     }
 
+    /// Awaits room, as `emit` does: the writer always drains, even when it has stopped
+    /// saving. A gone writer only turns the feed off; observing goes on.
+    async fn feed_sink(&mut self, lines: Vec<RawLine>) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        for l in lines {
+            if sink.send(l).await.is_err() {
+                self.sink = None;
+                return;
+            }
+        }
+    }
+
     async fn untrack(&mut self, path: &Path) -> Result<(), Closed> {
-        let Some(key) = self.files.remove(path).and_then(|t| t.known) else {
+        let tracked = self.files.remove(path);
+        if let Some(t) = &tracked {
+            // Never keyed: the writer only counts them as dropped.
+            let dropped = t.held.iter().map(|l| dropped_line(&l.origin)).collect();
+            self.feed_sink(dropped).await;
+        }
+        let Some(key) = tracked.and_then(|t| t.known) else {
             return Ok(());
         };
         // Another tracked file may name the same session; while it lives, so does the train.

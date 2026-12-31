@@ -182,6 +182,12 @@ remove_worktrees = false         # true: remove a Done, signed-off station's wor
 
 [review]
 max_diff = "2MiB"                # a review keeps this much of a stop's diff (B, KiB, MiB, GiB); the rest is cut with a note
+
+[conversations]
+save = true                      # false: save no conversations (files already saved stay until retention)
+keep_days = 90                   # delete files not written for this many days (at least 1)
+max_total = "2GiB"               # then delete the oldest whole files until the folder is this size
+redact = true                    # mask common secret shapes before saving; one-way
 ```
 
 `[direct]` and a `direct` mode are rejected until Direct mode lands in M4. There is no key for any permission-bypass flag.
@@ -204,6 +210,21 @@ If there is nothing to show, the review says why instead of loading forever: "No
 
 The tab keys, `[V] View review`, the modal's title and its notes and empty-state texts (including the two above) are proposals for the owner to confirm.
 
+## Saved conversations and the train view
+
+pelhaim saves, on this Mac only, every conversation it sees or runs: the trains it launches (their CLI stream as received and the messages you send them), the planner, the Claude Code and Codex sessions it observes (what observe reads from now on, not older transcripts), and the console chat, whose last 500 rows come back in the reply log after a restart under `— earlier session —`. Files live in `<data_dir>/conversations/<project>/<session>.jsonl` (sessions with no line yet in `_unsorted`, the console in `_pelhaim`, one file per month), the folder `0700` and each file `0600`; saving stops with a Failure if either is opened up to others or a symlink appears, until `[R] Retry`. `[conversations]` sets it: `save` (on), `keep_days = 90` and `max_total = "2GiB"` (oldest whole files deleted first, at start-up and hourly), and `redact` (on).
+
+Redaction masks common secret shapes as `[redacted:<kind>]` before anything is written: Anthropic, OpenAI, GitHub, AWS and Slack keys, private key blocks, and assignments whose key ends in `_KEY`, `_TOKEN`, `_SECRET` or contains `PASSWORD`: `KEY=value`, `KEY: value`, `export KEY=value` and JSON `"KEY": "value"` pairs, at the start of a line or after whitespace, a shell separator (`;`, `&&`, `||`, `|`) or an opening quote or brace (mid-line, an unquoted key must be upper case, so code such as `let api_key = load()` is left). It cannot catch a password typed as prose, a JWT, a database URL with a password, or a key split across messages. The same masking runs over stop reviews (the ones saved before this version too, once), the schema 5 upgrade backup, and new decision, answer and alert text before it is saved or written to `DECISION-LOG.md`; decisions and log entries written before this version are not rewritten. Masking is one-way. Backups such as Time Machine copy the folder.
+
+Double-click a train (or `Enter` with its inset open, or `[V] Train view` in the inset) to open its train view, full screen:
+
+- **progress**: the line's stops with their start and close times and `ARR`, the agent's checklist (`□` to do, `▸` doing, `✓` done) and its current tool call; click a stop to review it.
+- **conversation**: newest at the bottom; your messages and the agent's text in full, each tool call on one line, tool output folded until you open it (`Enter` or a click on the selected row; `F` opens or folds all). At most the last 4 MiB of a file is read; older rows show as `+N earlier (not loaded)`.
+- **decisions**: this train's decisions, newest first, and its open alerts (click one to answer it).
+- **talk**: message (`M`), redirect (`D`) or stop (`S`) the train, as from the board, with its queued messages and `[x]` to cancel one. A session pelhaim did not start says "answer in its own terminal".
+
+`[Forget]` deletes the train's saved conversation and never saves that session again (as `pelhaim forget --session`). While the view is open, another train waiting on you shows in a strip under the title (`Tab` goes to it) instead of a popup; Mac notifications are unchanged. The palette's **Saved conversations…** opens a past session's conversation, read-only. The view's layout, labels and keys are proposals for the owner to confirm.
+
 ## Install and run
 
 You need Rust; the exact toolchain is pinned in `rust-toolchain.toml` and `rustup` installs it on first build.
@@ -215,12 +236,19 @@ cargo run --release -p pelhaim -- plan --project <slug> "goal"
 cargo run --release -p pelhaim -- launch --project <slug> [--tool codex] [--estimate 2h] "prompt"
 cargo run --release -p pelhaim -- doctor      # CLI versions and launch flags, Codex resume keys, gh auth, project repos, config, data dir, log, keep-awake, GPU
 cargo run --release -p pelhaim -- decisions   # logged decisions, newest first; --open lists open ones
+cargo run --release -p pelhaim -- forget --session <key> | --project <slug> | --before <YYYY-MM-DD> | --all [--dry-run]
 cargo run --release -p pelhaim -- --headless --dump-scene out.json   # catch up once, write the scene, exit
 ```
 
 Data lives in `~/.local/share/pelhaim/` (override `PELHAIM_DATA_DIR`): `pelhaim.db` and `logs/pelhaim.log`, and for launch `worktrees/`, `plans/` (plan files for editing), `launch/` (each train's MCP config and schema file) and `terminal/` (take-over and editor scripts).
 
-This build stores plans, stations, pushed branch heads and station reviews at database schema 5. Its first run backs up the database (`pelhaim.db.schema4.bak`, or the next free name) and migrates it; an older pelhaim (schema 4 or earlier), such as a previously installed app, then refuses to open it.
+This build stores plans, stations, pushed branch heads, station reviews and the index of saved conversations at database schema 6. Its first run backs up the database (`pelhaim.db.schema5.bak`, or the next free name) and migrates it; an older pelhaim (schema 5 or earlier), such as a previously installed app, then refuses to open it. With `[conversations] redact` on (the default), the stop reviews in that backup are masked right after the upgrade, as the ones in `pelhaim.db` are, so it stays a usable backup without the keys it held.
+
+### Forgetting saved conversations
+
+`pelhaim forget` deletes saved conversations: one session (`--session claude:<id>`), a project's (`--project <slug>`), every file last written before a date (`--before 2026-12-01`, local midnight), or all of them (`--all`, which includes the console's monthly files). Give exactly one. It deletes the files and their index rows, prints one line per file, and marks each session as forgotten, so it is never saved again, even while it goes on running or from a copy pelhaim reads again later. A `--session` with nothing saved yet is marked too (`<key>: nothing saved; it will not be saved from now on`). The mark is written before the file is deleted, so a delete that fails still leaves the session unsaved. The console is not marked: new console rows are saved into a fresh file. `--dry-run` prints the same and deletes nothing. It refuses while the board runs (quit pelhaim first, or use `[Forget]` in the train view); on a database this build has never opened, there is nothing saved and it changes nothing.
+
+It does not delete the stop reviews and decisions pelhaim keeps in `pelhaim.db`, the entries in `DECISION-LOG.md`, the `pelhaim.db` upgrade backups, Time Machine or other backup copies, or the session files Claude Code and Codex keep in `~/.claude` and `~/.codex`.
 
 Run the tests with `cargo test --workspace`.
 
@@ -242,7 +270,8 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | Input | Action |
 |---|---|
 | Click a tag | Select the train; its status shows in the console strip. |
-| Double-click a tag, or `Enter` | Open the zoom inset on that train. |
+| Double-click a tag | Open the train view on that train. |
+| `Enter` | Open the zoom inset on the selected train; `Enter` again, or `V` in the inset, opens the train view. |
 | Click a yellow tag | Open its alert. |
 | `Tab` / `Shift-Tab` | Cycle trains with open alerts, oldest first. |
 | `J` / `K` | Next / previous train. |
@@ -261,11 +290,18 @@ The icon is the front of a metro car with pelhaim's own LED route sign on its fo
 | `[` / `]` in a review | Previous / next reviewable stop on the line. |
 | `1` / `R` in a review | While the stop awaits sign-off: sign off, or reject with a note typed in the console. |
 | `V` in a sign-off popup | Open the stop's review (`[V] View review`, proposal). |
+| `←` / `→` in the train view | Move between progress, conversation and decisions (proposal, as all train view keys). |
+| `↑` / `↓`, `Enter` in the train view | Select a row (a stop, a conversation row, a decision or alert); open it. |
+| `PgUp` / `PgDn`, `End` in the train view | Scroll the conversation; back to the newest. |
+| `M` or `T` / `D` / `S` in the train view | Talk to the train: message, redirect, stop. While talking every key types; `Esc` leaves the field with its text kept. |
+| `F` in the train view | Open or fold every row. |
+| `Tab` in the train view | Go to the other train that waits on you. |
+| `Esc` in the train view | Close the topmost thing (palette, popup, review, the forget question, an opened row, the talk field), then the view, back to the board as it was. |
 
 ## Guarantees
 
 - **Read-only observe.** pelhaim only opens session files under `~/.claude` and `~/.codex` for reading. It never writes, renames, creates or deletes anything there, and never types into or signals a session it did not start. You answer observed sessions' questions in their own terminal.
-- **Privacy.** No transcript text is logged, and none is copied to disk except review records: the database holds your assignments, dismissals, decisions, approved plans with their stations, and, for each stop pelhaim launched, its review (the agent's completion summary and notes, the diff, commit subjects and commit author names of its branch, and its check output tails). Those copy code and agent text into `pelhaim.db` (0600, in a 0700 folder), which a backup such as Time Machine includes. The log holds ids, counts and states. There is no telemetry. pelhaim itself reaches the network only through `git push` and `gh pr create` after you approve a pull request, and through doctor's `gh auth status` and `codex doctor`; the agents it launches reach their own services, as they do when you run them.
+- **Privacy.** pelhaim saves the conversations it sees and runs, on this Mac only, under `<data_dir>/conversations/<project>/<session>.jsonl` (`~/.local/share/pelhaim` or `PELHAIM_DATA_DIR`): the trains it launches (their CLI stream and your messages), the Claude Code and Codex sessions it observes (what observe reads from now on, not older transcripts), the planner, and the console chat. The folder is created `0700` and each file `0600`; if pelhaim finds the folder, a project folder or a file readable by others, or a symlink in it, it stops saving and raises a Failure that names the fix (`[R] Retry` once fixed). Files are kept `[conversations] keep_days = 90` days and `max_total = "2GiB"` in all, oldest whole files deleted first, at start-up and hourly; `save = false` stops saving (files already saved stay until retention deletes them). Before anything is written, common secret shapes are masked as `[redacted:<kind>]` (Anthropic, OpenAI, GitHub, AWS and Slack keys, private key blocks, and `KEY=value`, `export KEY=value` and JSON `"KEY": "value"` assignments, also mid-line, whose key ends in `_KEY`, `_TOKEN`, `_SECRET` or contains `PASSWORD`); `redact = false` turns this off. Masking is one-way: turning it off later does not bring masked text back. It catches those shapes only: a password typed as prose, a JWT, a database URL with a password, or a key split across messages is saved as it is. Backups such as Time Machine copy this folder, as they do `~/.claude` and `~/.codex`. Besides conversations, the database holds your assignments, dismissals, decisions, approved plans with their stations, and, for each stop pelhaim launched, its review (the agent's completion summary and notes, the diff, commit subjects and commit author names of its branch, and its check output tails). Those copy code and agent text into `pelhaim.db` (0600, in a 0700 folder), which a backup such as Time Machine includes. The log holds ids, counts and states. There is no telemetry. pelhaim itself reaches the network only through `git push` and `gh pr create` after you approve a pull request, and through doctor's `gh auth status` and `codex doctor`; the agents it launches reach their own services, as they do when you run them.
 - **No permission bypass.** pelhaim never passes `--dangerously-skip-permissions`, `bypassPermissions` or `--dangerously-bypass-approvals-and-sandbox`, and has no config key for them.
 - **Claude auto mode is an accepted risk** (owner decision 2026-11-24, spec §10.1 R17). Launched Claude agents run with `--permission-mode auto` by default. Auto mode does **not** ask before network reads (for example `curl` of a web page), writes outside the agent's worktree, or `git remote add`. So for Claude, `network = "ask"` and `outside_worktree = "ask"` are **not enforced**: those actions happen without an alert. `git push`, `git merge`, `gh pr …` (which includes `gh pr merge`) and `gh api` stay hard-denied to the agent, and pelhaim pushes and opens pull requests only after you approve the alert. Codex agents run in Codex's workspace-write sandbox, which keeps network off unless `network = "allow"`. `pelhaim doctor` prints this note on every run.
 - **Decision log.** In observe mode `DECISION-LOG.md` is written only when you click `[Log decision]`, by inserting one entry (atomic rename, previous version kept as `DECISION-LOG.md.pelhaim-bak`). In launch mode the decisions pelhaim records itself (plan approvals, answered questions, sign-offs, pull-request approvals, parked defaults, and your confirmation or override of a parked default, as a new dated entry that leaves the parked one as it was) are also inserted as soon as they are recorded, the same way, with no click (owner decision 2026-12-20), unless `[decision_log].write = "off"`.

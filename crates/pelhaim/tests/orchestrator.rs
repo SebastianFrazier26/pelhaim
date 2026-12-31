@@ -634,6 +634,7 @@ fn job_without_a_handle_fails_cleanly() {
         Job::Send {
             train,
             text: "hello".into(),
+            redirect: false,
         },
         Job::TakeOver {
             train,
@@ -861,6 +862,7 @@ fn stop_reports_stopped_alive_without_exit() {
     o.run(Job::Send {
         train: TrainId(1),
         text: "Go on.".into(),
+        redirect: false,
     });
     let after = until(&rt, &mut rx, is_turn_ended);
     assert!(!after.iter().any(is_exit_or_stop), "{after:?}");
@@ -1935,4 +1937,279 @@ fn capture_reply_echoes_seq() {
         } => assert_eq!((attempt, capture_seq), (3, 7)),
         other => panic!("{other:?}"),
     }
+}
+
+// M3c Task 6: trains', the planner's and the owner's lines reach the conversation store.
+
+/// Made up; matches the AWS key shape only.
+const FAKE_AWS: &str = "AKIAFAKEFAKEFAKEFAKE";
+
+struct Saving {
+    handle: pelhaim::conversations::ConvHandle,
+    root: PathBuf,
+    db: PathBuf,
+}
+
+impl Saving {
+    fn flush(&self) {
+        self.handle.flush_blocking();
+    }
+
+    fn file(&self, project: &str, key: &SessionKey) -> PathBuf {
+        let name = pelhaim_core::conversation::key_file_name(key).unwrap();
+        self.root.join(project).join(name)
+    }
+
+    fn records(&self, project: &str, key: &SessionKey) -> Vec<pelhaim_core::conversation::Record> {
+        std::fs::read_to_string(self.file(project, key))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+impl Rig {
+    /// The orchestrator feeding a real conversation writer under the rig's data dir.
+    fn saving_orchestrator(
+        &self,
+        rt: &tokio::runtime::Runtime,
+    ) -> (Orchestrator, mpsc::Receiver<Input>, Saving) {
+        use pelhaim::conversations::{
+            ConvHandle, ConvInit, IndexSink, WriterCfg, apply_ops, command_channel, line_channel,
+        };
+        std::fs::create_dir_all(&self.data).unwrap();
+        let db = self.data.join("pelhaim.db");
+        let mut store = pelhaim_store::Store::open(&db).unwrap();
+        let init = ConvInit::load(&store).unwrap();
+        let index: IndexSink = Box::new(move |ops| apply_ops(&mut store, &ops).unwrap());
+        let root = self.data.join("conversations");
+        let cfg = WriterCfg {
+            root: root.clone(),
+            homes: vec![
+                self.root().join("claude-home"),
+                self.root().join("codex-home"),
+            ],
+            save: true,
+            redact: true,
+            keep_days: 90,
+            max_total: 2 << 30,
+            local_offset: chrono::FixedOffset::east_opt(0).unwrap(),
+            now: std::sync::Arc::new(chrono::Utc::now),
+        };
+        let (cmds, lines) = (command_channel(), line_channel());
+        let feed = pelhaim::orchestrator::ConvFeed {
+            sink: lines.0.clone(),
+            cmds: cmds.0.clone(),
+        };
+        let (ev, _ev_rx) = mpsc::channel(16);
+        let handle = ConvHandle::spawn_with(cfg, init, index, ev, None, cmds, lines);
+        let (mut o, rx) = self.orchestrator(rt);
+        o.set_conversations(feed);
+        (o, rx, Saving { handle, root, db })
+    }
+}
+
+fn claude_key(rig: &Rig, n: usize) -> SessionKey {
+    let argv = rig.log("argv-claude.log");
+    let args: Vec<String> = serde_json::from_value(argv[n]["argv"].clone()).unwrap();
+    let flag = ["--session-id", "--resume"]
+        .iter()
+        .find_map(|f| args.iter().position(|a| a == f))
+        .unwrap();
+    SessionKey::claude(&args[flag + 1])
+}
+
+fn src_kind(r: &pelhaim_core::conversation::Record) -> String {
+    serde_json::to_value(&r.src).unwrap()["kind"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn launched_stream_saved() {
+    let rig = Rig::new();
+    let stream = [init("x"), text("working"), result("done")];
+    rig.script(
+        SCRIPT,
+        json!([{"emit": stream[0]}, {"emit": stream[1]}, {"emit": stream[2]}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx, saving) = rig.saving_orchestrator(&rt);
+    let sp = spec(&rig, 1, Tool::Claude);
+    o.run(Job::Launch(sp.clone()));
+    until(&rt, &mut rx, is_turn_ended);
+    saving.flush();
+    let key = claude_key(&rig, 0);
+    let recs = saving.records("proj", &key);
+    assert_eq!(src_kind(&recs[0]), "owner");
+    assert_eq!(recs[0].rec["how"], "first_prompt");
+    assert_eq!(recs[0].rec["to"], "041");
+    assert_eq!(recs[0].rec["text"], pelhaim::prompts::train_prompt(&sp));
+    let launched: Vec<&Value> = recs
+        .iter()
+        .filter(|r| src_kind(r) == "launch")
+        .map(|r| &r.rec)
+        .collect();
+    assert_eq!(launched, stream.iter().collect::<Vec<_>>());
+    drop(o);
+}
+
+#[test]
+fn owner_message_saved_before_send() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([
+            {"emit": init("x")},
+            {"emit": result("first")},
+            {"await_stdin": "user"},
+            {"emit": text("got it")},
+            {"emit": result("second")},
+        ]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx, saving) = rig.saving_orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(&rt, &mut rx, is_turn_ended);
+    o.run(Job::Send {
+        train: TrainId(1),
+        text: "do this instead".into(),
+        redirect: true,
+    });
+    until(&rt, &mut rx, is_turn_ended);
+    saving.flush();
+    let recs = saving.records("proj", &claude_key(&rig, 0));
+    let owner = recs
+        .iter()
+        .position(|r| src_kind(r) == "owner" && r.rec["text"] == "do this instead")
+        .expect("the redirect is saved");
+    assert_eq!(recs[owner].rec["how"], "redirect");
+    let reply = recs
+        .iter()
+        .position(|r| r.rec == text("got it"))
+        .expect("the reply is saved");
+    assert!(owner < reply, "saved before it was sent");
+    drop(o);
+}
+
+#[test]
+fn stdin_prompt_redacted() {
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([{"emit": init("x")}, {"emit": result("done")}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx, saving) = rig.saving_orchestrator(&rt);
+    let mut sp = spec(&rig, 1, Tool::Claude);
+    sp.step.detail = format!("Use the key {FAKE_AWS} for the bucket.");
+    o.run(Job::Launch(sp));
+    until(&rt, &mut rx, is_turn_ended);
+    saving.flush();
+    let path = saving.file("proj", &claude_key(&rig, 0));
+    let bytes = std::fs::read_to_string(path).unwrap();
+    assert!(!bytes.contains(FAKE_AWS));
+    assert!(bytes.contains("[redacted:aws]"));
+    // The train itself got the real prompt: only the saved copy is masked.
+    let stdin = std::fs::read_to_string(rig.fake.join("stdin-claude.log")).unwrap();
+    assert!(stdin.contains(FAKE_AWS));
+    drop(o);
+}
+
+#[test]
+fn planner_conversation_saved_under_project() {
+    let rig = Rig::new();
+    planner_script(
+        &rig,
+        json!({"steps": [wire_step("a", "Add the sub function")]}),
+    );
+    let rt = runtime();
+    let (mut o, mut rx, saving) = rig.saving_orchestrator(&rt);
+    o.run(plan_job(1));
+    let OrchEvent::PlannerStarted { key, .. } = next(&rt, &mut rx) else {
+        panic!("PlannerStarted first");
+    };
+    assert!(matches!(next(&rt, &mut rx), OrchEvent::PlanDrafted { .. }));
+    saving.flush();
+    let recs = saving.records("proj", &key);
+    assert!(recs.iter().all(|r| src_kind(r) == "planner"), "{recs:?}");
+    let prompt = recs[0].rec["message"]["content"].as_str().unwrap();
+    assert!(prompt.contains("# proj notes"));
+    assert_eq!(recs[1].rec["type"], "result");
+    let index = pelhaim_store::Store::open(&saving.db)
+        .unwrap()
+        .conversations()
+        .unwrap();
+    let row = index.iter().find(|c| c.key == key).unwrap();
+    assert_eq!(row.kind, pelhaim_core::conversation::ConvKind::Planner);
+    assert_eq!(row.project, "proj");
+    drop(o);
+}
+
+#[test]
+fn launched_key_suppresses_observe_copy() {
+    use pelhaim_adapters::conv::{Origin, RawLine};
+    let rig = Rig::new();
+    rig.script(
+        SCRIPT,
+        json!([{"emit": init("x")}, {"emit": result("done")}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx, saving) = rig.saving_orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 1, Tool::Claude)));
+    until(&rt, &mut rx, is_turn_ended);
+    let key = claude_key(&rig, 0);
+    let observed = r#"{"type":"user","message":{"role":"user","content":"from the transcript"}}"#;
+    saving
+        .handle
+        .sink()
+        .blocking_send(RawLine {
+            origin: Origin::Observe {
+                tool: Tool::Claude,
+                source: rig.root().join("claude-home/projects/-w/x.jsonl"),
+                identity: Some((1, 2)),
+                offset: 0,
+                end: observed.len() as u64 + 1,
+            },
+            key: Some(key.clone()),
+            line: observed.as_bytes().to_vec(),
+        })
+        .unwrap();
+    saving.flush();
+    let recs = saving.records("proj", &key);
+    assert!(!recs.is_empty());
+    assert!(recs.iter().all(|r| src_kind(r) != "observe"), "{recs:?}");
+    drop(o);
+}
+
+#[test]
+fn codex_lines_before_thread_known_held() {
+    let rig = Rig::new();
+    let thread = "00000000-0000-4000-8000-0000000000c1";
+    let stream = [
+        json!({"type":"turn.started"}),
+        json!({"type":"thread.started","thread_id":thread}),
+        json!({"type":"turn.completed","usage":{}}),
+    ];
+    rig.script(
+        SCRIPT,
+        json!([{"emit": stream[0]}, {"emit": stream[1]}, {"emit": stream[2]}, {"exit": 0}]),
+    );
+    let rt = runtime();
+    let (mut o, mut rx, saving) = rig.saving_orchestrator(&rt);
+    o.run(Job::Launch(spec(&rig, 2, Tool::Codex)));
+    until(&rt, &mut rx, |e| matches!(e, OrchEvent::Exited { .. }));
+    saving.flush();
+    let recs = saving.records("proj", &SessionKey::codex(thread));
+    assert_eq!(src_kind(&recs[0]), "owner", "{recs:?}");
+    assert_eq!(recs[0].rec["how"], "first_prompt");
+    let launched: Vec<&Value> = recs
+        .iter()
+        .filter(|r| src_kind(r) == "launch")
+        .map(|r| &r.rec)
+        .collect();
+    assert_eq!(launched, stream.iter().collect::<Vec<_>>());
+    drop(o);
 }

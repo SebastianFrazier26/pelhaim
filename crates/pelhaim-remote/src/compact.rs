@@ -133,12 +133,14 @@ mod tests {
 
     use super::*;
 
-    const SENTINELS: [&str; 5] = [
+    const SENTINELS: [&str; 7] = [
         "SENTINEL_PROMPT",
         "SENTINEL_DESC",
         "SENTINEL_Q",
         "SENTINEL_CWD",
         "SENTINEL_TAIL",
+        "SENTINEL_CHECK",
+        "SENTINEL_TOOL",
     ];
 
     fn t(hms: &str) -> pelhaim_core::Ts {
@@ -191,6 +193,16 @@ mod tests {
             key: a1.clone(),
             tag: parse_tag("SENTINEL_DESC"),
         }));
+        e.apply(ev(Event::Checklist {
+            key: s1.clone(),
+            items: vec![pelhaim_core::conversation::ChecklistItem {
+                text: "SENTINEL_CHECK".into(),
+                state: pelhaim_core::conversation::ChecklistState::Active,
+            }],
+            at: t("14:24:30"),
+        }));
+        tool_open(&mut e, &a1, "toolu_t", "SENTINEL_TOOL", t("14:24:40"));
+        tool_close(&mut e, &a1, "toolu_t", t("14:24:45"));
         tool_open(&mut e, &s1, "toolu_q", "AskUserQuestion", t("14:25:00"));
         ask(
             &mut e,
@@ -210,11 +222,22 @@ mod tests {
         for s in &SENTINELS[..4] {
             assert!(full.contains(s), "fixture never set {s}");
         }
-        // `Train.tail` is `serde(skip)`, so it is checked on the struct.
+        // `Train.tail`, `checklist` and `current_tool` are `serde(skip)`, so they are checked
+        // on the struct.
         assert!(
             snap.trains
                 .values()
                 .any(|t| t.tail.iter().any(|l| l.contains("SENTINEL_TAIL")))
+        );
+        assert!(snap.trains.values().any(|t| {
+            t.checklist
+                .as_ref()
+                .is_some_and(|c| c.items.iter().any(|i| i.text == "SENTINEL_CHECK"))
+        }));
+        assert!(
+            snap.trains
+                .values()
+                .any(|t| t.current_tool.as_deref() == Some("SENTINEL_TOOL"))
         );
 
         let board = compact(&snap);

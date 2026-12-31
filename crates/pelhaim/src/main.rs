@@ -60,6 +60,10 @@ fn main() -> ExitCode {
     }
     let result = match cli.command {
         Some(Cmd::Decisions { open }) => run::decisions(&loaded, &env, open).map(|s| print!("{s}")),
+        Some(ref c @ Cmd::Forget { dry_run, .. }) => {
+            let sel = c.forget_selector().expect("clap requires one selector");
+            run::forget(&loaded, &env, &sel, dry_run).map(|s| print!("{s}"))
+        }
         Some(Cmd::Doctor | Cmd::McpStep { .. }) => unreachable!("handled above"),
         command => run::init_tracing(&env).and_then(|()| match &cli.dump_scene {
             Some(out) => run::dump_scene(&loaded, &env, out),

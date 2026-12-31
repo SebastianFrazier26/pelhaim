@@ -16,8 +16,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::conv::{ConvSink, Origin, RawLine, feed, strip_newline};
+use pelhaim_core::conversation::ConvKind;
+
 use super::{ClaudeLaunch, Grace, Inner, Sig, TrainHandle, parse_signal, send_signal};
-use crate::observe::{milestones, transcript_tail};
+use crate::observe::{checklist, milestones, transcript_tail};
 
 const STEP_COMPLETE: &str = "mcp__pelhaim__step_complete";
 const PARK_DECISION: &str = "mcp__pelhaim__park_decision";
@@ -272,6 +275,16 @@ impl ClaudeStreamParser {
                         name: name.to_string(),
                         at: now,
                     }));
+                    if name == "TodoWrite"
+                        && let Some(e) = checklist(
+                            &self.key,
+                            block.get("input").and_then(|i| i.get("todos")),
+                            "content",
+                            now,
+                        )
+                    {
+                        out.push(self.train_event(e));
+                    }
                     let input = block.get("input").and_then(Value::as_object);
                     if let Some(signal) = input.and_then(|i| self.tool_signal(name, i)) {
                         out.push(OrchEvent::Signal {
@@ -666,6 +679,7 @@ pub async fn spawn_claude(
     session_id: &str,
     prompt: &str,
     tx: mpsc::Sender<OrchEvent>,
+    sink: Option<ConvSink>,
 ) -> std::io::Result<TrainHandle> {
     let station = spec.step.id.as_str();
     let mcp = mcp_config_path(&l.mcp_dir, station)?;
@@ -708,6 +722,8 @@ pub async fn spawn_claude(
     let parser = ClaudeStreamParser::new(spec.train, key.clone(), station.to_string());
     tokio::spawn(supervise(Supervisor {
         train: spec.train,
+        project: spec.project.clone(),
+        sink,
         child,
         stdout,
         parser,
@@ -731,6 +747,8 @@ pub async fn spawn_claude(
 
 struct Supervisor {
     train: TrainId,
+    project: String,
+    sink: Option<ConvSink>,
     child: Child,
     stdout: ChildStdout,
     parser: ClaudeStreamParser,
@@ -768,6 +786,8 @@ fn go_dead(stop: &mut Stop, group: &GroupGuard) {
 async fn supervise(s: Supervisor) {
     let Supervisor {
         train,
+        project,
+        mut sink,
         mut child,
         stdout,
         mut parser,
@@ -798,6 +818,18 @@ async fn supervise(s: Supervisor) {
                 if !matches!(n, Ok(n) if n > 0) {
                     stdout_open = false;
                     continue;
+                }
+                if sink.is_some() {
+                    let raw = RawLine {
+                        origin: Origin::Launch {
+                            kind: ConvKind::Launched,
+                            train: Some(train),
+                            project: Some(project.clone()),
+                        },
+                        key: Some(parser.key.clone()),
+                        line: strip_newline(&buf),
+                    };
+                    feed(&mut sink, raw).await;
                 }
                 let (events, line) = parser.classify(&buf, now());
                 buf.clear();

@@ -7,14 +7,28 @@ use std::time::{Duration, SystemTime};
 
 use common::{Running, live_home, opts, repo_tree, run_once};
 use pelhaim_adapters::observe::{ObserveClaude, ObserveCodex, ObserveOptions};
-use pelhaim_adapters::{AdapterCommand, AdapterKind, Capabilities, SessionAdapter};
+use pelhaim_adapters::{
+    AdapterCommand, AdapterKind, Capabilities, ConvSink, RawLine, SessionAdapter,
+};
 use pelhaim_core::{Event, RepoRef, SessionKey, Tool};
 use sha2::{Digest, Sha256};
 
-type Fingerprint = BTreeMap<PathBuf, (u64, SystemTime, Vec<u8>)>;
+type Fingerprint = BTreeMap<PathBuf, (u64, SystemTime, u32, Vec<u8>)>;
 
-/// Every entry under `root`, directories included, so a created file or directory shows up.
-fn fingerprint(root: &Path) -> (Fingerprint, Vec<PathBuf>) {
+#[cfg(unix)]
+fn mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn mode(meta: &fs::Metadata) -> u32 {
+    u32::from(meta.permissions().readonly())
+}
+
+/// Every entry under `root`, directories included, so a created file or directory shows up;
+/// with modes, so a changed permission does too.
+fn fingerprint(root: &Path) -> (Fingerprint, Vec<(PathBuf, u32)>) {
     let mut files = BTreeMap::new();
     let mut dirs = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -24,11 +38,14 @@ fn fingerprint(root: &Path) -> (Fingerprint, Vec<PathBuf>) {
             let rel = path.strip_prefix(root).unwrap().to_path_buf();
             let meta = fs::symlink_metadata(&path).unwrap();
             if meta.is_dir() {
-                dirs.push(rel);
+                dirs.push((rel, mode(&meta)));
                 stack.push(path);
             } else {
                 let hash = Sha256::digest(fs::read(&path).unwrap()).to_vec();
-                files.insert(rel, (meta.len(), meta.modified().unwrap(), hash));
+                files.insert(
+                    rel,
+                    (meta.len(), meta.modified().unwrap(), mode(&meta), hash),
+                );
             }
         }
     }
@@ -44,6 +61,40 @@ fn discovered(events: &[Event], key: &SessionKey) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn observe_adapters_never_modify_fixture_home() {
+    never_modify(false).await;
+}
+
+/// The same with the conversation feed on: the sink is a channel, drained here, and the
+/// homes stay byte, time and mode identical.
+#[tokio::test(flavor = "multi_thread")]
+async fn observe_adapters_with_sink_never_modify_fixture_home() {
+    never_modify(true).await;
+}
+
+fn claude_adapter(o: ObserveOptions, sink: Option<&ConvSink>) -> Box<dyn SessionAdapter> {
+    match sink {
+        Some(s) => Box::new(ObserveClaude::with_sink(o, s.clone())),
+        None => Box::new(ObserveClaude::new(o)),
+    }
+}
+
+fn codex_adapter(o: ObserveOptions, sink: Option<&ConvSink>) -> Box<dyn SessionAdapter> {
+    match sink {
+        Some(s) => Box::new(ObserveCodex::with_sink(o, s.clone())),
+        None => Box::new(ObserveCodex::new(o)),
+    }
+}
+
+async fn never_modify(with_sink: bool) {
+    let (sink, mut lines) = tokio::sync::mpsc::channel::<RawLine>(16);
+    let drained = tokio::spawn(async move {
+        let mut n = 0usize;
+        while lines.recv().await.is_some() {
+            n += 1;
+        }
+        n
+    });
+    let sink = with_sink.then_some(sink);
     let claude = live_home("claude");
     let codex = live_home("codex");
     let before = (fingerprint(claude.path()), fingerprint(codex.path()));
@@ -53,8 +104,8 @@ async fn observe_adapters_never_modify_fixture_home() {
         once: true,
         ..opts(home)
     };
-    let c = run_once(Box::new(ObserveClaude::new(once(claude.path())))).await;
-    let x = run_once(Box::new(ObserveCodex::new(once(codex.path())))).await;
+    let c = run_once(claude_adapter(once(claude.path()), sink.as_ref())).await;
+    let x = run_once(codex_adapter(once(codex.path()), sink.as_ref())).await;
     // Proof the adapters really read the homes, so an unchanged home means something.
     assert!(discovered(&c, &SessionKey::claude("S1")));
     assert!(discovered(&c, &SessionKey::claude_sub("S1", "a1")));
@@ -72,8 +123,8 @@ async fn observe_adapters_never_modify_fixture_home() {
         sweep: Duration::from_millis(400),
         ..opts(home)
     };
-    let mut rc = Running::start(Box::new(ObserveClaude::new(live(claude.path()))), 64);
-    let mut rx = Running::start(Box::new(ObserveCodex::new(live(codex.path()))), 64);
+    let mut rc = Running::start(claude_adapter(live(claude.path()), sink.as_ref()), 64);
+    let mut rx = Running::start(codex_adapter(live(codex.path()), sink.as_ref()), 64);
     rc.caught_up().await;
     rx.caught_up().await;
     rc.commands.send(AdapterCommand::Refresh).await.unwrap();
@@ -97,6 +148,13 @@ async fn observe_adapters_never_modify_fixture_home() {
 
     let after = (fingerprint(claude.path()), fingerprint(codex.path()));
     assert_eq!(before, after, "observe mode changed a watched home");
+    drop(sink);
+    let n = drained.await.unwrap();
+    if with_sink {
+        assert!(n >= 30, "the sink saw the homes' lines: {n}");
+    } else {
+        assert_eq!(n, 0);
+    }
 }
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -123,6 +181,7 @@ fn observe_sources_contain_no_write_calls() {
     for must in [
         "lib.rs",
         "adapter.rs",
+        "conv.rs",
         "tail.rs",
         "watch.rs",
         "observe/mod.rs",

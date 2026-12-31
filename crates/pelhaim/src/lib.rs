@@ -2,6 +2,7 @@ pub mod backend;
 pub mod checks;
 pub mod cli;
 pub mod config;
+pub mod conversations;
 pub mod doctor;
 pub mod engine_task;
 pub mod env;

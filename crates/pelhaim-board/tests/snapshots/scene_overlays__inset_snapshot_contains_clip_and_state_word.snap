@@ -53,6 +53,12 @@ expression: "(cr, lines, hits)"
   ), "InsetAction(Close)"),
   (R(
     x: 911.72,
+    y: 627.0,
+    w: 132.0,
+    h: 16.5,
+  ), "InsetAction(TrainView)"),
+  (R(
+    x: 911.72,
     y: 642.0,
     w: 96.0,
     h: 16.5,

@@ -8,7 +8,7 @@ use pelhaim_core::{
 use serde_json::Value;
 
 use super::version::{CLAUDE_TESTED, is_untested};
-use super::{milestones, str_at, transcript_tail};
+use super::{checklist, milestones, str_at, transcript_tail};
 
 const LAUNCH_ACK: &str = "Async agent launched";
 
@@ -477,7 +477,9 @@ impl ClaudeFileParser {
             name: name.to_string(),
             at,
         });
-        if name == "AskUserQuestion" {
+        if name == "TodoWrite" {
+            out.extend(checklist(&self.key, input.get("todos"), "content", at));
+        } else if name == "AskUserQuestion" {
             self.questions.insert(id.to_string());
             out.push(Event::QuestionAsked {
                 key: self.key.clone(),

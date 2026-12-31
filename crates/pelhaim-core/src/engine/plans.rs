@@ -498,7 +498,25 @@ impl Engine {
                 train,
                 reason,
             } => self.job_failed(&what, train, &reason),
+            OrchEvent::ConversationsFailed { reason } => self.conversations_failed(reason),
+            OrchEvent::ConversationsResumed => {
+                let id = conversations_failure_id();
+                let open = self.alerts.iter().any(|a| a.id == id && a.is_open());
+                self.expire_where(|a| a.id == id);
+                open
+            }
         }
+    }
+
+    /// One Failure while it stays open: the writer reports once per stop, but a repeat must
+    /// not flood the tray either.
+    fn conversations_failed(&mut self, reason: String) -> bool {
+        let id = conversations_failure_id();
+        if self.alerts.iter().any(|a| a.id == id && a.is_open()) {
+            return false;
+        }
+        self.raise_failure(id, None, LineKey::Unsorted, reason, self.now);
+        true
     }
 
     fn is_draft(&self, plan: PlanId) -> bool {
@@ -718,6 +736,7 @@ impl Engine {
                     source_alert: Some(alert.clone()),
                     at,
                     plan_step: None,
+                    train: None,
                 };
                 let decision = self.record_decision(row);
                 if let Some(a) = self.alerts.iter_mut().find(|a| &a.id == alert) {
@@ -806,6 +825,7 @@ impl Engine {
             source_alert: None,
             at,
             plan_step: None,
+            train: None,
         });
     }
 
@@ -1654,6 +1674,8 @@ impl Engine {
                 cwd: None,
                 version_untested: false,
                 tail: Vec::new(),
+                checklist: None,
+                current_tool: None,
                 worktree: None,
                 projected_arrival: None,
             },
@@ -2025,4 +2047,8 @@ fn failure_id(station: Option<StationId>) -> AlertId {
         "station-failed:{}",
         station.map_or_else(String::new, |s| s.0.to_string())
     ))
+}
+
+fn conversations_failure_id() -> AlertId {
+    AlertId(crate::orch::CONVERSATIONS_ALERT.into())
 }

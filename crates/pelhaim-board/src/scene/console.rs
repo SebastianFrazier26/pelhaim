@@ -22,7 +22,18 @@ pub fn prompt(snap: &Snapshot, view: &ViewState) -> String {
             .map_or(slug.as_str(), |l| l.name.as_str());
         return format!("PLAN {name} ▸ ");
     }
-    let Some(c) = view.compose else {
+    // The train view's talk field: addressed to its train even before it is focused.
+    let viewed = view
+        .train_view
+        .as_ref()
+        .and_then(|tv| tv.train())
+        .and_then(|t| snap.trains.get(&t))
+        .filter(|t| super::inset::drives(t))
+        .map(|t| crate::input::Compose {
+            train: t.id,
+            redirect: false,
+        });
+    let Some(c) = view.compose.or(viewed) else {
         return PROMPT.into();
     };
     let n = snap

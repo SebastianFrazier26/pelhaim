@@ -195,3 +195,25 @@ fn line_longer_than_cap_is_returned_whole() {
 fn default_cap_is_four_mib() {
     assert_eq!(pelhaim_adapters::READ_CAP, 4 * 1024 * 1024);
 }
+
+#[test]
+fn tail_offsets_match_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let body = b"alpha\r\n\nbeta\ngam";
+    append(&path, body);
+    let mut t = Tailer::new(path.clone());
+    let got = lines(t.read_new().unwrap());
+    assert_eq!(got, vec![b"alpha".to_vec(), b"".to_vec(), b"beta".to_vec()]);
+    assert_eq!(t.offsets(), &[(0, 7), (7, 8), (8, 13)]);
+    for (line, (start, end)) in got.iter().zip(t.offsets()) {
+        let raw = &body[*start as usize..*end as usize];
+        assert!(raw.starts_with(line) && raw.ends_with(b"\n"));
+    }
+    append(&path, b"ma\n");
+    assert_eq!(lines(t.read_new().unwrap()), vec![b"gamma".to_vec()]);
+    assert_eq!(t.offsets(), &[(13, 19)]);
+    assert!(t.identity().is_some());
+    assert!(matches!(t.read_new().unwrap(), TailRead::Lines(l) if l.is_empty()));
+    assert!(t.offsets().is_empty());
+}

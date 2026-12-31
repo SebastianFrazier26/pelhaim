@@ -334,7 +334,7 @@ fn jk_next_prev_in_layout_order() {
 }
 
 #[test]
-fn click_yellow_tag_opens_alert_double_click_opens_inset() {
+fn click_yellow_tag_opens_alert_double_click_opens_train_view() {
     let mut snap = sample_board();
     let mut view = ViewState::default();
     click_hit(&mut view, &snap, Hit::Train(TrainId(2)), false);
@@ -359,18 +359,17 @@ fn click_yellow_tag_opens_alert_double_click_opens_inset() {
         "stalled is yellow too, and opens the stalled member's alert"
     );
 
+    // M3c answer 1(a): a double-click opens the train view now; `Enter` the inset.
     view.popup = None;
     click_hit(&mut view, &snap, Hit::Train(TrainId(2)), true);
     assert_eq!(
-        view.inset,
-        Some(InsetState {
-            train: TrainId(2),
-            opened_s: 5.0
-        })
+        view.train_view.as_ref().map(|tv| tv.target.clone()),
+        Some(pelhaim_core::conversation::ConvTarget::Train(TrainId(2)))
     );
-    assert!(view.popup.is_none());
+    assert!(view.inset.is_none() && view.popup.is_none());
+    pelhaim_board::close_train_view(&mut view);
 
-    // Enter with a selection and no popup opens the inset too.
+    // Enter with a selection and no popup opens the inset.
     view.inset = None;
     view.selected = Some(TrainId(3));
     key(&mut view, &snap, UiKey::Enter);
@@ -767,6 +766,7 @@ fn decisions_command_lists_up_to_ten() {
         written_to_md: true,
         project_name: None,
         plan_step: None,
+        session: None,
     };
     snap.decisions_recent = (0..12)
         .map(|i| pelhaim_core::Decision {
@@ -1915,4 +1915,26 @@ fn page_keys_scroll_a_long_popup_and_stop_at_the_end() {
     assert_eq!(view.popup.as_ref().unwrap().scroll, last);
     key(&mut view, &snap, UiKey::PageUp);
     assert_eq!(view.popup.as_ref().unwrap().scroll, last - 10);
+}
+
+/// M3c: the app hands each new reply-log row to the conversation store once, also after
+/// old rows were dropped past `LOG_KEEP`.
+#[test]
+fn log_since_returns_each_new_row_once() {
+    use pelhaim_board::input::LOG_KEEP;
+    use pelhaim_board::{CardRow, log_push, log_since};
+    let row = |i: usize| CardRow {
+        mark: Mark::Plain,
+        text: format!("row {i}"),
+    };
+    let mut view = ViewState::default();
+    log_push(&mut view, (0..3).map(row));
+    assert_eq!(log_since(&view, 0).len(), 3);
+    let seen = view.radio_log_pushed;
+    assert!(log_since(&view, seen).is_empty());
+    log_push(&mut view, (3..LOG_KEEP + 10).map(row));
+    let new = log_since(&view, seen);
+    assert_eq!(new.len(), LOG_KEEP);
+    assert_eq!(new.last().unwrap().text, format!("row {}", LOG_KEEP + 9));
+    assert_eq!(view.radio_log_pushed, (LOG_KEEP + 10) as u64);
 }

@@ -19,7 +19,9 @@ use tokio::time::{Instant, sleep_until, timeout};
 use super::{
     CodexLaunch, Grace, Inner, SIGNAL_SCHEMA, Sig, TrainHandle, parse_signal, send_signal,
 };
+use crate::conv::{ConvSink, Origin, RawLine, feed, strip_newline};
 use crate::observe::{milestones, transcript_tail};
+use pelhaim_core::conversation::ConvKind;
 
 const CONTINUE: &str = "Continue the step.";
 const SCHEMA_FILE: &str = "signal-schema.json";
@@ -471,6 +473,7 @@ pub async fn spawn_codex(
     spec: &LaunchSpec,
     prompt: &str,
     tx: mpsc::Sender<OrchEvent>,
+    sink: Option<ConvSink>,
 ) -> std::io::Result<TrainHandle> {
     let schema = l.schema_dir.join(SCHEMA_FILE);
     let (argv, thread) = match &spec.resume {
@@ -505,6 +508,8 @@ pub async fn spawn_codex(
     });
     tokio::spawn(supervise(Supervisor {
         train: spec.train,
+        project: spec.project.clone(),
+        sink,
         launch: CodexLaunch {
             bin: l.bin.clone(),
             schema_dir: l.schema_dir.clone(),
@@ -556,6 +561,8 @@ fn start(
 
 struct Supervisor {
     train: TrainId,
+    project: String,
+    sink: Option<ConvSink>,
     launch: CodexLaunch,
     schema: PathBuf,
     worktree: PathBuf,
@@ -631,6 +638,8 @@ impl Proc {
 async fn supervise(s: Supervisor) {
     let Supervisor {
         train,
+        project,
+        mut sink,
         launch,
         schema,
         worktree,
@@ -709,6 +718,25 @@ async fn supervise(s: Supervisor) {
                     continue;
                 }
                 let events = parser.feed(&buf, now());
+                if sink.is_some() {
+                    // `thread.started` itself names the key. Lines before it go keyless: the
+                    // writer holds them under the train until a keyed line arrives.
+                    let known = events.iter().find_map(|e| match e {
+                        OrchEvent::ThreadKnown { key, .. } => Some(key.clone()),
+                        _ => None,
+                    });
+                    let key = known.or_else(|| lock(&shared.thread).as_deref().map(SessionKey::codex));
+                    let raw = RawLine {
+                        origin: Origin::Launch {
+                            kind: ConvKind::Launched,
+                            train: Some(train),
+                            project: Some(project.clone()),
+                        },
+                        key,
+                        line: strip_newline(&buf),
+                    };
+                    feed(&mut sink, raw).await;
+                }
                 buf.clear();
                 for e in events {
                     if let OrchEvent::ThreadKnown { key, .. } = &e {

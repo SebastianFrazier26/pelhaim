@@ -1,3 +1,4 @@
+pub mod conversation;
 pub mod engine;
 pub mod event;
 pub mod ids;
@@ -6,6 +7,7 @@ pub mod model;
 pub mod number;
 pub mod orch;
 pub mod plan;
+pub mod redact;
 pub mod review;
 pub mod snapshot;
 pub mod tag;

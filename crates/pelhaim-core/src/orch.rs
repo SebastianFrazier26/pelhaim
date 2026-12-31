@@ -58,6 +58,9 @@ pub enum Job {
     Send {
         train: TrainId,
         text: String,
+        /// The owner's redirect rather than a plain message; only the saved conversation
+        /// records the difference.
+        redirect: bool,
     },
     ReplyPermission {
         train: TrainId,
@@ -121,6 +124,9 @@ pub enum Job {
         attempt: u32,
         capture_seq: u64,
     },
+    /// `[R] Retry` on the conversation writer's Failure: run by the engine task, which owns
+    /// the writer's command channel, never by the orchestrator.
+    RetryConversations,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
@@ -274,6 +280,11 @@ pub enum OrchEvent {
         train: Option<TrainId>,
         reason: String,
     },
+    /// The conversation writer stopped saving; it keeps draining and discarding.
+    ConversationsFailed {
+        reason: String,
+    },
+    ConversationsResumed,
 }
 
 /// A job whose failure `Command::RetryJob` can run again, named by its Failure alert's id
@@ -282,6 +293,7 @@ pub enum OrchEvent {
 pub enum RetryableJob {
     FillPrs { alert_key: String },
     VerifyRefs { station: StationId },
+    Conversations,
 }
 
 impl RetryableJob {
@@ -292,10 +304,14 @@ impl RetryableJob {
         AlertId(match self {
             RetryableJob::FillPrs { alert_key } => format!("{}{alert_key}", Self::FILL),
             RetryableJob::VerifyRefs { station } => format!("{}{}", Self::VERIFY, station.0),
+            RetryableJob::Conversations => CONVERSATIONS_ALERT.to_string(),
         })
     }
 
     pub fn from_alert(id: &AlertId) -> Option<RetryableJob> {
+        if id.0 == CONVERSATIONS_ALERT {
+            return Some(RetryableJob::Conversations);
+        }
         if let Some(key) = id.0.strip_prefix(Self::FILL) {
             return Some(RetryableJob::FillPrs {
                 alert_key: key.to_string(),
@@ -307,6 +323,9 @@ impl RetryableJob {
         })
     }
 }
+
+/// The id of the conversation writer's one Failure alert.
+pub const CONVERSATIONS_ALERT: &str = "conversations-failed";
 
 /// In every refusal the train push block produces (`pelhaim::train_env`).
 pub const PUSH_BLOCKED_MARK: &str = "pelhaim-push-blocked";
@@ -382,6 +401,7 @@ mod tests {
             RetryableJob::VerifyRefs {
                 station: StationId(7),
             },
+            RetryableJob::Conversations,
         ] {
             assert_eq!(RetryableJob::from_alert(&job.alert_id()), Some(job));
         }

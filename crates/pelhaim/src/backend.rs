@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use pelhaim_board::UiAction;
+use pelhaim_adapters::conv::{ConvSink, Origin as ConvOrigin, RawLine};
+use pelhaim_board::input::LOG_KEEP;
+use pelhaim_board::{CardRow, Mark, UiAction};
+use pelhaim_core::conversation::{ConvStatus, ConvTarget, SavedConversation};
+use pelhaim_core::redact::redact_review;
 use pelhaim_core::review::{
     LoadedReview, ReviewKey, ReviewMissing, ReviewStatus, StationReview, observed_window,
 };
@@ -13,6 +17,10 @@ use pelhaim_remote::RemoteApi;
 use tokio::sync::oneshot;
 
 use crate::config::Config;
+use crate::conversations::ConvCmd;
+use crate::conversations::live::Live;
+use crate::conversations::read::{ConsoleRow, console_history, console_record};
+use crate::conversations::window::{self, Conversations};
 use crate::engine_task::EngineHandle;
 use crate::env::{Env, expand_tilde};
 use crate::git::GitLimits;
@@ -31,7 +39,19 @@ pub struct Backend {
     rt: tokio::runtime::Handle,
     attention: Arc<crate::notify::Attention>,
     reviews: Arc<Reviews>,
+    console: Option<Console>,
+    conversations: Option<Arc<Conversations>>,
 }
+
+/// The reply log's side of the conversation store (M3c).
+struct Console {
+    sink: ConvSink,
+    root: PathBuf,
+    today: chrono::NaiveDate,
+}
+
+/// Proposal (plan Task 6): the row above the reply log's rows restored from earlier sessions.
+pub const EARLIER_SESSION: &str = "— earlier session —";
 
 /// What an observed lookup needs from the config, resolved once.
 pub struct ReviewSource {
@@ -40,6 +60,9 @@ pub struct ReviewSource {
     git_bin: PathBuf,
     limit: Duration,
     retry_after: Duration,
+    /// `[conversations] redact`: an observed review is masked before it is cached, as a
+    /// saved one is before it is saved.
+    redact: bool,
 }
 
 /// Review fix 2026-12-23: a lookup that failed for a reason that may pass (the engine's
@@ -61,6 +84,7 @@ impl ReviewSource {
             git_bin: git_bin(env),
             limit: GitLimits::default().other,
             retry_after: REVIEW_RETRY_AFTER,
+            redact: cfg.conversations.redact,
         }
     }
 }
@@ -215,7 +239,28 @@ impl Backend {
                 cache: Mutex::new(Cache::default()),
                 wake: Mutex::new(None),
             }),
+            console: None,
+            conversations: None,
         }
+    }
+
+    /// The train view's conversations: files under `root`, live appends from `live`, and
+    /// `[Forget]` through `cmds`.
+    pub fn with_conversations(
+        mut self,
+        root: PathBuf,
+        live: Option<Arc<Live>>,
+        cmds: Option<tokio::sync::mpsc::Sender<ConvCmd>>,
+    ) -> Self {
+        self.conversations = Some(Conversations::new(root, live, cmds));
+        self
+    }
+
+    /// Saves reply-log rows into the conversation store, and restores the newest
+    /// `LOG_KEEP` of the last two months' rows when the window opens. `today` is local.
+    pub fn with_console(mut self, sink: ConvSink, root: PathBuf, today: chrono::NaiveDate) -> Self {
+        self.console = Some(Console { sink, root, today });
+        self
     }
 
     /// Shared with the notifier, which posts unless the window is focused and visible.
@@ -235,6 +280,7 @@ async fn observed_review(
     station: StationId,
     stamp: ReviewStamp,
     src: Arc<Reviews>,
+    handle: EngineHandle,
 ) -> Outcome {
     let ReviewStamp::Observed {
         project,
@@ -267,37 +313,82 @@ async fn observed_review(
             return Outcome::Transient;
         }
     };
-    Outcome::Ready(Box::new(LoadedReview {
-        review: StationReview {
-            key: ReviewKey::Observed {
-                repo_dir: dir,
-                from,
-                to,
-                branch_scope: scope,
-            },
-            head: String::new(),
-            base: String::new(),
-            summary: String::new(),
-            notes: None,
-            started: st.started,
-            closed: st.closed,
-            estimate_secs: st.estimate_secs,
-            files: Vec::new(),
-            commits,
-            checks: Vec::new(),
-            truncated: false,
-            approximate: true,
-            uncommitted: None,
-            capture_seq: 0,
-            max_diff: None,
+    let mut review = StationReview {
+        key: ReviewKey::Observed {
+            repo_dir: dir,
+            from,
+            to,
+            branch_scope: scope,
         },
-        decisions: Vec::new(),
-    }))
+        head: String::new(),
+        base: String::new(),
+        summary: String::new(),
+        notes: None,
+        started: st.started,
+        closed: st.closed,
+        estimate_secs: st.estimate_secs,
+        files: Vec::new(),
+        commits,
+        checks: Vec::new(),
+        truncated: false,
+        approximate: true,
+        uncommitted: None,
+        capture_seq: 0,
+        max_diff: None,
+    };
+    if src.src.redact {
+        redact_review(&mut review);
+    }
+    // Spec §3: the Decisions tab of an observed stop lists the decisions made on its
+    // session's alerts.
+    let session = snap
+        .trains
+        .values()
+        .find(|t| t.track == st.track)
+        .map(|t| t.session.clone());
+    let decisions = match session {
+        Some(k) => window::decisions(&handle, Some(k), Vec::new()).await,
+        None => Vec::new(),
+    };
+    Outcome::Ready(Box::new(LoadedReview { review, decisions }))
 }
 
 impl UiBackend for Backend {
     fn snapshot(&self) -> Arc<Snapshot> {
         self.handle.snapshot()
+    }
+    fn console_history(&self) -> Vec<CardRow> {
+        let Some(c) = &self.console else {
+            return Vec::new();
+        };
+        let rows = console_history(&c.root, c.today, LOG_KEEP);
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        std::iter::once(CardRow {
+            mark: Mark::Plain,
+            text: EARLIER_SESSION.into(),
+        })
+        .chain(rows.iter().map(card_of))
+        .collect()
+    }
+    /// `try_send`: the UI thread never waits on the writer; a row that finds the queue full
+    /// is not saved.
+    fn save_console(&self, rows: &[CardRow]) {
+        let Some(c) = &self.console else {
+            return;
+        };
+        for r in rows {
+            let line = console_record(&console_row(r)).to_string().into_bytes();
+            let raw = RawLine {
+                origin: ConvOrigin::Console,
+                key: None,
+                line,
+            };
+            if c.sink.try_send(raw).is_err() {
+                tracing::warn!("reply-log row not saved: the conversation queue is full");
+            }
+        }
     }
     fn perform(&self, a: UiAction) {
         let at = chrono::Utc::now();
@@ -335,6 +426,7 @@ impl UiBackend for Backend {
                 Some(dir) => reveal(&dir),
                 None => tracing::debug!("reveal skipped: not an existing directory"),
             },
+            UiAction::Forget(who) => UiBackend::forget(self, who),
             UiAction::Redraw => {}
         }
     }
@@ -350,6 +442,9 @@ impl UiBackend for Backend {
     fn set_waker(&self, wake: Box<dyn Fn() + Send + Sync>) {
         let wake: Waker = Arc::from(wake);
         *lock(&self.reviews.wake) = Some(wake.clone());
+        if let Some(c) = &self.conversations {
+            c.set_waker(wake.clone());
+        }
         let mut rx = self.handle.watch();
         self.rt.spawn(async move {
             while rx.changed().await.is_ok() {
@@ -409,12 +504,40 @@ impl UiBackend for Backend {
                 });
             }
             ReviewStamp::Observed { .. } => {
+                let handle = self.handle.clone();
                 self.rt.spawn(async move {
                     let outcome =
-                        observed_review(snap, station, stamp.clone(), reviews.clone()).await;
+                        observed_review(snap, station, stamp.clone(), reviews.clone(), handle)
+                            .await;
                     reviews.finish(station, stamp, outcome);
                 });
             }
+        }
+    }
+
+    fn request_conversation(&self, who: ConvTarget) {
+        if let Some(c) = &self.conversations {
+            c.request(&self.rt, &self.handle, &self.handle.snapshot(), &who);
+        }
+    }
+
+    fn conversation(&self, who: ConvTarget) -> ConvStatus {
+        match &self.conversations {
+            Some(c) => c.status(&self.handle.snapshot(), &who),
+            None => ConvStatus::Missing,
+        }
+    }
+
+    fn forget(&self, who: ConvTarget) {
+        if let Some(c) = &self.conversations {
+            c.forget(&self.handle.snapshot(), &who);
+        }
+    }
+
+    fn saved_conversations(&self) -> Arc<Vec<SavedConversation>> {
+        match &self.conversations {
+            Some(c) => c.saved(&self.rt, &self.handle),
+            None => Arc::default(),
         }
     }
 
@@ -536,6 +659,40 @@ pub fn reveal_target(cwd: &str) -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
+/// Owner rows are the ones the console echoes as `▸ …` (a message, a redirect, a plan goal,
+/// a stop).
+fn console_row(r: &CardRow) -> ConsoleRow {
+    ConsoleRow {
+        text: r.text.clone(),
+        owner: r.mark == Mark::Plain && r.text.starts_with("▸ "),
+        mark: Some(mark_name(r.mark).into()),
+    }
+}
+
+fn card_of(r: &ConsoleRow) -> CardRow {
+    let mark = match r.mark.as_deref() {
+        Some("done") => Mark::Done,
+        Some("pending") => Mark::Pending,
+        Some("needs") => Mark::Needs,
+        Some("failed") => Mark::Failed,
+        _ => Mark::Plain,
+    };
+    CardRow {
+        mark,
+        text: r.text.clone(),
+    }
+}
+
+fn mark_name(m: Mark) -> &'static str {
+    match m {
+        Mark::Done => "done",
+        Mark::Pending => "pending",
+        Mark::Needs => "needs",
+        Mark::Failed => "failed",
+        Mark::Plain => "plain",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +710,7 @@ mod tests {
             git_bin: PathBuf::from("/nonexistent/git"),
             limit: Duration::from_secs(10),
             retry_after: REVIEW_RETRY_AFTER,
+            redact: false,
         }
     }
 
@@ -686,7 +844,9 @@ mod tests {
             );
         };
         git(&["init", "-q", "-b", "main"], None);
-        for (msg, at) in [("before", "09:50:00"), ("inside", "10:10:00")] {
+        // Made up; matches the AWS key shape only. The cached copy must be masked.
+        let inside = "inside AKIAFAKEFAKEFAKEFAKE";
+        for (msg, at) in [("before", "09:50:00"), (inside, "10:10:00")] {
             git(&["commit", "-q", "--allow-empty", "-m", msg], Some(at));
         }
         git(&["checkout", "-q", "-b", "other"], None);
@@ -723,6 +883,7 @@ mod tests {
             git_bin: wrapper.clone(),
             limit: Duration::from_secs(30),
             retry_after: REVIEW_RETRY_AFTER,
+            redact: true,
         };
         let b = Backend::new(handle, rt.handle().clone(), src);
         assert_eq!(b.review(ids[0]), ReviewStatus::Loading);
@@ -743,8 +904,8 @@ mod tests {
             .collect();
         assert_eq!(
             subjects,
-            ["inside"],
-            "the checked-out branch, inside the window"
+            ["inside [redacted:aws]"],
+            "the checked-out branch, inside the window, masked before it is cached"
         );
         assert!(got.review.approximate);
         assert!(got.review.files.is_empty() && got.decisions.is_empty());
@@ -1034,6 +1195,7 @@ mod tests {
             git_bin: wrapper,
             limit: Duration::from_secs(30),
             retry_after: Duration::from_millis(50),
+            redact: false,
         };
         let (_rt, b) = spawned(engine, &root, src);
         assert_eq!(
@@ -1071,6 +1233,7 @@ mod tests {
             git_bin: wrapper,
             limit: Duration::from_secs(30),
             retry_after: Duration::from_millis(20),
+            redact: false,
         };
         let (_rt, b) = spawned(engine, &root, src);
         let want = 1 + REVIEW_RETRIES as usize;
@@ -1089,5 +1252,363 @@ mod tests {
             b.review(ids[0]),
             ReviewStatus::Missing(ReviewMissing::Unreadable)
         );
+    }
+
+    // M3c Task 9: conversations for the window.
+
+    #[cfg(unix)]
+    mod conv {
+        use super::*;
+        use crate::conversations::live::Live;
+        use pelhaim_core::conversation::{ConvFile, ConvKind, Record, Src, envelope};
+        use pelhaim_core::{Decision, DecisionId, OwnerEvent, SessionKey, Tool, Who};
+        use pelhaim_store::ConvIndexRow;
+        use std::os::unix::fs::PermissionsExt;
+
+        pub struct Rig {
+            pub dir: tempfile::TempDir,
+            pub root: PathBuf,
+            pub live: Arc<Live>,
+            pub rt: tokio::runtime::Runtime,
+            pub b: Backend,
+            pub cmds: tokio::sync::mpsc::Receiver<ConvCmd>,
+        }
+
+        pub fn at() -> Ts {
+            pelhaim_core::testkit::ts("2026-12-28T10:00:00Z")
+        }
+
+        pub fn line(text: &str) -> String {
+            envelope(
+                at(),
+                &Src::Owner,
+                &serde_json::json!({ "text": text }).to_string(),
+            )
+        }
+
+        pub fn conv_file(key: &SessionKey, bytes: u64) -> ConvFile {
+            ConvFile {
+                key: key.clone(),
+                project: "proj".into(),
+                kind: ConvKind::Observed,
+                tool: Some(Tool::Claude),
+                bytes,
+                first_at: at(),
+                last_at: at(),
+            }
+        }
+
+        /// Saved files as the writer leaves them (0700 folders, 0600 files), indexed in the
+        /// store, plus `decisions`, before the backend starts.
+        pub fn rig(engine: Engine, files: &[(&SessionKey, &str)], decisions: &[Decision]) -> Rig {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let root = base.join("data/conversations");
+            let proj = root.join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            for d in [&root, &proj] {
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let mut store = Store::open(&base.join("data/pelhaim.db")).unwrap();
+            for (key, body) in files {
+                let name = pelhaim_core::conversation::key_file_name(key).unwrap();
+                let path = proj.join(&name);
+                std::fs::write(&path, body).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+                store
+                    .conversation_upsert(
+                        &conv_file(key, body.len() as u64),
+                        &format!("proj/{name}"),
+                        body.lines().count() as u64,
+                    )
+                    .unwrap();
+            }
+            for d in decisions {
+                store
+                    .append(&OwnerEvent::DecisionLogged(d.clone()), at())
+                    .unwrap();
+            }
+            drop(store);
+            let (rt, b) = spawned(engine, &base, no_source());
+            let live = Arc::new(Live::default());
+            let (tx, cmds) = tokio::sync::mpsc::channel(8);
+            let b = b.with_conversations(root.clone(), Some(live.clone()), Some(tx));
+            Rig {
+                dir,
+                root,
+                live,
+                rt,
+                b,
+                cmds,
+            }
+        }
+
+        pub fn settle(b: &Backend, who: &ConvTarget) -> ConvStatus {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                b.request_conversation(who.clone());
+                match b.conversation(who.clone()) {
+                    ConvStatus::Loading => {}
+                    s => return s,
+                }
+                assert!(Instant::now() < deadline, "never loaded");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        pub fn ready(s: ConvStatus) -> Arc<LoadedConversationT> {
+            match s {
+                ConvStatus::Ready(l) => l,
+                other => panic!("not loaded: {other:?}"),
+            }
+        }
+
+        pub type LoadedConversationT = pelhaim_core::conversation::LoadedConversation;
+
+        pub fn texts(l: &LoadedConversationT) -> Vec<String> {
+            l.rows.iter().map(|r| r.text.clone()).collect()
+        }
+
+        pub fn decision(id: i64) -> Decision {
+            Decision {
+                id: DecisionId(id),
+                project: "proj".into(),
+                date: chrono::NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(),
+                title: format!("decision {id}"),
+                why: "why".into(),
+                who: Who::Owner,
+                origin: Origin::Local,
+                source_alert: Some(pelhaim_core::AlertId(format!("q:{id}"))),
+                written_to_md: false,
+                project_name: None,
+                plan_step: None,
+                session: None,
+            }
+        }
+
+        fn empty_engine() -> Engine {
+            Engine::new(cfg(&["proj"]), Default::default())
+        }
+
+        #[test]
+        fn conversation_loads_tail_only() {
+            let k = SessionKey::claude("BIG");
+            let pad = "x".repeat(1000);
+            let mut body = String::with_capacity(51 << 20);
+            let mut n = 0usize;
+            while body.len() < 50 << 20 {
+                body.push_str(&line(&format!("{n:08} {pad}")));
+                body.push('\n');
+                n += 1;
+            }
+            let r = rig(empty_engine(), &[(&k, &body)], &[]);
+            let l = ready(settle(&r.b, &ConvTarget::Saved(k)));
+            assert!(l.earlier, "a cut read says so");
+            let read: usize = l.rows.len() * (line("").len() + pad.len() + 10);
+            assert!(
+                read <= crate::conversations::read::TAIL_BYTES as usize,
+                "{read} bytes"
+            );
+            assert!(l.rows.len() > 1000);
+            assert!(
+                l.rows
+                    .last()
+                    .unwrap()
+                    .text
+                    .starts_with(&format!("{:08}", n - 1)),
+                "the newest row is last"
+            );
+        }
+
+        #[test]
+        fn live_rows_appended() {
+            let k = SessionKey::claude("S1");
+            let body = format!("{}\n{}\n", line("one"), line("two"));
+            let r = rig(empty_engine(), &[(&k, &body)], &[]);
+            let who = ConvTarget::Saved(k.clone());
+            let first = ready(settle(&r.b, &who));
+            assert_eq!(texts(&first), ["one", "two"]);
+            assert!(r.live.watching(&k), "an open view watches its session");
+            let row = ConvIndexRow {
+                conv: conv_file(&k, body.len() as u64),
+                file: "proj/x".into(),
+                records: 2,
+            };
+            let rec = |t: &str| Record::new(at(), Src::Owner, serde_json::json!({ "text": t }));
+            // What the read already covered is not added twice.
+            r.live.push(&k, &row, 0, rec("one"));
+            r.live.push(&k, &row, body.len() as u64, rec("three"));
+            r.live.push(&k, &row, body.len() as u64 + 40, rec("four"));
+            let got = ready(r.b.conversation(who.clone()));
+            assert_eq!(texts(&got), ["one", "two", "three", "four"]);
+            assert_eq!(
+                got.load, first.load,
+                "live appends keep the read's numbering"
+            );
+            assert_eq!(
+                texts(&ready(r.b.conversation(who))),
+                ["one", "two", "three", "four"]
+            );
+        }
+
+        #[test]
+        fn live_rows_capped() {
+            use crate::conversations::live::LIVE_RECORDS;
+            let k = SessionKey::claude("S1");
+            let body = format!("{}\n{}\n", line("one"), line("two"));
+            let r = rig(empty_engine(), &[(&k, &body)], &[]);
+            let who = ConvTarget::Saved(k.clone());
+            ready(settle(&r.b, &who));
+            let row = ConvIndexRow {
+                conv: conv_file(&k, body.len() as u64),
+                file: "proj/x".into(),
+                records: 2,
+            };
+            let extra = LIVE_RECORDS + 5;
+            for i in 0..extra {
+                let rec = Record::new(
+                    at(),
+                    Src::Owner,
+                    serde_json::json!({ "text": format!("live {i}") }),
+                );
+                r.live
+                    .push(&k, &row, body.len() as u64 + i as u64 * 10, rec);
+                if i % 500 == 0 {
+                    r.b.conversation(who.clone());
+                }
+            }
+            let l = ready(r.b.conversation(who));
+            assert_eq!(
+                l.rows.len(),
+                2 + LIVE_RECORDS,
+                "read rows plus the live cap"
+            );
+            assert!(l.earlier);
+            assert_eq!(
+                (l.earlier_records, l.trimmed),
+                (5, 5),
+                "whole records, counted as such"
+            );
+            assert_eq!(l.rows.last().unwrap().text, format!("live {}", extra - 1));
+        }
+
+        #[test]
+        fn saved_session_loads_without_train() {
+            let k = SessionKey::claude("GONE");
+            let r = rig(empty_engine(), &[(&k, &(line("hello") + "\n"))], &[]);
+            assert!(r.b.snapshot().trains.is_empty());
+            let l = ready(settle(&r.b, &ConvTarget::Saved(k.clone())));
+            assert_eq!(texts(&l), ["hello"]);
+            assert_eq!(l.file.key, k);
+            assert!(!l.earlier);
+            let saved = {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let s = r.b.saved_conversations();
+                    if !s.is_empty() {
+                        break s;
+                    }
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            assert_eq!(saved[0].file.key, k);
+            assert_eq!(saved[0].first.as_deref(), Some("hello"));
+        }
+
+        /// A decision landing anywhere on the board reloads the decisions only: the rows,
+        /// their read (`load`) and so a view's selection stay.
+        #[test]
+        fn new_decision_reloads_decisions_only() {
+            let k = SessionKey::claude("S1");
+            let mut first = decision(1);
+            first.session = Some(k.clone());
+            let r = rig(empty_engine(), &[(&k, &(line("hi") + "\n"))], &[first]);
+            let who = ConvTarget::Saved(k.clone());
+            let before = ready(settle(&r.b, &who));
+            assert_eq!(before.decisions.len(), 1);
+            let mut second = decision(2);
+            second.session = Some(k.clone());
+            Store::open(&r.dir.path().canonicalize().unwrap().join("data/pelhaim.db"))
+                .unwrap()
+                .append(&OwnerEvent::DecisionLogged(second.clone()), at())
+                .unwrap();
+            let mut snap = (*r.b.snapshot()).clone();
+            snap.decisions_recent = vec![second];
+            let convs = r.b.conversations.clone().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let after = loop {
+                convs.request(r.rt.handle(), &r.b.handle, &snap, &who);
+                let l = ready(convs.status(&snap, &who));
+                if l.decisions.len() == 2 {
+                    break l;
+                }
+                assert!(Instant::now() < deadline, "decisions never reloaded");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(after.load, before.load, "no fresh read of the file");
+            assert!(
+                Arc::ptr_eq(&after.rows[0], &before.rows[0]),
+                "the rows are the same"
+            );
+            assert_eq!(after.decisions[0].id.0, 2, "newest first");
+        }
+
+        #[test]
+        fn decisions_by_plan_step_and_session() {
+            let k = SessionKey::claude("S1");
+            let mut on_session = decision(1);
+            on_session.session = Some(k.clone());
+            let mut on_step = decision(2);
+            on_step.plan_step = Some((PlanId(7), "a".into()));
+            let mut newer = decision(3);
+            newer.session = Some(k.clone());
+            let unrelated = decision(4);
+            let r = rig(
+                empty_engine(),
+                &[(&k, &(line("hi") + "\n"))],
+                &[on_session, on_step, newer, unrelated],
+            );
+            let l = ready(settle(&r.b, &ConvTarget::Saved(k.clone())));
+            let ids: Vec<i64> = l.decisions.iter().map(|d| d.id.0).collect();
+            assert_eq!(ids, [3, 1], "the session's decisions, newest first");
+            let handle = r.b.handle.clone();
+            let found = r.rt.block_on(window::decisions(
+                &handle,
+                Some(k),
+                vec![(PlanId(7), "a".into())],
+            ));
+            let ids: Vec<i64> = found.iter().map(|d| d.id.0).collect();
+            assert_eq!(ids, [1, 2, 3], "a launched train's steps too, oldest first");
+        }
+
+        #[test]
+        fn forget_sends_command_and_drops_cache() {
+            let k = SessionKey::claude("S1");
+            let mut r = rig(empty_engine(), &[(&k, &(line("secret plan") + "\n"))], &[]);
+            let who = ConvTarget::Saved(k.clone());
+            ready(settle(&r.b, &who));
+            r.b.forget(who.clone());
+            match r.cmds.try_recv() {
+                Ok(ConvCmd::Forget(crate::conversations::forget::Selector::Session(s))) => {
+                    assert_eq!(s, k)
+                }
+                _ => panic!("no forget command"),
+            }
+            assert_eq!(r.b.conversation(who.clone()), ConvStatus::Missing);
+            r.b.request_conversation(who.clone());
+            assert_eq!(r.b.conversation(who), ConvStatus::Missing);
+        }
+
+        #[test]
+        fn missing_file_is_missing() {
+            let (k, gone) = (SessionKey::claude("NONE"), SessionKey::claude("GONE"));
+            let r = rig(empty_engine(), &[(&gone, &(line("x") + "\n"))], &[]);
+            assert_eq!(settle(&r.b, &ConvTarget::Saved(k)), ConvStatus::Missing);
+            let name = pelhaim_core::conversation::key_file_name(&gone).unwrap();
+            std::fs::remove_file(r.root.join("proj").join(name)).unwrap();
+            assert_eq!(settle(&r.b, &ConvTarget::Saved(gone)), ConvStatus::Missing);
+            assert!(r.dir.path().exists());
+        }
     }
 }

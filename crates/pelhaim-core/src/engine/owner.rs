@@ -478,6 +478,7 @@ impl Engine {
             source_alert: Some(alert_id.clone()),
             at,
             plan_step: None,
+            train: None,
         });
         let alert = &mut self.alerts[idx];
         alert.decision = Some(id);
@@ -495,11 +496,14 @@ impl Engine {
                 .unwrap_or_else(|| row.project.clone())
         });
         let id = DecisionId(self.decisions.iter().map(|d| d.id.0).max().unwrap_or(0) + 1);
-        let plan_step = row.plan_step.or_else(|| {
+        let train = row.train.or_else(|| {
             let alert = row.source_alert.as_ref()?;
-            let train = self.alerts.iter().find(|a| &a.id == alert)?.train?;
-            self.plan_step_of_train(train)
+            self.alerts.iter().find(|a| &a.id == alert)?.train
         });
+        let plan_step = row.plan_step.or_else(|| self.plan_step_of_train(train?));
+        let session = train
+            .and_then(|t| self.trains.get(&t))
+            .map(|t| t.session.clone());
         let decision = Decision {
             id,
             project: row.project,
@@ -512,6 +516,7 @@ impl Engine {
             written_to_md: false,
             project_name,
             plan_step,
+            session,
         };
         self.decisions.push(decision.clone());
         self.effects.push(Effect::Persist(
@@ -609,6 +614,8 @@ pub(super) struct DecisionRow {
     pub at: Ts,
     /// `None`: taken from the source alert's train when that train runs a plan step.
     pub plan_step: Option<(PlanId, String)>,
+    /// The train the decision was made for; `None`: the source alert's train.
+    pub train: Option<TrainId>,
 }
 
 fn question_answer(questions: &[Question], choice: &Choice) -> Option<String> {

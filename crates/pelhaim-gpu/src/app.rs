@@ -2,12 +2,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use pelhaim_board::cmdpal::Stage;
 use pelhaim_board::scene::{TRACK_PITCH, block_state, inset};
 use pelhaim_board::{
-    A11yNode, BlockState, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction, UiInput,
-    ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
-    next_arrival_expiry, on_input, palette, sync, sync_arrivals,
+    A11yNode, BlockState, CardRow, Layout, PaletteKind, Prim, R, Scene, SceneInput, UiAction,
+    UiInput, ViewState, a11y_tree_with, board_layout, build_board, build_overlays, clamp_review,
+    clamp_train_view, log_push, log_since, next_arrival_expiry, on_input, palette, sync,
+    sync_arrivals, train_view_target,
 };
+use pelhaim_core::conversation::{ConvStatus, ConvTarget, SavedConversation};
 use pelhaim_core::review::{LoadedReview, ReviewStatus};
 use pelhaim_core::{Snapshot, StationId};
 use winit::application::ApplicationHandler;
@@ -37,6 +40,26 @@ pub trait UiBackend: Send + 'static {
     /// The cached review, or why there is none.
     fn review(&self, _station: StationId) -> ReviewStatus {
         ReviewStatus::Loading
+    }
+    /// M3c: the reply log's saved rows from earlier sessions, oldest first, read once when
+    /// the window opens.
+    fn console_history(&self) -> Vec<CardRow> {
+        Vec::new()
+    }
+    /// M3c: reply-log rows added since the last call, to be saved. Never blocks.
+    fn save_console(&self, _rows: &[CardRow]) {}
+    /// M3c: starts loading a train's (or a saved session's) conversation, if it is not cached
+    /// or loading. Never blocks; the waker fires when it arrives.
+    fn request_conversation(&self, _who: ConvTarget) {}
+    /// The cached conversation, with the rows appended since it was read.
+    fn conversation(&self, _who: ConvTarget) -> ConvStatus {
+        ConvStatus::Loading
+    }
+    /// `[Forget]` in the train view: deletes its saved conversation and never saves it again.
+    fn forget(&self, _who: ConvTarget) {}
+    /// The saved sessions for the palette's picker, newest first.
+    fn saved_conversations(&self) -> Arc<Vec<SavedConversation>> {
+        Arc::default()
     }
 }
 
@@ -157,12 +180,15 @@ pub fn run_app(backend: Box<dyn UiBackend>, opts: AppOptions) -> anyhow::Result<
     backend.set_waker(Box::new(move || {
         let _ = waker.send_event(AppEvent::Wake);
     }));
+    let mut view = ViewState::default();
+    log_push(&mut view, backend.console_history());
     let mut app = App {
+        log_saved: view.radio_log_pushed,
         backend,
         opts,
         proxy,
         start: Instant::now(),
-        view: ViewState::default(),
+        view,
         win: None,
         frame: None,
         mods: ModifiersState::empty(),
@@ -221,6 +247,8 @@ struct Frame {
 
 struct App {
     backend: Box<dyn UiBackend>,
+    /// `view.radio_log_pushed` as of the last rows handed to `save_console`.
+    log_saved: u64,
     opts: AppOptions,
     proxy: EventLoopProxy<AppEvent>,
     start: Instant,
@@ -262,6 +290,7 @@ impl App {
         let (_, viewport) = self.viewport()?;
         let live = self.backend.snapshot();
         sync(&mut self.view, &live);
+        self.save_log();
         let now_s = self.now_s();
         let prev = self.frame.as_ref().map(|f| f.live.clone());
         match &prev {
@@ -284,6 +313,16 @@ impl App {
             missing,
             viewport.0,
         );
+        if let Some(target) = train_view_target(&mut self.view, &live) {
+            self.backend.request_conversation(target.clone());
+            let status = self.backend.conversation(target);
+            clamp_train_view(&mut self.view, &live, status, viewport);
+        }
+        if let Some(st) = self.view.cmd_palette.as_mut()
+            && matches!(st.stage, Stage::SavedProject | Stage::Saved(_))
+        {
+            st.saved = self.backend.saved_conversations();
+        }
         let (scene, layout) = frame_scene(
             &live,
             &self.view,
@@ -320,6 +359,7 @@ impl App {
             ev,
         );
         let changed = !actions.is_empty() || self.view != before;
+        self.save_log();
         for a in actions {
             self.backend.perform(a);
         }
@@ -327,6 +367,14 @@ impl App {
         if changed {
             self.request_redraw();
         }
+    }
+
+    fn save_log(&mut self) {
+        let rows = log_since(&self.view, self.log_saved);
+        if !rows.is_empty() {
+            self.backend.save_console(rows);
+        }
+        self.log_saved = self.view.radio_log_pushed;
     }
 
     fn update_ime(&mut self) {

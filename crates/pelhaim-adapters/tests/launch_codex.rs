@@ -182,7 +182,9 @@ impl Rig {
 
     async fn spawn_spec(&self, spec: &LaunchSpec) -> (TrainHandle, mpsc::Receiver<OrchEvent>) {
         let (tx, rx) = mpsc::channel(256);
-        let handle = spawn_codex(&self.launch(), spec, PROMPT, tx).await.unwrap();
+        let handle = spawn_codex(&self.launch(), spec, PROMPT, tx, None)
+            .await
+            .unwrap();
         (handle, rx)
     }
 
@@ -871,7 +873,7 @@ async fn codex_argv_never_bypasses_permissions() {
         l.permission_args = args.clone();
         for sp in [spec(&rig.worktree), rig.resume_spec(None)] {
             let (tx, _rx) = mpsc::channel(8);
-            let err = spawn_codex(&l, &sp, PROMPT, tx)
+            let err = spawn_codex(&l, &sp, PROMPT, tx, None)
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("{args:?} was spawned"));
@@ -890,11 +892,11 @@ async fn codex_argv_never_bypasses_permissions() {
     let dash_feedback = rig.resume_spec(Some("--sandbox danger-full-access"));
     for sp in [flagged, bad_thread, claude_key, dash_feedback] {
         let (tx, _rx) = mpsc::channel(8);
-        let err = spawn_codex(&l, &sp, PROMPT, tx).await.err().unwrap();
+        let err = spawn_codex(&l, &sp, PROMPT, tx, None).await.err().unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{sp:?}");
     }
     let (tx, _rx) = mpsc::channel(8);
-    let err = spawn_codex(&l, &spec(&rig.worktree), "-p", tx)
+    let err = spawn_codex(&l, &spec(&rig.worktree), "-p", tx, None)
         .await
         .err()
         .unwrap();
@@ -1017,4 +1019,52 @@ fn parser_reports_a_blocked_push() {
         .filter(|e| matches!(e, OrchEvent::PushBlocked { train } if *train == TrainId(9)))
         .collect();
     assert_eq!(blocked.len(), 1, "{events:?}");
+}
+
+/// M3c Task 6: every stdout line goes to the conversation sink, as received, keyed from
+/// `thread.started` on; a line before it goes keyless, for the writer to hold.
+#[tokio::test]
+async fn sink_gets_exec_events() {
+    let rig = Rig::new();
+    let early = json!({"type":"turn.started"});
+    let lines = vec![
+        early.clone(),
+        thread_started(),
+        agent_message("item_1", "hello"),
+        json!({"type":"turn.completed","usage":{}}),
+    ];
+    let mut steps: Vec<Value> = lines.iter().map(|l| json!({"emit": l})).collect();
+    steps.push(json!({"exit": 0}));
+    rig.script(SCRIPT, steps);
+    let (sink, mut got) = mpsc::channel(64);
+    let (tx, mut rx) = mpsc::channel(256);
+    let sp = spec(&rig.worktree);
+    let handle = spawn_codex(&rig.launch(), &sp, PROMPT, tx, Some(sink))
+        .await
+        .unwrap();
+    until(&mut rx, is_exited).await;
+    drop(handle);
+    drain(&mut rx).await;
+    let mut saved = Vec::new();
+    while let Ok(Some(l)) = tokio::time::timeout(LIMIT, got.recv()).await {
+        saved.push(l);
+    }
+    let bodies: Vec<Value> = saved
+        .iter()
+        .map(|l| serde_json::from_slice(&l.line).unwrap())
+        .collect();
+    assert_eq!(bodies, lines);
+    let key = Some(SessionKey::codex(THREAD));
+    let keys: Vec<_> = saved.iter().map(|l| l.key.clone()).collect();
+    assert_eq!(keys, [None, key.clone(), key.clone(), key]);
+    for l in &saved {
+        assert_eq!(
+            l.origin,
+            pelhaim_adapters::conv::Origin::Launch {
+                kind: pelhaim_core::conversation::ConvKind::Launched,
+                train: Some(sp.train),
+                project: Some(sp.project.clone()),
+            }
+        );
+    }
 }

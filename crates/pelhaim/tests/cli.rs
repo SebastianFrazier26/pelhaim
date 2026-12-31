@@ -229,6 +229,7 @@ fn decision(id: i64, project: &str, title: &str) -> Decision {
         written_to_md: false,
         project_name: None,
         plan_step: None,
+        session: None,
     }
 }
 
@@ -351,6 +352,36 @@ fn launch_mode_in_config_is_accepted() {
         let text = stdout(&out);
         let config_line = text.lines().find(|l| l.starts_with("config: ")).unwrap();
         assert!(config_line.ends_with(" ok"), "{text}");
+    }
+}
+
+#[test]
+fn conversations_config_parses_and_rejects_bad() {
+    let rig = Rig::new();
+    let doctor = |body: &str| {
+        let path = rig.p("conversations.toml");
+        fs::write(&path, body).unwrap();
+        stdout(&rig.run(&["--config", path.to_str().unwrap(), "doctor"]))
+    };
+    let config_ok = |text: &str| {
+        text.lines()
+            .find(|l| l.starts_with("config: "))
+            .is_some_and(|l| l.ends_with(" ok"))
+    };
+    let ok = doctor(
+        "[conversations]\nsave = false\nkeep_days = 1\nmax_total = \"512MiB\"\nredact = false\n",
+    );
+    assert!(config_ok(&ok), "{ok}");
+    for (bad, why) in [
+        ("keep_days = 0", "save = false"),
+        ("keep_days = -1", "keep_days"),
+        ("max_total = \"2GB\"", "invalid size"),
+        ("max_total = \"0B\"", "above zero"),
+        ("redact = \"yes\"", "redact"),
+        ("upload = true", "upload"),
+    ] {
+        let text = doctor(&format!("[conversations]\n{bad}\n"));
+        assert!(!config_ok(&text) && text.contains(why), "{bad}: {text}");
     }
 }
 

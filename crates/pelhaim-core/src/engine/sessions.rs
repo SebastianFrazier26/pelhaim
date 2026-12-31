@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use super::alerts::child_active;
 use super::eta::correction_factor;
 use super::{Effect, Engine, OwnerEvent};
+use crate::conversation::Checklist;
 use crate::event::{Event, RepoRef, Tool, Ts};
 use crate::ids::{SessionKey, TrainId};
 use crate::model::{
@@ -244,7 +245,8 @@ impl Engine {
                 self.open_calls
                     .entry(key)
                     .or_default()
-                    .insert(call_id, (name, at));
+                    .insert(call_id, (name.clone(), at));
+                self.train_mut(id).current_tool = Some(name);
                 self.tool_opened(id);
             }
             Event::ToolClosed {
@@ -280,6 +282,7 @@ impl Engine {
                 ..
             } => self.question_answered(id, &key, &call_id, answer, at),
             Event::TurnEnded { final_text, at, .. } => {
+                self.train_mut(id).current_tool = None;
                 let subagent = self.meta[&key].subagent;
                 if subagent {
                     self.finish(id);
@@ -305,6 +308,9 @@ impl Engine {
                 if tail.len() > TAIL_MAX {
                     tail.drain(..tail.len() - TAIL_MAX);
                 }
+            }
+            Event::Checklist { items, .. } => {
+                self.train_mut(id).checklist = Some(Checklist { items });
             }
             Event::SessionReset { .. } => self.reset(id, &key),
             Event::SessionGone { .. } => self.remove(id, &key),
@@ -447,6 +453,8 @@ impl Engine {
                 cwd: d.cwd,
                 version_untested: false,
                 tail: Vec::new(),
+                checklist: None,
+                current_tool: None,
                 worktree: None,
                 projected_arrival: None,
             },
