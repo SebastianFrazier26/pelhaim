@@ -204,59 +204,56 @@ mod tests {
     use super::{Sig, send_signal};
     use std::io::{BufRead, BufReader};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::{Child, Command, Stdio};
 
-    fn alive(pid: u32) -> bool {
-        Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    }
-
-    /// A `sleep` leading its own group with a second `sleep` in it: (leader, the other's
-    /// pid). The leader `exec`s rather than `wait`s, so it dies of a signal as a CLI would
-    /// instead of `sh` turning it into an exit code.
-    fn group() -> (std::process::Child, u32) {
-        let mut leader = Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & echo $!; exec sleep 30"])
+    /// A `sleep` in group `pgid` (0: its own) that dies of SIGINT even when the test
+    /// runner inherited SIGINT ignored, as a background job does: that made the leader
+    /// sleep out its 30 s (2026-12-31). `sh` may not reset a signal ignored on entry
+    /// and `pre_exec` is unsafe, so perl resets it and says so before `exec`ing.
+    fn sleep_in_group(pgid: i32) -> Child {
+        let mut child = Command::new("perl")
+            .args([
+                "-e",
+                r#"$SIG{INT} = "DEFAULT"; $| = 1; print "ready\n"; exec "sleep", "30""#,
+            ])
             .stdout(Stdio::piped())
-            .process_group(0)
+            .process_group(pgid)
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(leader.stdout.as_mut().unwrap())
+        BufReader::new(child.stdout.as_mut().unwrap())
             .read_line(&mut line)
             .unwrap();
-        (leader, line.trim().parse().unwrap())
+        assert_eq!(line, "ready\n");
+        child
     }
 
-    fn dies(pid: u32) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // A killed process is a zombie until reaped, and `kill -0` still finds a zombie.
-        while alive(pid) {
-            assert!(Instant::now() < deadline, "{pid} outlived its signal");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    /// A leader and a second process in its group, both killable by SIGINT, so a
+    /// SIGINT that wrongly reached the group would show.
+    fn group() -> (Child, Child) {
+        let leader = sleep_in_group(0);
+        let other = sleep_in_group(i32::try_from(leader.id()).unwrap());
+        (leader, other)
     }
 
     #[test]
     fn group_kill_reaches_the_whole_group() {
-        let (mut leader, sleeper) = group();
+        let (mut leader, mut other) = group();
         send_signal(leader.id(), Sig::Kill, true);
         assert_eq!(leader.wait().unwrap().signal(), Some(9));
-        dies(sleeper);
+        assert_eq!(other.wait().unwrap().signal(), Some(9));
     }
 
     #[test]
     fn interrupt_reaches_the_leader_only() {
-        let (mut leader, sleeper) = group();
+        let (mut leader, mut other) = group();
         send_signal(leader.id(), Sig::Int, false);
         assert_eq!(leader.wait().unwrap().signal(), Some(2));
-        assert!(alive(sleeper), "a leader-only signal left the group alone");
-        send_signal(sleeper, Sig::Kill, false);
-        dies(sleeper);
+        assert!(
+            other.try_wait().unwrap().is_none(),
+            "a leader-only signal left the group alone"
+        );
+        other.kill().unwrap();
+        assert_eq!(other.wait().unwrap().signal(), Some(9));
     }
 }
